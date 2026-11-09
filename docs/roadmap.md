@@ -10,7 +10,7 @@
 
 **goAthena** is a from-scratch Go re-engineering of the Ragnarok Online server: a **modular monolith** on domain-driven / clean-architecture principles.
 
-- **Target:** wire + data compatibility with the Thai Classic client (**`PACKETVER 20250604`**), so `ClientROThailand`, the rAthena SQL schema, and the game-data YAMLs work as-is. roBrowser / WebSocket support is on the roadmap, not yet wired.
+- **Target:** wire + data compatibility with the Thai Classic client (**`PACKETVER 20250604`**), so `ClientROThailand`, the rAthena SQL schema, and the game-data YAMLs work as-is. roBrowser / WebSocket support is scoped in `docs/plans/robrowser-legacy.md`, not yet wired.
 - **Reference:** **rAthena** (`third_party/rathenaThailand`, Thai Classic fork). Not a line-for-line port: protocol and data stay identical; the game loop, persistence, and concurrency are re-expressed in idiomatic Go for horizontal scale-out.
 
 ### Current state (verified)
@@ -34,7 +34,7 @@ A single deployable **modular monolith**: one `goathena` binary with three subco
 
 - **Login** TCP `:6900` — the only static port the client knows (read from its `clientinfo.xml`).
 - **Character** TCP `:6121` — advertised during the login→char handoff.
-- **Map** TCP `:5121` — a WebSocket / roBrowser listener is planned, not wired.
+- **Map** TCP `:5121` — a WebSocket / roBrowser listener is planned in `docs/plans/robrowser-legacy.md`, not wired.
 - **HTTP** `/healthz` + `/readyz`; **gRPC** (ops).
 
 Internally it mirrors rAthena's tick model with Go-native concurrency: a **fixed-timestep game loop at 50 Hz (20 ms)** drives AOI, timers, and combat; a goroutine-per-connection reader feeds a serializing dispatcher per entity so game-state mutation stays race-free without a global lock.
@@ -96,7 +96,7 @@ Everything else builds on this; it is the most-verified code in the repo (57 tes
 | Cache / sessions | **Valkey** (Redis-fork) | Session keys, hot state, rate-limit counters |
 | Inter-service eventing | **NATS** *(planned)* | Configured (`config.yaml`, compose sidecar); no `nats.Connect` in the binary yet. Scale-out bus for when modules extract to separate binaries |
 | Game-server orchestration | **Agones** *(planned)* | Per-shard/per-map `GameServer` allocation on K8s; design seam only, no adapter wired |
-| Network | **gnet v2** (TCP) | Zero-copy event loop for the map protocol. A `coder/websocket` listener for roBrowser is planned, not wired |
+| Network | **gnet v2** (TCP) | Zero-copy event loop for the map protocol. A `coder/websocket` listener for roBrowser is planned in `docs/plans/robrowser-legacy.md`, not wired |
 | Migrations | **golang-migrate** (embedded `go:embed`) | Self-contained, idempotent, 11-wave schema |
 | DI | **samber/do v2** | Auditable, line-by-line wiring; infra singletons, plain-ctor use cases |
 | Observability | Prometheus `/metrics` | Live today. OpenTelemetry tracing + Grafana dashboards are planned |
@@ -138,7 +138,7 @@ The architectural seam is real today: `composition.go` wires the process via exp
 
 ## 5. Milestone roadmap
 
-The re-init wiped the tree; the rebuild re-lands each milestone fresh (keep the `pkg/ro` kernel, rewrite the app layer on the framework stack). **M0-M7 are re-landed and proven**; **M8-M12 have landed in slices**; **M13's scale-out has landed with all three deployment tiers shipped and verified**; M14's hardening is largely closed. **Dual-client (roBrowser/WebSocket) and PACKETVER decoupling are not started.**
+The re-init wiped the tree; the rebuild re-lands each milestone fresh (keep the `pkg/ro` kernel, rewrite the app layer on the framework stack). **M0-M7 are re-landed and proven**; **M8-M12 have landed in slices**; **M13's scale-out has landed with all three deployment tiers shipped and verified**; M14's hardening is largely closed. **Dual-client (roBrowser/WebSocket) and PACKETVER decoupling are not started; the roBrowserLegacy work is scoped in `docs/plans/robrowser-legacy.md`.**
 
 | Milestone | Scope | Status |
 |---|---|---|

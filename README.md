@@ -20,7 +20,8 @@ login, characters, and the game world in tightly coupled daemons.
 **goAthena** is a from-scratch Go re-engineering of that game logic (not a line-
 for-line port) that preserves **wire and data compatibility** with rAthena, so
 the **ClientROThailand** TCP client and the rAthena database schema and game-data
-YAMLs work as-is (a **roBrowser** WebSocket client is on the roadmap, not yet
+YAMLs work as-is (a **roBrowser** WebSocket client is planned in
+[docs/plans/robrowser-legacy.md](docs/plans/robrowser-legacy.md), not yet
 wired). It targets `PACKETVER 20250604` (Thai Classic). The process model is a
 single deployable **modular monolith** — one binary, supervised listeners —
 designed so each bounded-context module *could* later extract into its own
@@ -33,7 +34,7 @@ implemented**.
 > adapters, and the 11-wave SQL schema (all carried verbatim). The working spine
 > — **login → char → map-enter → move / sit / attack / pickup / warp / heal**,
 > with **mob death + respawn** and graceful handling of unwired opcodes — is
-> **done and tested** (M0–M7). First slices of **M8 economy, M9 commerce, and
+> **done and tested** (M0-M7). First slices of **M8 economy, M9 commerce, and
 > M10 content** have landed; **M11 social** is a scaffold and **M13/M14
 > scale-out + hardening are planned, not started**.
 >
@@ -42,7 +43,8 @@ implemented**.
 > (trade, skill, vending, storage), an AOI connection registry, full script-VM
 > coverage, OpenTelemetry tracing, a PostgreSQL CI lane, a load test, and a
 > security review — none of which are complete. NATS, Agones, the roBrowser
-> WebSocket listener, and OTel tracing are **design seams only** today (config
+> WebSocket listener ([plan](docs/plans/robrowser-legacy.md)), and OTel tracing
+> are **design seams only** today (config
 > fields and interfaces, no dial/serve wiring). See
 > **[docs/roadmap.md](docs/roadmap.md)** for the full plan, milestone status, and
 > phase-by-phase implementation.
@@ -65,7 +67,7 @@ implemented**.
 | Cache / sessions | **Valkey** (Redis-fork) | Session keys, hot state, rate-limit counters |
 | Inter-service eventing | **NATS** *(planned)* | Configured (`config.yaml`, compose sidecar); no `nats.Connect` in the binary yet. The scale-out bus when modules extract into separate binaries |
 | Game-server orchestration | **Agones** *(planned)* | A design seam (per-zone `GameServer` allocation on Kubernetes); no adapter is wired yet |
-| Network | **gnet v2** (TCP) | Zero-copy event loop for login/char/map. A `coder/websocket` listener for roBrowser is planned, not yet wired |
+| Network | **gnet v2** (TCP) | Zero-copy event loop for login/char/map. A `coder/websocket` listener for roBrowser is planned in [docs/plans/robrowser-legacy.md](docs/plans/robrowser-legacy.md), not yet wired |
 | Migrations | **golang-migrate** (embedded `go:embed`) | Self-contained, idempotent, 11-wave schema |
 | DI | **samber/do v2** | Auditable, line-by-line wiring; infra singletons, plain-ctor use cases |
 | Observability | Prometheus `/metrics` | Live today. OpenTelemetry tracing + Grafana dashboards are planned |
@@ -91,7 +93,7 @@ task serve                                 # build + run `goathena serve`
 
 | Command | What it does |
 |---|---|
-| `serve` | Run the modular-monolith server: HTTP `/healthz`+`/readyz`+`/metrics` now; login/char/map TCP listeners are live (M1+). A WebSocket listener for roBrowser is planned, not yet wired. Blocks until SIGINT/SIGTERM. |
+| `serve` | Run the modular-monolith server: HTTP `/healthz`+`/readyz`+`/metrics` now; login/char/map TCP listeners are live (M1+). A WebSocket listener for roBrowser is planned in [docs/plans/robrowser-legacy.md](docs/plans/robrowser-legacy.md), not yet wired. Blocks until SIGINT/SIGTERM. |
 | `migrate up \| down [N] \| force VERSION \| version` | Apply/roll back the embedded SQL schema. Self-contained (`go:embed`), idempotent. |
 | `version` | Print build metadata (`main.Version`/`CommitSHA`/`BuildTime`, injected at release time). |
 
@@ -185,6 +187,7 @@ internal/
   testutil/          # shared test helpers
 pkg/ro/              # RO protocol & data libraries (the kernel)
 docs/                # project plan & roadmap (docs/roadmap.md)
+  plans/             # committed plans (docs/plans/README.md): protocolgen-refactor.md, robrowser-legacy.md
 config.yaml          # default configuration (overridable per-env)
 compose.yml          # mariadb + valkey + nats + goathena
 ```

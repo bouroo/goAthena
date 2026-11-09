@@ -97,31 +97,63 @@ enforce origin, and adds a hop. Use it only as a spike.
 and close is roughly 600 lines of security-sensitive code; not worth it. This
 is the only new dependency.
 
-### Material finding — the advertised address byte order is likely wrong
+### Material finding — the advertised address byte order is wrong (confirmed)
 
-The lead's research says the repo's fixed encoders write the bytes the browser
-reads correctly, so no change is needed. Opening the client and the source
-pack contradicts that; this plan treats it as a required fix.
+The lead's research said the repo's fixed encoders write the bytes the browser
+reads correctly, so no change was needed. Opening the client, the source pack,
+and the repository history refutes that; the finding is now confirmed, not a
+suspicion. The repo's current bytes are the exact reverse of the source pack's
+bytes.
 
-- The repo writes `127.0.0.1` as `01 00 00 7f`. `ipToWire`
-  (`gateway/app/login.go:194`) returns `binary.BigEndian.Uint32` =
-  `0x7f000001`, and the encoders write it with `binary.LittleEndian.PutUint32`
-  (`pkg/ro/packet/encode.go:168`, `pkg/ro/packet/char_encode.go:177`).
-- The source pack writes `char_server.ip = htonl(host_order)`
-  (`third_party/rathenaThailand/src/login/loginclif.cpp:137`). A C check
-  confirms `htonl(0x7f000001)` has memory bytes `7f 00 00 01`.
-- The browser reads the field with `readULong` (little-endian,
-  `utils/BinaryReader.js:127`) and renders it with `longToIP`, which writes the
-  integer back as little-endian bytes (`Network/NetworkManager.js:684`). A Node
-  simulation of that pair maps wire `01 00 00 7f` to `1.0.0.127`, and wire
-  `7f 00 00 01` to `127.0.0.1`.
+- The source pack is the anchor. `char_server.ip = htonl(host_order)`
+  (`third_party/rathenaThailand/src/login/loginclif.cpp:137`), with the port
+  set through `ntows(htons(port))`. Compiled from the fork's own
+  `PACKET_AC_ACCEPT_LOGIN_sub` for 127.0.0.1 / port 6121, the bytes are ip
+  `7f 00 00 01`, port `e9 17`. The source's server and the native client are
+  known to interoperate with exactly those bytes.
+- The repo writes the reverse: `127.0.0.1` becomes `01 00 00 7f`. `ipToWire`
+  (`internal/modules/gateway/app/login.go:194`) returns
+  `binary.BigEndian.Uint32` = `0x7f000001`, and the encoders write that value
+  with `binary.LittleEndian.PutUint32` (`pkg/ro/packet/encode.go:168`,
+  `pkg/ro/packet/char_encode.go:177`) — the little-endian image of a
+  host-order integer, i.e. the source's octets reversed. The port bytes
+  `e9 17` already match and must not change.
+- The browser reads the field little-endian (`readULong` is
+  `getUint32(offset, true)`, `utils/BinaryReader.js:127`) and renders it by
+  writing the integer back through a `Uint32Array` and joining the bytes
+  (`Network/NetworkManager.js:684`). Run that exact pair on the two candidate
+  orders: source bytes `7f 00 00 01` dial `127.0.0.1`; repo bytes
+  `01 00 00 7f` dial `1.0.0.127`.
+- Commit `83d71df` ("the address bytes were reversed — the client dialed the
+  wrong host") introduced the current order and moved the wire bytes AWAY from
+  the source pack's order. Its parent already used the little-endian encoders
+  and returned `binary.LittleEndian.Uint32(ip4)`, so the wire bytes were
+  `7f 00 00 01` — identical to the source pack. `83d71df` changed `ipToWire`
+  to `binary.BigEndian.Uint32`, producing the reversed `01 00 00 7f`.
+- `pkg/ro/packet/address_bytes_test.go` was added by that commit and pins the
+  reversed bytes: `pkg/ro/packet/address_bytes_test.go:38` asserts
+  `01 00 00 7f`, and the decode model at
+  `pkg/ro/packet/address_bytes_test.go:114` reads the 4 bytes as a
+  little-endian uint32, then emits the octets most-significant-first. That
+  model is internally self-consistent, but no verified client implements it:
+  roBrowser reads the opposite pair, and the source pack produces the opposite
+  bytes. The previous "fix" and its test model are both suspect.
 
-The browser would dial `1.0.0.127`. Fix by writing the address octets in wire
-order (big-endian for IPv4; the port stays little-endian): change the three
-address encoders and update `pkg/ro/packet/address_bytes_test.go`, whose
-decode model is the inverse of the client's. Reproduce against a live native
-client before merging; the source pack and client source are the independent
-anchors.
+The fix is to write the address octets in network octet order — the octets of
+the IPv4 address, in order — not as the little-endian image of a host-order
+integer; the port stays exactly as it is. Concretely, for `127.0.0.1` the field
+must be `7f 00 00 01` with port `e9 17`. Change all three address encoders and
+the test model together; the unit test must decode the field the way the
+browser does (little-endian uint32, then octets most-significant-first) and
+assert `127.0.0.1`. Land it after step 1, so the conformance script can see the
+disagreement.
+
+**Open question, sharpened.** No check in this repository establishes the
+native client's read model for these 4 bytes. The source pack's bytes are the
+anchor and roBrowser's reader is measured, but before merging the change must
+be reproduced against a live native client. If that client reads the field the
+way `pkg/ro/packet/address_bytes_test.go` models it, then the native client's
+dial is currently wrong too — a separate defect this plan does not fix.
 
 The client's 128-byte `unknown[128]` is an override: if it contains `:`,
 `ip:port` is split from it (`Network/PacketStructure.js:13948`). The fork
@@ -214,7 +246,7 @@ Each step is independently committable and green.
 | # | Change | Proves | DONE |
 |---|---|---|---|
 | 1 | `scripts/verify-robrowser.sh`, no runtime change | Emitted set against the client tables | Exits 0; per-opcode agreement |
-| 2 | Address byte order in `encode.go`, `char_encode.go`, test model | Browser dials the advertised host | Unit test decodes via the client algorithm; TCP green |
+| 2 | Fix the IP encoders (`encode.go`, `char_encode.go`) and the test model in `address_bytes_test.go` together | Browser dials the advertised host | Unit test decodes via the client algorithm; step 1 reports the disagreement; TCP green |
 | 3 | `gateway/app/conn.go`; handlers take `Conn` | Seam with zero behavior change | Existing suites pass |
 | 4 | WebSocket login listener (`gateway/app/ws.go`), origin, read limit, limiter | `CA_LOGIN` over WS | `TestRobrowserLogin` |
 | 5 | Char over WS; advertise WS char port per transport | `CH_ENTER`, list, `CH_SELECT_CHAR`, `HC_NOTIFY_ZONESVR` | `TestRobrowserChar` |
@@ -234,8 +266,14 @@ conformance assumption into a check.
   changed between the two, the client misparses even when lengths agree.
 - **The 2025 length table is the de-facto parser authority.** Found by a
   desync on one opcode when the server's table differs.
-- **Address byte order.** Found by the Node simulation; confirm against a live
-  native client before merge.
+- **Address byte order — confirmed defect.** The repo's bytes `01 00 00 7f`
+  are the reverse of the source pack's `7f 00 00 01`; commit `83d71df`
+  introduced the reversal and its test pins it. The native client's read model
+  is still unverified here: reproduce on a live native client before merge, and
+  treat a native-client dial defect as a separate fix if it reads via the
+  pinned model. Fixed by changing the encoders and
+  `pkg/ro/packet/address_bytes_test.go` together in step 2, after step 1 can
+  see the disagreement.
 - **Char and map reachability in a browser.** The client dials the advertised
   address and hardcodes `ws://`. Found by serving the page over HTTPS: mixed
   content blocks the dial. `socketProxy` is the escape hatch.
@@ -266,6 +304,9 @@ conformance assumption into a check.
 | Char to advertised address | `roBrowserLegacy:src/Engine/CharEngine.js:78-81` | `gateway/app/char.go:393-398` |
 | Map to advertised address | `roBrowserLegacy:src/Engine/CharEngine.js:842`, `MapEngine.js:161-166` | `gateway/app/char.go:415-427` |
 | IP read little-endian, rendered by `longToIP` | `roBrowserLegacy:src/Utils/BinaryReader.js:127`, `Network/NetworkManager.js:684` | `pkg/ro/packet/encode.go:168` |
+| Source pack bytes: ip `7f 00 00 01`, port `e9 17` for 127.0.0.1 | `third_party/rathenaThailand/src/login/loginclif.cpp:137` | `pkg/ro/packet/address_bytes_test.go` |
+| Repo bytes are their reverse: ip `01 00 00 7f`, port `e9 17` | `roBrowserLegacy:src/Utils/BinaryReader.js:127`, `Network/NetworkManager.js:684` | `pkg/ro/packet/encode.go:168`, `pkg/ro/packet/char_encode.go:177` |
+| Commit `83d71df` reversed the wire bytes; its test model (LE uint32, octets MSB-first) matches no verified client | — | `pkg/ro/packet/address_bytes_test.go:38`, `pkg/ro/packet/address_bytes_test.go:114` |
 | 128-byte `ip:port` override only on `:` | `roBrowserLegacy:src/Network/PacketStructure.js:13948-13987` | `pkg/ro/packet/encode.go:180` |
 | `htonl` bytes are octets in order | `third_party/rathenaThailand/src/login/loginclif.cpp:137` | `internal/modules/gateway/app/login.go:194` |
 | `langtype` to charset | `roBrowserLegacy:src/Utils/CodepageManager.js:108-137` | `pkg/ro/textenc/textenc.go:24-30` |
@@ -277,4 +318,6 @@ conformance assumption into a check.
 ## 8. Status
 
 NOT STARTED. No adapter, listener, script, or test here exists. The address
-byte-order finding in section 1 must be reproduced on a live client first.
+byte-order finding in section 1 is confirmed against the source pack and
+roBrowser's reader, but must still be reproduced on a live native client before
+it is merged.
