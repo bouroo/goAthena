@@ -8,17 +8,10 @@
 
 ## 1. Executive summary
 
-**goAthena** is a from-scratch Go re-engineering of the Ragnarok Online server,
-built as a **modular monolith** on domain-driven / clean-architecture principles.
-It targets **wire + data compatibility** with the Thai Classic client
-(**`PACKETVER 20250604`**) so that the existing client (`ClientROThailand`),
-the rAthena SQL schema, and the game-data YAMLs work as-is. (roBrowser /
-WebSocket support is on the roadmap, not yet wired.)
+**goAthena** is a from-scratch Go re-engineering of the Ragnarok Online server: a **modular monolith** on domain-driven / clean-architecture principles.
 
-The reference implementation is **rAthena** (`third_party/rathenaThailand`,
-Thai Classic fork). goAthena is **not** a line-for-line port: it keeps the
-*protocol and data* identical while re-expressing the game loop, persistence,
-and concurrency in idiomatic Go designed for horizontal scale-out.
+- **Target:** wire + data compatibility with the Thai Classic client (**`PACKETVER 20250604`**), so `ClientROThailand`, the rAthena SQL schema, and the game-data YAMLs work as-is. roBrowser / WebSocket support is scoped in `docs/plans/robrowser-legacy.md`, not yet wired.
+- **Reference:** **rAthena** (`third_party/rathenaThailand`, Thai Classic fork). Not a line-for-line port: protocol and data stay identical; the game loop, persistence, and concurrency are re-expressed in idiomatic Go for horizontal scale-out.
 
 ### Current state (verified)
 
@@ -26,15 +19,10 @@ and concurrency in idiomatic Go designed for horizontal scale-out.
 |---|---|---|
 | Repo `develop` tip | **Wiped greenfield** — `6a79d64 refactor: re-init project` removed 435 files / 78k lines, leaving only `README.md`, `LICENSE`, `docs/`, `third_party/` | `git show 6a79d64 --stat` |
 | Proven prior build | **Fully recoverable**, one commit back at `cea42f8` (442 tracked files) | `git ls-tree cea42f8` |
-| Upstream `main` | **M0–M7 merged** — `56d280b Greenfield modular-monolith rebuild + playable combat slice (M0–M7)` | `git log main` |
+| Upstream `main` | **M0-M7 merged** — `56d280b Greenfield modular-monolith rebuild + playable combat slice (M0-M7)` | `git log main` |
 | Third-party refs | Present as **git submodules** (`rathena`, `rathenaThailand`, `ignore = all`) | `.gitmodules` at HEAD |
 
-The re-init cleared the tree. The **verified `pkg/ro` kernel survives intact at
-`cea42f8`** (the prior app-layer modules, build config, and migrations also
-survive there as recoverable reference). **Phase 0 keeps the kernel verbatim and
-builds the application layer ground-up** (see §6) — the rebuild does **not**
-re-derive the already-proven protocol/crypto/stat math, and does **not**
-wholesale-restore the prior app layer.
+The re-init cleared the tree; the **verified `pkg/ro` kernel survives intact at `cea42f8`** (prior app-layer modules, build config, and migrations also survive there as recoverable reference). **Phase 0 keeps the kernel verbatim and builds the application layer ground-up** (see §6): it does **not** re-derive the already-proven protocol/crypto/stat math, and does **not** wholesale-restore the prior app layer.
 
 ---
 
@@ -42,26 +30,18 @@ wholesale-restore the prior app layer.
 
 ### 2.1 Process model
 
-A single deployable **modular monolith** — one `goathena` binary with three
-subcommands (`serve`, `migrate`, `version`). `serve` runs supervised listeners:
+A single deployable **modular monolith**: one `goathena` binary with three subcommands (`serve`, `migrate`, `version`). `serve` runs supervised listeners:
 
-- **Login** TCP `:6900` (the only static port the client knows — read from its `clientinfo.xml`)
-- **Character** TCP `:6121` (advertised to the client during the login→char handoff)
-- **Map** TCP `:5121` (a WebSocket / roBrowser listener is planned, not wired)
-- **HTTP** `/healthz` + `/readyz`; **gRPC** (ops)
+- **Login** TCP `:6900` — the only static port the client knows (read from its `clientinfo.xml`).
+- **Character** TCP `:6121` — advertised during the login→char handoff.
+- **Map** TCP `:5121` — a WebSocket / roBrowser listener is planned in `docs/plans/robrowser-legacy.md`, not wired.
+- **HTTP** `/healthz` + `/readyz`; **gRPC** (ops).
 
-Internally the server mirrors rAthena's tick model but with Go-native
-concurrency: a **fixed-timestep game loop at 50 Hz (20 ms)** drives AOI, timers,
-and combat; a goroutine-per-connection reader feeds a serializing dispatcher per
-entity so game-state mutation stays race-free without a global lock.
+Internally it mirrors rAthena's tick model with Go-native concurrency: a **fixed-timestep game loop at 50 Hz (20 ms)** drives AOI, timers, and combat; a goroutine-per-connection reader feeds a serializing dispatcher per entity so game-state mutation stays race-free without a global lock.
 
 ### 2.2 Bounded contexts
 
-Each concern is a module under `internal/modules/` owning its data invariants
-and exposing a narrow **domain port** (Go interface). Cross-module calls go
-through interfaces, never concrete types. Layering inside a module is
-clean-architecture: `domain` (pure) → `app` (use cases) → `infra` (adapters) →
-`di` (wiring). Dependency direction is strictly inward.
+Each concern is a module under `internal/modules/` owning its data invariants and exposing a narrow **domain port** (Go interface). Cross-module calls go through interfaces, never concrete types. Layering is clean-architecture: `domain` (pure) → `app` (use cases) → `infra` (adapters) → `di` (wiring); dependency direction is strictly inward.
 
 | Module | Owns | Status @ `cf4d622` (HEAD) |
 |---|---|---|
@@ -76,28 +56,19 @@ clean-architecture: `domain` (pure) → `app` (use cases) → `infra` (adapters)
 | `social` | Chat / friend / party / guild / mail | 🟡 chat ✅ (e3e46fc), friend ✅ (000009_friend), party ✅ (000008_party); guild/mail remain |
 | `transit` | Cross-map / cross-zone handshake | 🟡 cross-map warp landed (SetPosition + LeaveMap, 61 LOC); cross-zone handshake open |
 
-Combat is a `world` **app service** (no independent data) to avoid a
-`world → combat → world` cycle. Reference data (mob/item/skill tables) lives in
-the shared `pkg/ro` kernel; the `content` engine calls inventory/economy ports by
-injection, never the reverse.
+Combat is a `world` **app service** (no independent data) to avoid a `world → combat → world` cycle. Reference data (mob/item/skill tables) lives in the shared `pkg/ro` kernel; the `content` engine calls inventory/economy ports by injection, never the reverse.
 
 ### 2.3 Boundary enforcement (merge-blocking, not advisory)
 
 Three mechanisms, enforced from the first commit:
 
-1. **depguard** — a module may import a peer's `domain` only; importing a peer's
-   `app`/`infra`/`di` is denied. The composition root (`internal/app`) is
-   forbidden inside modules (would form a cycle).
-2. **`internal/app/arch_test.go`** — a stdlib source-walk assertion that catches
-   intra-module drift the linter cannot (e.g. a `domain` entity importing a
-   persistence driver). Runs in the unit gate.
-3. **shared value types** (`internal/shared/`) — `EntityID`, `Money`, `Position`
-   … type-system-enforced cross-module agreement on primitives.
+1. **depguard** — a module may import a peer's `domain` only; a peer's `app`/`infra`/`di` is denied, and the composition root (`internal/app`) is forbidden inside modules (would form a cycle).
+2. **`internal/app/arch_test.go`** — a stdlib source-walk assertion catching intra-module drift the linter cannot (e.g. a `domain` entity importing a persistence driver). Runs in the unit gate.
+3. **shared value types** (`internal/shared/`) — `EntityID`, `Money`, `Position` … type-system-enforced cross-module agreement on primitives.
 
 ### 2.4 The kernel — `pkg/ro` (carried verbatim, proven)
 
-Everything else builds on this; it is the most-verified code in the repo
-(57 test files). It is **not** re-derived.
+Everything else builds on this; it is the most-verified code in the repo (57 test files) and is **not** re-derived.
 
 | Package | Role |
 |---|---|
@@ -125,7 +96,7 @@ Everything else builds on this; it is the most-verified code in the repo
 | Cache / sessions | **Valkey** (Redis-fork) | Session keys, hot state, rate-limit counters |
 | Inter-service eventing | **NATS** *(planned)* | Configured (`config.yaml`, compose sidecar); no `nats.Connect` in the binary yet. Scale-out bus for when modules extract to separate binaries |
 | Game-server orchestration | **Agones** *(planned)* | Per-shard/per-map `GameServer` allocation on K8s; design seam only, no adapter wired |
-| Network | **gnet v2** (TCP) | Zero-copy event loop for the map protocol. A `coder/websocket` listener for roBrowser is planned, not wired |
+| Network | **gnet v2** (TCP) | Zero-copy event loop for the map protocol. A `coder/websocket` listener for roBrowser is planned in `docs/plans/robrowser-legacy.md`, not wired |
 | Migrations | **golang-migrate** (embedded `go:embed`) | Self-contained, idempotent, 11-wave schema |
 | DI | **samber/do v2** | Auditable, line-by-line wiring; infra singletons, plain-ctor use cases |
 | Observability | Prometheus `/metrics` | Live today. OpenTelemetry tracing + Grafana dashboards are planned |
@@ -135,102 +106,39 @@ Everything else builds on this; it is the most-verified code in the repo
 
 ## 4. Deployment strategy — hobbyist → enterprise
 
-A single binary and one image serve both ends; only the **surrounding topology**
-differs.
+A single binary and one image serve both ends; only the **surrounding topology** differs.
 
 ### Tier 1 — Hobbyist (single node)
-`podman compose up` — one `goathena` container with MariaDB + Valkey + NATS as
-sidecars. One process, one map zone, hundreds of concurrent players. No K8s.
-Lowest operational footprint. **Shipped and verified**: `task verify-tier1`
-checks that the running container carries this tree's commit stamp, that
-`/healthz`, `/readyz`, `/version` and `/metrics` all answer 200, and that a
-login is accepted rather than refused.
+
+`podman compose up` — one `goathena` container with MariaDB + Valkey + NATS as sidecars: one process, one map zone, hundreds of concurrent players, no K8s, lowest operational footprint. **Shipped and verified**: `task verify-tier1` checks the running container carries this tree's commit stamp, that `/healthz`, `/readyz`, `/version` and `/metrics` all answer 200, and that a login is accepted rather than refused.
 
 ### Tier 2 — Small fleet (self-hosted, a few nodes)
-Two or more `goathena` processes, each serving a **disjoint set of maps**,
-behind one shared Postgres (durable state), one shared Valkey (sessions, so
-any node can resume a login) and one shared NATS (the bus). **Shipped**:
-`deploy/tier2/compose.yml` + `task verify-tier2`.
 
-The nodes find each other through a **static route table**
-(`zone.directory.mode=static`): each node's configuration names the maps
-served by *another* node and that node's address. A map with no route is
-served by this process, so the table is the fleet minus one and no node
-redirects a client to itself.
+Two or more `goathena` processes, each serving a **disjoint set of maps**, behind one shared Postgres (durable state), one shared Valkey (sessions, so any node can resume a login) and one shared NATS (the bus). **Shipped**: `deploy/tier2/compose.yml` + `task verify-tier2`.
 
-The route table reaches the client through the **per-map address
-handoff**: the char server resolves the endpoint for the character's *own*
-map, so a character standing on a map another node serves is handed that
-node's address — the client dials whatever the handshake carries, and a
-node that always advertised its own address would put the character in
-the wrong world.
+- **Static route table** (`zone.directory.mode=static`): each node's config names the maps served by *another* node and that node's address. A map with no route is served by this process, so the table is the fleet minus one and no node redirects a client to itself.
+- **Per-map address handoff:** the char server resolves the endpoint for the character's *own* map, so a character on a map another node serves is handed that node's address — the client dials whatever the handshake carries. A node that always advertised its own address would put the character in the wrong world.
 
 ### Tier 3 — Enterprise (Kubernetes + Agones)
-- **Agones `Fleet`** allocates **per-zone (per-map-shard) `GameServer` processes**
-  — the natural unit of horizontal scale for a zone-based world. Each allocation
-  is an isolated game loop. **Shipped**: `deploy/k3s/base/zone-fleet.yaml`.
-- The modular monolith's bounded contexts (each already behind an interface)
-  extract into **separate binaries over NATS** as load demands: e.g. the
-  `economy` zeny-ledger becomes a dedicated, sharded service; `social` chat fans
-  out via NATS subjects. **Shipped**: NATS is in the tree and in both tiers'
-  manifests.
-- **PostgreSQL** for durable state; **Valkey** for hot cache; **OTel Collector**
-  → Prometheus/Grafana for telemetry. **Shipped** in `deploy/k3s/base/`.
-- Kustomize base + dev/prod/single overlays, Agones `FleetAutoscaler`, PDBs, and
-  a TCP ingress for the three client ports. **Shipped** in `deploy/k3s/`.
-  The roadmap said "Traefik ingress + rate-limit"; the manifests use the
-  nginx ingress class instead, because the game's protocol is raw TCP with a
-  length-prefixed frame, and an HTTP-path router cannot proxy it.
-- **The shard advertises the address Agones assigned it.** **Shipped**:
-  `internal/infrastructure/agones/allocation.go` reads the allocation from the
-  sidecar (`GetGameServer`) at boot, and the gateway advertises it
-  (`gateway.MapEndpointResolver`). The port policy is **Dynamic**, so Agones
-  picks an open host port and a node can carry several shards.
-- **The shard advertises the address of the shard that serves the
-  character's map.** **Shipped**: the char server resolves the endpoint for
-  the character's *own* map through the zone directory, not one fixed
-  address. A character standing on a map another shard serves must be
-  handed that shard's address — the client dials whatever the handshake
-  carries, and a shard that always advertised its own address would put
-  the character in the wrong world. The same mechanism carries Tier 2's
-  static route table, so both tiers redirect the client to the shard that
-  owns the map.
 
-**The fleet sizes on the players.** The shard publishes its connected-player
-count to the sidecar, Agones aggregates it across the fleet, and the
-`FleetAutoscaler`'s **Counter** policy sizes the fleet by it: the aggregate
-capacity covers the aggregate players, with spare capacity on top. **Shipped.**
-The Buffer and Schedule policies sit alongside it, because they cover the
-load the counter cannot see — a shard that is up but not yet loaded still has
-to exist before its first player arrives, and a cold start takes longer than
-a report interval.
+- **Agones `Fleet`** allocates **per-zone (per-map-shard) `GameServer` processes** — the natural unit of horizontal scale for a zone-based world; each allocation is an isolated game loop. **Shipped**: `deploy/k3s/base/zone-fleet.yaml`.
+- **Module extraction over NATS**: bounded contexts (each already behind an interface) extract into separate binaries as load demands — e.g. `economy` zeny-ledger becomes a dedicated sharded service; `social` chat fans out via NATS subjects. **Shipped**: NATS is in the tree and in both tiers' manifests.
+- **PostgreSQL** for durable state; **Valkey** for hot cache; **OTel Collector** → Prometheus/Grafana for telemetry. **Shipped** in `deploy/k3s/base/`.
+- Kustomize base + dev/prod/single overlays, Agones `FleetAutoscaler`, PDBs, and a TCP ingress for the three client ports. **Shipped** in `deploy/k3s/`. The manifests use the nginx ingress class instead of "Traefik ingress + rate-limit", because the game's protocol is raw TCP with a length-prefixed frame and an HTTP-path router cannot proxy it.
+- **Shard advertises the address Agones assigned it.** **Shipped**: `internal/infrastructure/agones/allocation.go` reads the allocation from the sidecar (`GetGameServer`) at boot, and the gateway advertises it (`gateway.MapEndpointResolver`). The port policy is **Dynamic**, so Agones picks an open host port and a node can carry several shards.
+- **Shard advertises the address of the shard serving the character's map.** **Shipped**: the char server resolves the endpoint for the character's *own* map through the zone directory, not one fixed address. A character on a map another shard serves must be handed that shard's address — the client dials whatever the handshake carries. The same mechanism carries Tier 2's static route table, so both tiers redirect the client to the shard that owns the map.
 
-**The addressing constraint.** The client is told the char and map
-endpoints inside `AC_ACCEPT_LOGIN`, and that handshake carries an IPv4
-address, not a hostname. Inside a cluster the shard advertises the
-allocation Agones gave it (the node address and the assigned port), which is
-runtime state no configuration can express. Outside the cluster the
-*login* port still needs the ingress's external address, so the prod
-overlay makes that an operator's explicit decision rather than a default
-that silently breaks.
+**The fleet sizes on the players.** The shard publishes its connected-player count to the sidecar, Agones aggregates it across the fleet, and the `FleetAutoscaler`'s **Counter** policy sizes the fleet by it: aggregate capacity covers the aggregate players, with spare capacity on top. **Shipped.** The Buffer and Schedule policies sit alongside it, covering load the counter cannot see — a shard that is up but not yet loaded must exist before its first player arrives, and a cold start takes longer than a report interval.
 
-The architectural seam is real today: `composition.go` wires the process via
-explicit ordered factories and every module is injectable behind an interface.
-The scale-out *plumbing* is partial — the Agones adapter, the allocation and
-the NATS connection are in the binary now, but versioned NATS subjects and
-the extraction of the bounded contexts into separate binaries remain future
-work.
+**The addressing constraint.** The client is told the char and map endpoints inside `AC_ACCEPT_LOGIN`, and that handshake carries an IPv4 address, not a hostname. Inside a cluster the shard advertises the allocation Agones gave it (node address and assigned port), runtime state no configuration can express. Outside the cluster the *login* port still needs the ingress's external address, so the prod overlay makes that an operator's explicit decision rather than a default that silently breaks.
+
+The architectural seam is real today: `composition.go` wires the process via explicit ordered factories and every module is injectable behind an interface. The scale-out *plumbing* is partial — the Agones adapter, the allocation and the NATS connection are in the binary now, but versioned NATS subjects and the extraction of the bounded contexts into separate binaries remain future work.
 
 ---
 
 ## 5. Milestone roadmap
 
-The re-init wiped the tree; the rebuild re-lands each milestone fresh (keep the
-`pkg/ro` kernel, rewrite the app layer on the framework stack). **M0–M7 are
-re-landed and proven** in the new tree; **M8–M12 have landed in slices**;
-**M13's scale-out has landed with all three deployment tiers shipped and
-verified**; M14's hardening is largely closed. **Dual-client
-(roBrowser/WebSocket) and PACKETVER decoupling are not started.**
+The re-init wiped the tree; the rebuild re-lands each milestone fresh (keep the `pkg/ro` kernel, rewrite the app layer on the framework stack). **M0-M7 are re-landed and proven**; **M8-M12 have landed in slices**; **M13's scale-out has landed with all three deployment tiers shipped and verified**; M14's hardening is largely closed. **Dual-client (roBrowser/WebSocket) and PACKETVER decoupling are not started; the roBrowserLegacy work is scoped in `docs/plans/robrowser-legacy.md`.**
 
 | Milestone | Scope | Status |
 |---|---|---|
@@ -251,18 +159,13 @@ verified**; M14's hardening is largely closed. **Dual-client
 | **M14** Hardening | Prometheus /metrics + Docker compose verified (36MB distroless, e2e login) | 🟡 partial — /metrics + compose e2e + security review (F-01..F-07 closed incl. variable-frame length cap) + gosec/govulncheck gates live + login-load baseline recorded (`task loadtest`, ≈1000 logins/s zero-error) + OTel span coverage at every process boundary (client frame, login attempt, NATS hop with traceparent propagation) + `goathena_gateway_unknown_opcodes_total` probe signal |
 | **M15** Source-pack protocol | The Thai fork as the primary protocol target; upstream as the compatibility set | ✅ — the source pack is the authority: every opcode and wire length resolves from the installed source pack at boot, from the source's own runtime packet table ([ADR 0004](adr/0004-source-pack-is-the-protocol-authority.md)). The port found ≈15 wire values the branch had hand-derived wrongly (frame lengths, field offsets, opcodes) and corrected them against the source; the warehouse now speaks the source's kafra protocol instead of an invented 0x07e3-0x07eb range. The source pack and client family are operator configuration (`client_source` / `client_variant`), the reference data and NPC corpus follow the selected pack, and the fork's `vip_storage` table is a migration. Both corpora compile (1209 fork scripts + 1138 upstream). Live-verified: login succeeds on all four (pack × family) combinations. |
 
-**Effort weighting** (from `rathena-subsystem-size-risk-profile`): the protocol/
-crypto/path work is a few hundred lines and **done**; the real effort is the
-**script VM (`script.cpp` 29k LOC), skills (16k), and combat (9k)**. Milestones
-M9–M10 carry the dominant risk.
+**Effort weighting** (from `rathena-subsystem-size-risk-profile`): the protocol/crypto/path work is a few hundred lines and **done**; the real effort is the **script VM (`script.cpp` 29k LOC), skills (16k), and combat (9k)**. Milestones M9-M10 carry the dominant risk.
 
 ---
 
 ## 6. Implementation methodology — loop engineering
 
-Each phase follows **THINK → ACT → PROVE → GROW** and ends with a local commit.
-A phase is "done" only when executable evidence (command + exit code) confirms
-it — never when the code merely looks right.
+Each phase follows **THINK → ACT → PROVE → GROW** and ends with a local commit. A phase is "done" only when executable evidence (command + exit code) confirms it — never when the code merely looks right.
 
 ### Verify gates (every phase)
 
@@ -294,19 +197,9 @@ it — never when the code merely looks right.
 
 ### Phase 0 — recovery decision (recorded)
 
-The re-init wiped the tree but the proven kernel survives at `cea42f8`. The
-chosen path: **keep the verified `pkg/ro` kernel verbatim** — do **not**
-re-derive protocol/crypto/stat math (months of correctness risk, zero benefit) —
-and **build the application layer (modules, infrastructure, `cmd`, composition
-root) ground-up with efficiency as a first-class design goal.** No wholesale
-restore; the prior app layer is treated as recoverable reference, not reused.
+The re-init wiped the tree but the proven kernel survives at `cea42f8`. Chosen path: **keep the verified `pkg/ro` kernel verbatim** — do **not** re-derive protocol/crypto/stat math (months of correctness risk, zero benefit) — and **build the application layer (modules, infrastructure, `cmd`, composition root) ground-up with efficiency as a first-class design goal.** No wholesale restore; the prior app layer is recoverable reference, not reused.
 
-One kernel defect was found and fixed in this phase: `pkg/ro/athenaconf`
-imported the app-layer `internal/config` (an inward dependency that would make
-the kernel unbuildable without the app layer). Decoupled by introducing a
-kernel-local `athenaconf.Config`/`athenaconf.Identity` apply target; the app
-layer will map or embed these fields. The `third_party/` submodules are
-untouched.
+One kernel defect was found and fixed in this phase: `pkg/ro/athenaconf` imported the app-layer `internal/config` (an inward dependency that would make the kernel unbuildable without the app layer). Decoupled with a kernel-local `athenaconf.Config`/`athenaconf.Identity` apply target; the app layer will map or embed these fields. The `third_party/` submodules are untouched.
 
 ---
 
@@ -323,6 +216,4 @@ untouched.
 | Script corpus + spawns | `npc/`, `npcTH/` (~1.2k spawn files each) |
 | SQL schema | `sql-files/main.sql` (reserved-word cols `int`/`rename`/`key` need back-quoting) |
 
-goAthena's source truth for legacy behavior, packet formats, script dialect, map
-file formats, schema, and game-data YAMLs is the upstream rAthena C/C++ codebase,
-checked out locally for reference only; nothing is vendored into goAthena.
+goAthena's source truth for legacy behavior, packet formats, script dialect, map file formats, schema, and game-data YAMLs is the upstream rAthena C/C++ codebase, checked out locally for reference only; nothing is vendored into goAthena.
