@@ -299,6 +299,10 @@ func newMapServer(
 	if err != nil {
 		return nil, err
 	}
+	npcs, err := loadNPCs(cfg, wanted, log)
+	if err != nil {
+		return nil, err
+	}
 	mobs, items, jobs, exp := loadGameData(cfg.Map.DataDir, log)
 
 	advertiseMap(ctx, cfg, shared.zones, log)
@@ -308,6 +312,7 @@ func newMapServer(
 		Grids:      grids,
 		Spawn:      world.Spawn{Map: cfg.Map.SpawnMap, X: cfg.Map.SpawnX, Y: cfg.Map.SpawnY},
 		Spawns:     spawns,
+		NPCs:       npcs,
 		RespawnMS:  cfg.Map.RespawnMS,
 		DropItem:   cfg.Map.DropItem,
 		DropAmount: cfg.Map.DropAmount,
@@ -316,6 +321,7 @@ func newMapServer(
 		Jobs:       jobs,
 		Exp:        exp,
 		Inventory:  persistence.Items{DB: db},
+		Storage:    persistence.Items{DB: db},
 		Context:    ctx,
 		Log:        log,
 	}, nil
@@ -353,6 +359,25 @@ func loadSpawns(cfg config.Config, wanted map[string]bool, log *slog.Logger) ([]
 	log.Info("map spawns loaded", "files", len(cfg.Map.SpawnFiles), "lines", len(spawns),
 		"mobs", perMap)
 	return spawns, nil
+}
+
+// loadNPCs parses the configured NPC script files for the served maps. A file
+// that fails to parse stops the boot: a script NPC that silently disappears
+// looks exactly like a map that never had one.
+func loadNPCs(cfg config.Config, wanted map[string]bool, log *slog.Logger) ([]world.NPC, error) {
+	if len(cfg.Map.NPCFiles) == 0 {
+		return nil, nil
+	}
+	npcs, err := world.LoadNPCs(cfg.Map.NPCFiles, wanted)
+	if err != nil {
+		return nil, fmt.Errorf("map npcs: %w", err)
+	}
+	perMap := make(map[string]int, len(cfg.Map.Maps))
+	for _, n := range npcs {
+		perMap[n.Map]++
+	}
+	log.Info("map npcs loaded", "files", len(cfg.Map.NPCFiles), "npc", perMap)
+	return npcs, nil
 }
 
 // sortedKeys is the served map list in a stable order, for log comparison.

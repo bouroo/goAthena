@@ -162,6 +162,12 @@ func (f *fakeInventory) DeleteInventory(_ context.Context, id uint32) error {
 	return fmt.Errorf("no inventory row %d", id)
 }
 
+func (f *fakeInventory) rowsSnapshot() []persistence.Item {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]persistence.Item(nil), f.rows...)
+}
+
 func (f *fakeInventory) last() (persistence.Item, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -188,6 +194,92 @@ func testGrid(t *testing.T) *mapcache.Map {
 	cells := make([]mapcache.Cell, 10*10)
 	cells[1+1*10] = 1
 	return &mapcache.Map{Name: testMap, Xs: 10, Ys: 10, Cells: cells}
+}
+
+// fakeStorage is an in-memory kafra table, keyed by account.
+type fakeStorage struct {
+	mu   sync.Mutex
+	rows []persistence.Item
+	next uint32
+	err  error
+	// inv is where the inventory half of a move lands; nil drops it, which
+	// only a test that asserts the storage side alone may do.
+	inv *fakeInventory
+}
+
+func (f *fakeStorage) Storage(_ context.Context, accountID uint32) ([]persistence.Item, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
+	var out []persistence.Item
+	for _, r := range f.rows {
+		if r.OwnerID == accountID {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeStorage) InsertStorage(_ context.Context, accountID uint32, it persistence.Item) (uint32, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return 0, f.err
+	}
+	f.next++
+	it.ID, it.OwnerID = f.next, accountID
+	f.rows = append(f.rows, it)
+	return it.ID, nil
+}
+
+func (f *fakeStorage) UpdateAmount(_ context.Context, table string, id uint32, amount uint16) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return f.err
+	}
+	if table != "storage" {
+		if f.inv == nil {
+			return nil
+		}
+		return f.inv.UpdateInventoryAmount(context.Background(), id, amount)
+	}
+	for i := range f.rows {
+		if f.rows[i].ID == id {
+			f.rows[i].Amount = amount
+			return nil
+		}
+	}
+	return fmt.Errorf("no storage row %d", id)
+}
+
+func (f *fakeStorage) Delete(_ context.Context, table string, id uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return f.err
+	}
+	if table != "storage" {
+		if f.inv == nil {
+			return nil
+		}
+		return f.inv.DeleteInventory(context.Background(), id)
+	}
+	for i := range f.rows {
+		if f.rows[i].ID == id {
+			f.rows = append(f.rows[:i], f.rows[i+1:]...)
+			return nil
+		}
+	}
+	return fmt.Errorf("no storage row %d", id)
+}
+
+func (f *fakeStorage) all() []persistence.Item {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]persistence.Item(nil), f.rows...)
 }
 
 // newServer starts the map role for a character standing at 5,5 with the
@@ -284,6 +376,7 @@ func newServerSetup(t *testing.T, inv Inventory, items *data.Items, mobs *data.M
 		Characters: chrs,
 		Sessions:   store,
 		Grids:      map[string]*mapcache.Map{testMap: testGrid(t)},
+		Served:     map[string]bool{testMap: true},
 		Inventory:  inv,
 		Items:      items,
 		Log:        slog.New(slog.DiscardHandler),
@@ -294,6 +387,7 @@ func newServerSetup(t *testing.T, inv Inventory, items *data.Items, mobs *data.M
 	srv.Mobs = mobs
 	srv.Shard = NewShard(ctx, ShardConfig{
 		Grids:       srv.Grids,
+		Served:      srv.Served,
 		Spawns:      spawns,
 		Mobs:        mobs,
 		Items:       items,
@@ -445,6 +539,36 @@ func readPacket(t *testing.T, conn net.Conn) (uint16, []byte) {
 		return opcode, rest
 	case protocol.HeaderZCItemPickupAck:
 		rest := make([]byte, 68)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderZCSayDialog, protocol.HeaderZCMenuList, protocol.HeaderZCInventoryStart,
+		protocol.HeaderZCStoreItemListNormal, protocol.HeaderZCStoreItemListEquip:
+		lenBuf := make([]byte, 2)
+		readFull(t, conn, lenBuf)
+		body := make([]byte, int(binary.LittleEndian.Uint16(lenBuf))-4)
+		readFull(t, conn, body)
+		return opcode, body
+	case protocol.HeaderZCWaitDialog, protocol.HeaderZCCloseDialog, protocol.HeaderZCOpenEditDlg,
+		protocol.HeaderZCStoreItemCount:
+		rest := make([]byte, 4)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderZCInventoryEnd:
+		rest := make([]byte, 2)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderZCAddItemToStore:
+		rest := make([]byte, 56)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderZCDeleteItemFromStore, protocol.HeaderZCDeleteItemFromBody:
+		rest := make([]byte, 6)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderZCCloseStore:
+		return opcode, nil
+	case protocol.HeaderZCNpcAckMapMove:
+		rest := make([]byte, 20)
 		readFull(t, conn, rest)
 		return opcode, rest
 	default:

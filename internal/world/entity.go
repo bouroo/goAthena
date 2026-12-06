@@ -12,6 +12,10 @@ const (
 	kindPlayer kind = iota
 	kindMob
 	kindItem
+	// kindNpc is a script NPC: a fixed object that never walks or fights,
+	// drawn as the fork's BL_NPC with objecttype 6 (NPC_EVT_TYPE,
+	// clif_bl_type, src/map/clif.cpp:376).
+	kindNpc
 )
 
 // Entity id ranges the fork reserves: mobs take NPC ids from START_NPC_NUM
@@ -103,6 +107,13 @@ type entity struct {
 	// save merges live HP and experience into the same row, and so the map
 	// role never re-reads it mid-session.
 	char persistence.Character
+	// npc is a script NPC's parsed definition; nil for every other kind.
+	npc *NPC
+	// dlg is a player's open NPC conversation; nil when none runs.
+	dlg *dialog
+	// storage is a player's kafra rows, read on entry and updated by every
+	// move, so the window does not read the database per open.
+	storage []persistence.Item
 	// fighting marks a mob with a queued swing, so one target does not
 	// re-arm the attack timer per hit.
 	fighting bool
@@ -267,8 +278,11 @@ func buildEntry(e *entity) {
 		}
 	default:
 		objectType := objectTypeMob
-		if e.kind == kindPlayer {
+		switch e.kind {
+		case kindPlayer:
 			objectType = objectTypePC
+		case kindNpc:
+			objectType = objectTypeNPC
 		}
 		e.entry = e.look.idleEntry(e.id, e.charID, e.x, e.y, e.dir, objectType, e.name)
 	}

@@ -33,6 +33,10 @@ const TickInterval = 20
 const (
 	objectTypePC  uint8 = 0
 	objectTypeMob uint8 = 5
+	// objectTypeNPC is NPC_EVT_TYPE, which clif_bl_type returns for a BL_NPC
+	// whose sprite is not a player class and not a mob id (clif.cpp:368-379;
+	// the 20170726+ branch returns 0x6 unless the sprite is a mob_db id).
+	objectTypeNPC uint8 = 6
 )
 
 // ZC_NOTIFY_VANISH type bytes: CLR_OUTSIGHT and CLR_DEAD (src/map/clif.hpp:356,

@@ -61,6 +61,11 @@ type Server struct {
 	// Spawns are the parsed spawn lines. They are handed to a Shard this
 	// Server builds itself.
 	Spawns []SpawnPoint
+	// NPCs are the parsed script NPCs, likewise.
+	NPCs []NPC
+	// Served is the map set this shard answers for. Empty falls back to the
+	// Grids keys, which is what a test server has.
+	Served map[string]bool
 	// RespawnMS is the default respawn delay for a spawn line without one.
 	RespawnMS int64
 	// DropItem and DropAmount are the fallback loot of a mob mob_db.yml does
@@ -79,6 +84,8 @@ type Server struct {
 	Exp *data.ExpTable
 	// Inventory is the repository a pickup persists the item through.
 	Inventory Inventory
+	// Storage is the kafra repository: an account's stored rows.
+	Storage Storage
 	// Spawn is where a character without a stored position starts. A zero
 	// value falls back to rAthena's prontera 156,191.
 	Spawn Spawn
@@ -103,6 +110,15 @@ type Inventory interface {
 	DeleteInventory(ctx context.Context, id uint32) error
 }
 
+// Storage is the kafra repository the role needs. persistence.Items satisfies
+// it.
+type Storage interface {
+	Storage(ctx context.Context, accountID uint32) ([]persistence.Item, error)
+	InsertStorage(ctx context.Context, accountID uint32, it persistence.Item) (uint32, error)
+	UpdateAmount(ctx context.Context, table string, id uint32, amount uint16) error
+	Delete(ctx context.Context, table string, id uint32) error
+}
+
 // Spawn is a map position.
 type Spawn struct {
 	Map  string
@@ -125,6 +141,9 @@ type state struct {
 	// inv is the character's inventory rows, read once for the status burst
 	// and handed to the shard with the player.
 	inv []persistence.Item
+	// storage is the account's kafra rows, read on entry and handed to the
+	// shard with the player.
+	storage []persistence.Item
 	// shard is the world this connection is registered in, nil before entry.
 	shard *Shard
 }
@@ -168,6 +187,14 @@ func (s *Server) handlers() map[uint16]frameHandler {
 		protocol.HeaderCZActionRequest:   s.handleAction,
 		protocol.HeaderCZItemPickup:      s.handlePickup,
 		protocol.HeaderCZUseItem:         s.handleUseItem,
+		protocol.HeaderCZContactNPC:      s.handleContact,
+		protocol.HeaderCZNextDialog:      s.handleNext,
+		protocol.HeaderCZSelectMenu:      s.handleSelect,
+		protocol.HeaderCZInputEditDlg:    s.handleInput,
+		protocol.HeaderCZCloseDialog:     s.handleCloseDialog,
+		protocol.HeaderCZMoveToStorage:   s.handleMoveToStorage,
+		protocol.HeaderCZMoveFromStorage: s.handleMoveFromStorage,
+		protocol.HeaderCZCloseStorage:    s.handleCloseStorage,
 		protocol.HeaderCZReqWearEquip:    s.handleEquip,
 		protocol.HeaderCZReqTakeoffEquip: s.handleUnequip,
 		protocol.HeaderCZTickSend: func(sess *gonet.Session, st *state, _ protocol.Frame) error {
@@ -285,10 +312,16 @@ func (s *Server) handleLoadEnd(sess *gonet.Session, st *state) error {
 	if err != nil {
 		return err
 	}
+	storage, err := s.storageRows(s.context(), st.accountID)
+	if err != nil {
+		return err
+	}
+	st.storage = storage
 	shard.AddPlayer(Player{
 		ID: st.accountID, CharID: st.charID, Name: st.char.Name,
 		Map: st.mapName, Sess: sess, Char: st.char, Inventory: st.inv,
-		X: st.x, Y: st.y, Dir: st.dir, Speed: protocol.DefaultWalkSpeed,
+		Storage: storage,
+		X:       st.x, Y: st.y, Dir: st.dir, Speed: protocol.DefaultWalkSpeed,
 		Entry: entry,
 	})
 	st.spawned = true
@@ -498,6 +531,15 @@ func (s *Server) inventory(ctx context.Context, charID uint32) ([]persistence.It
 	return s.Inventory.Inventory(ctx, charID)
 }
 
+// storageRows reads an account's kafra rows, treating a nil repository as
+// empty.
+func (s *Server) storageRows(ctx context.Context, accountID uint32) ([]persistence.Item, error) {
+	if s.Storage == nil {
+		return nil, nil
+	}
+	return s.Storage.Storage(ctx, accountID)
+}
+
 // standEntry is the ZC_NOTIFY_STANDENTRY11 that makes the character appear.
 func (s *Server) standEntry(st *state) ([]byte, error) {
 	ch := &st.char
@@ -548,6 +590,11 @@ func (s *Server) standEntry(st *state) ([]byte, error) {
 func (s *Server) handleWalk(_ *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed {
 		return errors.New("world: not entered")
+	}
+	// pc_cant_act: a walk while a dialog or the kafra window is open is
+	// dropped without an answer (clif_parse_WalkToXY, src/map/clif.cpp:11413).
+	if s.blockAction(st) {
+		return nil
 	}
 	walk, err := protocol.DecodeCZRequestWalk(f.Body)
 	if err != nil {
@@ -601,6 +648,11 @@ func (s *Server) handleAction(sess *gonet.Session, st *state, f protocol.Frame) 
 	if !st.authed {
 		return errors.New("world: not entered")
 	}
+	// pc_cant_act covers the sit/stand and attack requests too: the fork
+	// drops them silently while a script holds the player.
+	if s.blockAction(st) {
+		return nil
+	}
 	act, err := protocol.DecodeCZActionRequest(f.Body)
 	if err != nil {
 		return err
@@ -640,6 +692,9 @@ func (s *Server) handleAction(sess *gonet.Session, st *state, f protocol.Frame) 
 // database handle.
 func (s *Server) handlePickup(_ *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed || st.shard == nil {
+		return nil
+	}
+	if s.blockAction(st) {
 		return nil
 	}
 	pickup, err := protocol.DecodeCZItemPickup(f.Body)
@@ -762,6 +817,9 @@ func serverIndex(client uint16) int { return int(client) - 2 }
 // row write. The repository call travels as a closure, because the shard must
 // not hold a database handle.
 func (s *Server) handleUseItem(_ *gonet.Session, st *state, f protocol.Frame) error {
+	if s.blockAction(st) {
+		return nil
+	}
 	if !st.authed || st.shard == nil {
 		return nil
 	}
@@ -784,6 +842,9 @@ func (s *Server) handleUseItem(_ *gonet.Session, st *state, f protocol.Frame) er
 
 // handleEquip is CZ_REQ_WEAR_EQUIP.
 func (s *Server) handleEquip(_ *gonet.Session, st *state, f protocol.Frame) error {
+	if s.blockAction(st) {
+		return nil
+	}
 	if !st.authed || st.shard == nil {
 		return nil
 	}
@@ -803,6 +864,9 @@ func (s *Server) handleEquip(_ *gonet.Session, st *state, f protocol.Frame) erro
 
 // handleUnequip is CZ_REQ_TAKEOFF_EQUIP.
 func (s *Server) handleUnequip(_ *gonet.Session, st *state, f protocol.Frame) error {
+	if s.blockAction(st) {
+		return nil
+	}
 	if !st.authed || st.shard == nil {
 		return nil
 	}

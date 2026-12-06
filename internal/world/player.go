@@ -19,9 +19,12 @@ type Player struct {
 	// on each one decides what the status matrix gets, and an item use or
 	// equip updates them through the map role's repository.
 	Inventory []persistence.Item
-	X, Y      uint16
-	Dir       uint8
-	Speed     uint16
+	// Storage is the account's kafra rows, read on entry so opening the
+	// window needs no database round trip.
+	Storage []persistence.Item
+	X, Y    uint16
+	Dir     uint8
+	Speed   uint16
 	// Entry is the ZC_NOTIFY_STANDENTRY11 that makes the character appear. A
 	// nil Entry is built from Char.
 	Entry []byte
@@ -64,6 +67,7 @@ func (s *Shard) AddPlayer(p Player) {
 		e.look = appearanceOf(p.Char, 0)
 		e.char = p.Char
 		e.inv = p.Inventory
+		e.storage = p.Storage
 		e.loadout = loadoutOf(e.inv, s.items)
 		e.loadout.aspdBase = s.baseASPD(e.char.Class, e.loadout.weaponType)
 		e.stats = playerStats(&e.char, e.loadout)

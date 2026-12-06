@@ -31,6 +31,8 @@ type Shard struct {
 	maps   map[string]*mapState
 	ents   map[uint32]*entity
 	spawns []*spawnState
+	npcs   []NPC
+	served map[string]bool
 	timers []*timer
 
 	nextMob  uint32
@@ -62,6 +64,11 @@ type ShardConfig struct {
 	Grids map[string]*mapcache.Map
 	// Spawns are the parsed spawn lines of every served map.
 	Spawns []SpawnPoint
+	// NPCs are the parsed script NPCs of every served map.
+	NPCs []NPC
+	// Served is the set of maps this shard answers for. A script warp to a
+	// map outside it needs the zone handoff and is refused (M9).
+	Served map[string]bool
 	// RespawnMS is the delay a spawn line without its own delay uses. Its
 	// default is npc_parse_mob's 5000 (src/map/npc.cpp:5222); the fork's
 	// battle_config.mob_respawn_time is the floor (1000,
@@ -146,6 +153,8 @@ func newShard(cfg ShardConfig) *Shard {
 	for i := range cfg.Spawns {
 		s.spawns = append(s.spawns, &spawnState{point: cfg.Spawns[i]})
 	}
+	s.npcs = cfg.NPCs
+	s.served = cfg.Served
 	return s
 }
 
@@ -206,8 +215,14 @@ func (s *Shard) boot() {
 			s.spawnMob(sp)
 		}
 	}
+	for i := range s.npcs {
+		s.spawnNPC(s.npcs[i])
+	}
 	if len(s.spawns) > 0 {
 		s.logger().Info("world: mobs spawned", "spawn_lines", len(s.spawns))
+	}
+	if len(s.npcs) > 0 {
+		s.logger().Info("world: npcs spawned", "npcs", len(s.npcs))
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/bouroo/goAthena/internal/protocol"
@@ -347,7 +348,10 @@ func enterWalk(mapAddr string, aid, charID, authCode uint32, sex uint8, name str
 	}
 	if mob.id == 0 {
 		fmt.Println("combat: no mob found within the search radius, skipping the attack step")
-		return inventLeg(conn, 0)
+		if err := inventLeg(conn, 0); err != nil {
+			return err
+		}
+		return npcLeg(conn, units)
 	}
 	// A bare hand reaches one cell and v1 does not path toward a target
 	// (a mob chases, a player rather walks). Stand beside it first.
@@ -358,7 +362,10 @@ func enterWalk(mapAddr string, aid, charID, authCode uint32, sex uint8, name str
 	if err != nil {
 		return err
 	}
-	return inventLeg(conn, hp)
+	if err := inventLeg(conn, hp); err != nil {
+		return err
+	}
+	return npcLeg(conn, units)
 }
 
 // inventLeg is M7's evidence path. The kit is char.start_items, whose rows the
@@ -539,8 +546,11 @@ func reportArea(conn net.Conn) (units []unit) {
 				return units
 			}
 			kind := "player"
-			if body[0] == 5 {
+			switch body[0] {
+			case 5:
 				kind = "mob"
+			case 6:
+				kind = "npc"
 			}
 			seen++
 			u := unit{
@@ -975,6 +985,385 @@ func restart(conn net.Conn) error {
 	return nil
 }
 
+// npcLeg is M8's evidence path: open the kafra window and move the Red Potion
+// in and back out, then click the guide, read its dialog, pick a menu entry and
+// take its warp.
+//
+// The NPCs come from scripts/npc_demo.txt at prt_fild08 197,200 (Kafra) and
+// 203,200 (Guide) — three cells either side of the compose stack's start cell
+// (200,200) — so the area burst that follows the stand entry already holds
+// them. The kafra leg runs first because the guide's warp leaves the map.
+func npcLeg(conn net.Conn, units []unit) error {
+	guide, kafra := findNPCs(units)
+	if guide.id == 0 && kafra.id == 0 {
+		// The character's stored position can be anywhere on the field
+		// (every leg here moves it, and the row is saved on disconnect),
+		// so walk back to the cell scripts/npc_demo.txt places its NPCs
+		// beside: prt_fild08 200,200, the compose stack's start.
+		fmt.Println("npc: no demo NPC in view, walking to the demo anchor 200,200")
+		units = append(units, walkToCell(conn, 200, 200)...)
+		guide, kafra = findNPCs(units)
+	}
+	if kafra.id == 0 {
+		fmt.Println("npc: no Kafra in view, skipping the storage leg (see scripts/npc_demo.txt)")
+	} else {
+		fmt.Printf("npc: kafra %s (#%d) at %d,%d\n", kafra.name, kafra.id, kafra.x, kafra.y)
+		if err := approachNPC(conn, kafra); err != nil {
+			return err
+		}
+		if err := storageLeg(conn, kafra.id); err != nil {
+			return err
+		}
+	}
+	if guide.id == 0 {
+		fmt.Println("npc: no Guide in view, skipping the dialog leg")
+		return nil
+	}
+	fmt.Printf("npc: guide %s (#%d) at %d,%d\n", guide.name, guide.id, guide.x, guide.y)
+	if err := approachNPC(conn, guide); err != nil {
+		return err
+	}
+	if err := contactNPC(conn, guide.id); err != nil {
+		return err
+	}
+	// The guide's script: mes, next, mes, select, mes, warp, close.
+	if err := readDialog(conn, "ask"); err != nil {
+		return err
+	}
+	if err := writeFrame(conn, 0x00B9, u32Body(guide.id)); err != nil { // CZ_NEXT_DIALOG
+		return fmt.Errorf("npc: next: %w", err)
+	}
+	if err := readDialog(conn, "menu"); err != nil {
+		return err
+	}
+	// Entry 1 is "Prontera", which the script's warp then sends.
+	if err := writeFrame(conn, 0x00B8, choiceBody(guide.id, 1)); err != nil { // CZ_SELECT_MENU
+		return fmt.Errorf("npc: select: %w", err)
+	}
+	return readWarp(conn)
+}
+
+// approachNPC walks to the cell beside an NPC, which npc_checknear requires:
+// the click is refused outside the AREA_SIZE+1 square (src/map/npc.cpp:2143).
+func approachNPC(conn net.Conn, npc unit) error {
+	tx, ty := npc.x, npc.y
+	if npc.y > 1 {
+		ty = npc.y - 1
+	}
+	walkToCell(conn, tx, ty)
+	return nil
+}
+
+// findNPCs picks the demo guide and kafra out of an area burst.
+func findNPCs(units []unit) (guide, kafra unit) {
+	for _, u := range units {
+		switch {
+		case u.kind == "npc" && strings.HasPrefix(u.name, "Guide"):
+			guide = u
+		case u.kind == "npc" && strings.HasPrefix(u.name, "Kafra"):
+			kafra = u
+		}
+	}
+	return guide, kafra
+}
+
+// walkToCell walks one leg toward a cell and returns the entities that came
+// into view on the way. The destination is capped at one plan's length, which
+// is the shard's MAX_WALKPATH.
+func walkToCell(conn net.Conn, x, y uint16) (units []unit) {
+	walk := make([]byte, 3)
+	protocol.PackPosDir(walk, x, y, 0)
+	if err := writeFrame(conn, 0x0881, walk); err != nil {
+		return nil
+	}
+	prev := readTimeout
+	readTimeout = 250 * time.Millisecond
+	defer func() {
+		readTimeout = prev
+		_ = conn.SetReadDeadline(time.Now().Add(prev))
+	}()
+	for {
+		opcode, body, err := readMapPacket(conn)
+		if err != nil {
+			return units
+		}
+		switch opcode {
+		case 0x0087: // the walk started; give it time to play out
+			readTimeout = 4 * time.Second
+		case 0x09FF:
+			kind := "player"
+			switch body[0] {
+			case 5:
+				kind = "mob"
+			case 6:
+				kind = "npc"
+			}
+			u := unit{
+				id:   binary.LittleEndian.Uint32(body[1:]),
+				kind: kind, name: cString(body[80:104]),
+				x: uint16(body[59])<<2 | uint16(body[60])>>6,
+				y: uint16(body[60]&0x3f)<<4 | uint16(body[61])>>4,
+			}
+			units = append(units, u)
+			fmt.Printf("area: %s %s (#%d) at %d,%d\n", u.kind, u.name, u.id, u.x, u.y)
+		}
+	}
+}
+
+// readWarp waits for the script's ZC_NPCACK_MAPMOVE, prints it, then drains
+// the stand entry and the close button the rest of the block produces.
+func readWarp(conn net.Conn) error {
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return err
+	}
+	warped := false
+	for {
+		opcode, body, err := readMapPacket(conn)
+		if err != nil {
+			if warped {
+				return nil
+			}
+			return fmt.Errorf("npc: no warp packet: %w", err)
+		}
+		switch opcode {
+		case 0x0091: // ZC_NPCACK_MAPMOVE
+			fmt.Printf("npc: warp %s %d,%d\n", cString(body[:16]),
+				binary.LittleEndian.Uint16(body[16:]), binary.LittleEndian.Uint16(body[18:]))
+			warped = true
+		case 0x00B4:
+			fmt.Printf("dialog: %s\n", cString(body[4:]))
+		case 0x00B6:
+			fmt.Println("dialog: [close]")
+			return nil
+		case 0x09FF, 0x09FD, 0x0080, 0x009D, 0x00A1, 0x0ADD:
+			// The warp's own area traffic.
+		}
+	}
+}
+
+// storageLeg walks one kafra dialog: mes, next, menu, storage, then the move
+// in, the move out and the close. Each ack is printed as it arrives.
+//
+//nolint:gocyclo // one leg per wire exchange, in order
+func storageLeg(conn net.Conn, npcID uint32) error {
+	if err := contactNPC(conn, npcID); err != nil {
+		return err
+	}
+	if err := readDialog(conn, "ask"); err != nil {
+		return err
+	}
+	if err := writeFrame(conn, 0x00B9, u32Body(npcID)); err != nil {
+		return fmt.Errorf("kafra: next: %w", err)
+	}
+	if err := readDialog(conn, "menu"); err != nil {
+		return err
+	}
+	if err := writeFrame(conn, 0x00B8, choiceBody(npcID, 1)); err != nil { // "Use storage"
+		return fmt.Errorf("kafra: select: %w", err)
+	}
+	// The window burst: start, the rows, end, count.
+	if err := readStorageWindow(conn); err != nil {
+		return err
+	}
+
+	// Move one Red Potion in: client index 4 is the stack's slot (the start
+	// kit's third row). One unit rather than the stack, so the leg does not
+	// depend on how many the potion test already healed with.
+	if err := storageMove(conn, 0x08AC, 4, 1); err != nil {
+		return err
+	}
+	if err := readStorageAcks(conn, "in"); err != nil {
+		return err
+	}
+	// Take it back out: storage client index 1.
+	if err := storageMove(conn, 0x0874, 1, 1); err != nil {
+		return err
+	}
+	if err := readStorageAcks(conn, "out"); err != nil {
+		return err
+	}
+	// One more potion stays in storage, so the run leaves a row the operator
+	// can read back out of the `storage` table: the acks above prove the
+	// packets, this proves the write.
+	if err := storageMove(conn, 0x08AC, 4, 1); err != nil {
+		return err
+	}
+	if err := readStorageAcks(conn, "keep"); err != nil {
+		return err
+	}
+	if err := writeFrame(conn, 0x0193, nil); err != nil { // CZ_CLOSE_STORE
+		return fmt.Errorf("kafra: close: %w", err)
+	}
+	opcode, _, err := readMapPacket(conn)
+	if err != nil {
+		return fmt.Errorf("kafra: close reply: %w", err)
+	}
+	if opcode != 0x00F8 {
+		return fmt.Errorf("kafra: after CZ_CLOSE_STORE: opcode 0x%04X, want ZC_CLOSE_STORE", opcode)
+	}
+	fmt.Println("kafra: window closed (one potion left in the `storage` table)")
+	return nil
+}
+
+// contactNPC clicks an NPC by its object id.
+func contactNPC(conn net.Conn, npcID uint32) error {
+	if err := writeFrame(conn, 0x0090, contactBody(npcID)); err != nil {
+		return fmt.Errorf("npc: contact: %w", err)
+	}
+	return nil
+}
+
+// readDialog reads a script's output until it blocks. stage is "ask" for the
+// mes/next run and "menu" for a select: a fixed window means the gate is the
+// packet's own length, so a short silence ends the read either way.
+func readDialog(conn net.Conn, stage string) error {
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return err
+	}
+	lines, waiting := 0, false
+	for {
+		opcode, body, err := readMapPacket(conn)
+		if err != nil {
+			if lines == 0 {
+				return fmt.Errorf("npc: no dialog packet after the click (want stage %q): %w", stage, err)
+			}
+			return nil
+		}
+		switch opcode {
+		case 0x00B4: // ZC_SAY_DIALOG
+			fmt.Printf("dialog: %s\n", cString(body[4:]))
+			lines++
+		case 0x00B5: // ZC_WAIT_DIALOG
+			fmt.Println("dialog: [next]")
+			waiting = true
+			if stage == "ask" {
+				return nil
+			}
+		case 0x00B7: // ZC_MENU_LIST
+			fmt.Printf("dialog: [menu] %s\n", cString(body[4:]))
+			return nil
+		case 0x00B6: // ZC_CLOSE_DIALOG
+			fmt.Println("dialog: [close]")
+			return nil
+		case 0x09FF, 0x09FD, 0x0080:
+			// The warp's own entries; the e2e only prints the dialog.
+		default:
+			if waiting {
+				return nil
+			}
+		}
+	}
+}
+
+// readStorageWindow drains the open burst and prints the row count.
+func readStorageWindow(conn net.Conn) error {
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return err
+	}
+	rows := 0
+	for {
+		opcode, body, err := readMapPacket(conn)
+		if err != nil {
+			return fmt.Errorf("kafra: no window burst: %w", err)
+		}
+		switch opcode {
+		case 0x0B08: // start: invType@0, the name after it
+			fmt.Printf("kafra: window %q\n", cString(body[1:]))
+		case 0x0B09, 0x0B0A: // rows
+			rows += (len(body) - 1) / 34
+			if opcode == 0x0B0A {
+				rows += (len(body) - 1) / 68
+			}
+		case 0x0B0B: // end
+			fmt.Printf("kafra: %d rows\n", rows)
+		case 0x00F2: // count
+			fmt.Printf("kafra: slots %d/%d\n",
+				binary.LittleEndian.Uint16(body), binary.LittleEndian.Uint16(body[2:]))
+			return nil
+		default:
+			return fmt.Errorf("kafra: window burst: unexpected opcode 0x%04X", opcode)
+		}
+	}
+}
+
+// storageMove sends one kafra move: CZ_MOVE_ITEM_FROM_BODY_TO_STORE (0x08AC)
+// for `in`, CZ_MOVE_ITEM_FROM_STORE_TO_BODY (0x0874) for `out`.
+func storageMove(conn net.Conn, opcode uint16, index uint16, amount uint32) error {
+	body := make([]byte, 6)
+	binary.LittleEndian.PutUint16(body, index)
+	binary.LittleEndian.PutUint32(body[2:], amount)
+	if err := writeFrame(conn, opcode, body); err != nil {
+		return fmt.Errorf("kafra: move: %w", err)
+	}
+	return nil
+}
+
+// readStorageAcks prints the answers to one move and returns after the count
+// line, which is the last packet of both directions.
+func readStorageAcks(conn net.Conn, dir string) error {
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return err
+	}
+	for {
+		// The count line may come before or after the weight update (the
+		// fork's storage_additem runs before pc_delitem, and the reverse leg
+		// runs the other way round), so the end of a move is a short silence
+		// that clearTimeout collapses into readTimeout.
+		if err := conn.SetReadDeadline(time.Now().Add(400 * time.Millisecond)); err != nil {
+			return err
+		}
+		opcode, body, err := readMapPacket(conn)
+		if err != nil {
+			return nil
+		}
+		switch opcode {
+		case 0x0B44: // ZC_ADD_ITEM_TO_STORE
+			fmt.Printf("kafra %s: add item %d x%d at slot %d\n", dir,
+				binary.LittleEndian.Uint32(body[6:]), binary.LittleEndian.Uint32(body[2:]),
+				binary.LittleEndian.Uint16(body))
+		case 0x07FA: // ZC_DELETE_ITEM_FROM_BODY
+			fmt.Printf("kafra %s: inventory slot %d lost %d (reason %d)\n", dir,
+				binary.LittleEndian.Uint16(body[2:]), int16(binary.LittleEndian.Uint16(body[4:])), //nolint:gosec // signed by design
+				int16(binary.LittleEndian.Uint16(body))) //nolint:gosec // same
+		case 0x0B41: // ZC_ITEM_PICKUP_ACK: the inventory row the item came back as
+			fmt.Printf("kafra %s: ack item %d x%d result %d\n", dir,
+				binary.LittleEndian.Uint32(body[4:]), binary.LittleEndian.Uint16(body[2:]), body[31])
+		case 0x00F6: // ZC_DELETE_ITEM_FROM_STORE
+			fmt.Printf("kafra %s: storage slot %d lost %d\n", dir,
+				binary.LittleEndian.Uint16(body), binary.LittleEndian.Uint32(body[2:]))
+		case 0x00F2: // count
+			fmt.Printf("kafra %s: slots %d/%d\n", dir,
+				binary.LittleEndian.Uint16(body), binary.LittleEndian.Uint16(body[2:]))
+		case 0x00B0: // the weight update
+			fmt.Printf("kafra %s: weight %d\n", dir, binary.LittleEndian.Uint32(body[2:]))
+		default:
+			return fmt.Errorf("kafra %s: unexpected opcode 0x%04X", dir, opcode)
+		}
+	}
+}
+
+// u32Body is a little-endian uint32: CZ_NEXT_DIALOG and CZ_CLOSE_DIALOG carry
+// the NPC id and nothing else.
+func u32Body(v uint32) []byte {
+	b := make([]byte, 4)
+	binary.LittleEndian.PutUint32(b, v)
+	return b
+}
+
+// choiceBody is CZ_SELECT_MENU's body: the NPC id and the 1-based choice.
+func choiceBody(v uint32, choice uint8) []byte {
+	b := make([]byte, 5)
+	binary.LittleEndian.PutUint32(b, v)
+	b[4] = choice
+	return b
+}
+
+// contactBody is CZ_CONTACTNPC's body: the clicked object id and a type byte
+// the fork ignores.
+func contactBody(v uint32) []byte {
+	return choiceBody(v, 0)
+}
+
 func caLogin(user, pass string) []byte {
 	body := make([]byte, 53)
 	binary.LittleEndian.PutUint32(body[0:], 55)
@@ -1113,6 +1502,11 @@ func readMapPacket(conn net.Conn) (uint16, []byte, error) {
 		// M7: ZC_STATUS, ZC_USE_ITEM_ACK2, ZC_REQ_WEAR_EQUIP_ACK and
 		// ZC_REQ_TAKEOFF_EQUIP_ACK.
 		0x00BD: 42, 0x01C8: 13, 0x0999: 9, 0x099A: 7,
+		// M8: the dialog's fixed packets (ZC_WAIT_DIALOG, ZC_CLOSE_DIALOG,
+		// ZC_OPEN_EDITDLG), the kafra window's end/count/close/delete frames
+		// and ZC_ADD_ITEM_TO_STORE (58) and ZC_DELETE_ITEM_FROM_BODY (8).
+		0x00B5: 4, 0x00B6: 4, 0x0142: 4, 0x0B0B: 2, 0x00F2: 4,
+		0x00F8: 0, 0x00F6: 6, 0x0B44: 56, 0x07FA: 6, 0x0B41: 68,
 	}
 	if n, ok := fixed[opcode]; ok {
 		body := make([]byte, n)
@@ -1122,6 +1516,18 @@ func readMapPacket(conn net.Conn) (uint16, []byte, error) {
 		return opcode, body, nil
 	}
 	switch opcode {
+	// M8: variable-length dialog and list packets, each with its own uint16
+	// length at offset 2.
+	case 0x00B4, 0x00B7, 0x0B08, 0x0B09, 0x0B0A:
+		lenBuf := make([]byte, 2)
+		if err := readFull(conn, lenBuf); err != nil {
+			return 0, nil, err
+		}
+		body := make([]byte, int(binary.LittleEndian.Uint16(lenBuf))-4)
+		if err := readFull(conn, body); err != nil {
+			return 0, nil, err
+		}
+		return opcode, body, nil
 	case 0x09FF:
 		lenBuf := make([]byte, 2)
 		if err := readFull(conn, lenBuf); err != nil {

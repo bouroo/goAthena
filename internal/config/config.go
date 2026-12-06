@@ -114,6 +114,11 @@ type Map struct {
 	// Every line of a named file must be a monster/boss_monster line or the
 	// boot fails with file:line.
 	SpawnFiles []string `yaml:"spawn_files"`
+	// NPCFiles are the `script` NPC files this shard loads. They are parsed
+	// by the separate NPC loader, which skips `duplicate(...)` lines and
+	// refuses every other command with file:line. Kept apart from
+	// SpawnFiles because a spawn file must hold only monster lines.
+	NPCFiles []string `yaml:"npc_files"`
 	// RespawnMS is the delay a spawn line without one uses, and the floor for
 	// a line's own delay (rAthena's mob_respawn_time default 5000 in
 	// npc_parse_mob, floor 1000 in conf/battle/monster.conf).
@@ -370,6 +375,11 @@ func (c Config) validateMap() []error {
 	for i, f := range c.Map.SpawnFiles {
 		if f == "" {
 			errs = append(errs, fmt.Errorf("map.spawn_files[%d]: must not be empty", i))
+		}
+	}
+	for i, f := range c.Map.NPCFiles {
+		if f == "" {
+			errs = append(errs, fmt.Errorf("map.npc_files[%d]: must not be empty", i))
 		}
 	}
 	if c.Map.RespawnMS < 0 {

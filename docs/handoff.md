@@ -25,7 +25,7 @@
 | **M5** | World: entities, AOI, 50 Hz tick, spawns, drops, pickup | ✅ | `internal/world`; `go test -race ./internal/world` (AOI edge, deterministic tick, spawn parse with file:line rejections, two real TCP clients seeing and walking each other, drop + pickup); e2e prints the mob in the area burst |
 | **M6** | Combat: pre-renewal melee, damage, death/respawn, exp | ✅ | `internal/world/combat.go` + `attack.go`, `combat_test.go` + `fight_test.go`; `go test -race ./...`; e2e fights a Poring and prints the damage, the drop and the exp: `combat: you->mob hit …`, `combat: Poring died at swing …`, `combat: drop item 909 x1`, `combat: base exp total 2`. A level-1 Novice walks in with DEX 1 and batk 1, so a swing is 2 and the 40 HP lasts about five of a Poring's 7..9 (a mob has no `batk`); the seeded level-20 row kills in one swing for 50. |
 | **M7** | Inventory + equipment: containers, itemdb effects, zeny | ✅ | `internal/world/equip.go`; `internal/protocol` gained `CZ_USE_ITEM` 0x0439, `CZ_REQ_WEAR_EQUIP_V5` 0x0998, `CZ_REQ_TAKEOFF_EQUIP` 0x00AB and their three acks, plus `ZC_STATUS` 0x00BD; `go test -race ./...`; e2e prints `unequip: Knife index 2 flag 0 (0 = ok)`, the bare-hand status `atk 2..2 … aspd 498`, `equip: Knife index 2 location 0x2 result 0 (0 = ok)`, the armed status `atk 19..19 … aspd 647`, `inventory: atk 2 -> 19 with the Knife` and `heal: use item 501 amount 9 result 1` / `heal: HP 34 -> 40 (+6)`. The start kit is `char.start_items` (`1201,1,2:2301,1,16`), seeded by the char role on creation. |
-| **M8** | NPC script subset: compiler, dialog packets, kafra, warps | 📋 | not started |
+| **M8** | NPC script subset: compiler, dialog packets, kafra, warps | ✅ | `internal/world/npc.go` (parser + compiler), `dialog.go` (state machine, warp), `kafra.go` (storage moves); `internal/protocol/npc.go`; `go test -race ./...`; e2e prints `dialog: Welcome to the Kafra Corporation.`, `kafra in: add item 501 x1 at slot 1`, `kafra out: ack item 501 x8 result 0`, `npc: warp prontera.gat 156,191` |
 | **M9** | Shard redirect + zone directory, cross-shard handoff | 🟡 partial | `internal/zone` resolves map → endpoint and the char role uses it; nothing moves a client *between* shards |
 | **M10** | Hardening + cloud: OTel spans, loadgen, k8s manifests, security pass | 📋 | Prometheus `/metrics` and the OTel setup exist; the rest is not started |
 | **M11** | PostgreSQL lane (optional, post-v1) | 📋 | out of v1 scope |
@@ -45,7 +45,8 @@ internal/protocol   opcode tables, frame codec, packet bodies  (pure, no I/O)
 internal/net        gnet v2 event loops, per-role framing, session write queue
 internal/auth       login role
 internal/char       char role
-internal/world      map role: enter, status burst, shard (entities, AOI, tick, spawns, drops)
+internal/world      map role: enter, status burst, shard (entities, AOI, tick, spawns, drops,
+                    NPC scripts, dialogs, kafra, warps)
 internal/session    login↔char handoff (memory or Valkey)
 internal/zone       map name → map-server endpoint
 internal/persistence  legacy schema, migrator, repositories
@@ -54,6 +55,7 @@ internal/mapcache   db/pre-re/map_cache.dat reader
 internal/platform   logging, health registry, OpenTelemetry
 internal/arch       the dependency rules, as a test
 internal/config     config file + GOATHENA_* env overrides
+scripts             the shard's own NPC scripts (M8's demo guide and kafra)
 ```
 
 **Dependency rules** (`internal/arch/arch_test.go`, plus `depguard` in
@@ -133,7 +135,9 @@ while the Poring answers for 6..9, and that answer is the damage the potion leg
 then heals.
 
 M7's expected tail on the compose stack (`compose.yml` starts the character on
-`prt_fild08` at 200,200 with the start kit plus a Red Potion stack):
+`prt_fild08` at 200,200 with the start kit plus a Red Potion stack; a rerun
+enters at whatever position the previous run saved, so the M8 NPC leg walks to
+200,200 first when no demo NPC is in view):
 
 ```
 status: atk 19..19 def 2 hit 2 flee 2 cri 1 aspd 647
@@ -150,6 +154,40 @@ status: atk 19..19 def 2 hit 2 flee 2 cri 1 aspd 647
 inventory: atk 2 -> 19 with the Knife
 heal: use item 501 amount 9 result 1
 heal: HP 34 -> 40 (+6)
+dialog: Welcome to the Kafra Corporation.
+dialog: [next]
+dialog: How can I help you?
+dialog: [menu] Use storage:Cancel
+kafra: window "Storage"
+kafra: 0 rows
+kafra: slots 0/600
+kafra in: add item 501 x1 at slot 1
+kafra in: inventory slot 4 lost 1 (reason 4)
+kafra in: slots 1/600
+kafra out: weight 1060
+kafra out: ack item 501 x9 result 0
+kafra out: weight 1130
+kafra out: storage slot 1 lost 1
+kafra out: slots 0/600
+kafra: window closed (one potion left in the `storage` table)
+dialog: Welcome to the Poring field.
+dialog: [next]
+dialog: Where would you like to go?
+dialog: [menu] Prontera:Stay here
+dialog: Off to Prontera.
+npc: warp prontera.gat 156,191
+dialog: [close]
+```
+
+The two `kafra in` weight lines are the same SP_WEIGHT sending as a value; the
+`out` leg's two come from `pc_additem` and `storage_delitem`, in that order.
+The kafra leg runs before the guide's warp because the warp leaves the map.
+The `kafra: slots 0/600` at the end is after the move out; the run then puts
+one potion back in, so the `storage` table holds a row the operator can read:
+
+```sh
+docker compose exec -T mariadb mariadb -ugoathena -pgoathena ragnarok \
+  -e "SELECT account_id, nameid, amount FROM storage;"
 ```
 
 Every run needs a fresh account (the e2e creates `E2EHero` only on an empty
@@ -174,6 +212,78 @@ GOATHENA_TEST_DSN='…' GOATHENA_TEST_VALKEY='127.0.0.1:6379' go test ./...
 ```
 
 ---
+
+### M8: NPC dialog, kafra storage, warps
+
+- **The kafra inbound opcodes the M8 brief lists do not exist at this
+  PACKETVER.** `clif_packetdb.hpp` registers `clif_parse_MoveToKafra` and
+  `clif_parse_MoveFromKafra` many times and a later block overwrites the early
+  ones: 0x00F3 is `clif_parse_GlobalMessage`, 0x00F5 is `clif_parse_TakeItem`
+  and 0x00F7 is `clif_parse_MoveFromKafra` here. The live registrations are
+  **CZ_MOVE_ITEM_FROM_BODY_TO_STORE 0x08AC** (:1626, 8 bytes),
+  **CZ_MOVE_ITEM_FROM_STORE_TO_BODY 0x0874** (:1618, 8 bytes) and
+  **CZ_CLOSE_STORE 0x0193** (:503, 2 bytes). The fork has no
+  `DEFINE_PACKET_HEADER(CZ_MOVE_ITEM_FROM_*_STORE)`; only the clif.cpp doc
+  comments still name the old values. `internal/protocol/protocol_test.go`'s
+  `TestM8OpcodesAgainstTheFork` pins all three against `mapInboundLengths`.
+- **The dialog opcodes are the classic ones**, not the `>= 20220504` variants:
+  20250604 is a *main* number and `PACKETVER_MAIN_NUM` is 20250604, so
+  `PACKET_ZC_SAY_DIALOG2`/`WAIT_DIALOG2` are the `#else` branch that keeps
+  0x00B4/0x00B5. `clif_scriptmes` sends `sizeof(struct) + strlen + 1` =
+  8 + len + 1, so the text starts at wire offset 8 and the declared length
+  covers the NUL.
+- **`select` stores a 1-based index.** `clif_parse_NpcSelectMenu` rejects
+  `select == 0` and `select > sd->npc_menu`, and `buildin_select` accumulates
+  `menu_countoptions` from 1 and stores that number in `@menu`
+  (src/map/script.cpp:5270-5290). 0xFF is the cancel button. v1 stores the
+  client's byte unchanged, so `@menu == 1` is the first entry.
+- **`menu_countoptions` counts empty entries** (script.cpp:5061): `"a::b"` is
+  three entries, not two. `menuEntries` keeps that accounting, because the
+  range check would otherwise refuse a legal pick.
+- **An NPC is `objecttype` 6** for a `script` NPC: `clif_bl_type`'s BL_NPC arm
+  returns NPC_EVT_TYPE unless the sprite is a player job or a mob_db id
+  (src/map/clif.cpp:368-379). A mob sprite would make it 0xC, a player sprite
+  0x0.
+- **The storage window needs its framing packets even when empty.** Since
+  PACKETVER_MAIN_NUM >= 20181002 `clif_storagelist` wraps the rows in
+  `ZC_INVENTORY_START` (0x0B08) / `ZC_INVENTORY_END` (0x0B0B) and follows with
+  `ZC_NOTIFY_STOREITEM_COUNTINFO` (0x00F2) — `clif_updatestorageamount`
+  (src/map/clif.cpp:4888). The start packet's `invType` is `INVTYPE_STORAGE`
+  (2), and its name field is what the window's title shows.
+- **M7's missing inventory list does not break the kafra.** The window is two
+  panes; the burst above fills the storage half, and the inventory half stays
+  empty because M7 never sent `ZC_ITEMLIST_NORMAL`/`ZC_ITEMLIST_EQUIP`. That is
+  a cosmetic gap in a client this tree does not draw, not a protocol failure,
+  so M8 sends the storage half and records the inventory half as still owed
+  (§6).
+- **Storage rows are account-scoped and the fork takes `MAX_STORAGE` 600
+  without VIP** (`MIN_STORAGE = MAX_STORAGE` when `VIP_ENABLE` is off,
+  src/config/core.hpp:68). `persistence.Items.Storage`/`InsertStorage` already
+  keyed on `account_id`.
+- **A storage move is two rows and four packets.** `storage_storageadd` writes
+  the kafra row, then `pc_delitem(…, LOG_TYPE_STORAGE)` shrinks the inventory
+  row and sends `ZC_DELETE_ITEM_FROM_BODY` (0x07FA) with `deleteType` 4
+  (src/map/clif.cpp:2907). `storage_additem` sends `ZC_ADD_ITEM_TO_STORE`
+  (0x0B44 at this PACKETVER, 58 bytes) and the count line only when a new slot
+  was used. The reverse is `ZC_ITEM_PICKUP_ACK` (0x0B41) from `pc_additem`,
+  then `ZC_DELETE_ITEM_FROM_STORE` (0x00F6), then the count.
+- **The script subset is seven statements and refuses the rest.** `mes`,
+  `next`, `select("a:b")`, `input @n`, `close`, `warp "map",x,y` and `storage`.
+  `storage` is this tree's own name for the fork's `openstorage`; the fork's
+  real kafra file is `F_Kafra` with five arguments and menus, which is far past
+  the subset and is not parsed. Every other statement fails the load with
+  `file:line` and the statement text, the same contract `parseSpawns` has.
+- **`mes` text is sent as its literal bytes.** The fork rewrites `\n` and the
+  colour codes through `script_getstr`'s escape handling; v1 sends the
+  compiler's bytes unchanged, so a `\n` in a v1 script reaches the client as a
+  literal backslash-n. No demo script uses one.
+- **A warp to a map this shard does not serve is refused and logged.** Same
+  shard: `ZC_NPCACK_MAPMOVE` then the stand entry and the area (pc_setpos →
+  `clif_changemap`, then `clif_spawn`). Other shard: the zone handoff is M9's,
+  and the refusal is a warning naming the map (§6).
+- **`warp` *lines* in `npc/pre-re/warps/` are not parsed.** Those are script
+  objects whose second field is a pair of coordinates, a different line shape
+  from the `script` NPCs the M8 loader reads; v1's warps are script-issued only.
 
 ## 4. Facts established against the fork
 
@@ -672,7 +782,9 @@ no birthdate at all. The tests cover both modes
 | Inventory + equipment leftovers (M7 closed) | Medium | Done: equip/unequip, `CZ_USE_ITEM` with `itemheal`, real weapon ATK, armour DEF1, `job_stats.yml` max weight, `job_exp.yml` next-level values and the full `ZC_STATUS`. Open: no full-list packets (`ZC_ITEMLIST_NORMAL`/`ZC_EQUIPMENT`), so inventory and equipment state lives server-side only; `Item.Script` implements `itemheal` alone (`data.ParseHeal`) — every other usable effect waits for M8's script compiler and is marked `ponytail:` in `internal/data/data.go`; no zeny (`SP_ZENY`) movement; no weight limit on pickup (`pc_additem`'s `MAX_WEIGHT` refusal). |
 | Combat leftovers | Medium | Deliberately not ported (see §4 "Combat"): chase, the element table, size modifiers, card/race/refine bonuses, the mobbed agi/vit penalties, party exp split, level-up, the death penalty, and a cross-map respawn (needs M9). |
 | Level-up on exp gain | Medium | `grantExp` adds to `BaseExp`/`JobExp` and saves, and `job_exp.yml`'s curve is loaded (`SP_NEXTBASEEXP`/`SP_NEXTJOBEXP` are on the wire), but crossing the threshold does not raise the level: that needs `pc_gainexp`'s reset block and `job_stats.yml`'s HP/SP re-read. |
-| NPC script subset (M8) | Medium | The plan's v1 script subset is deliberately strict: `mes/next/select/input/close/warp`. The fork's `script.cpp` is ~29k LOC; the v1 subset must not grow into it. |
+| NPC script subset leftovers (M8) | Medium | Done: `mes/next/select/input/close/warp/storage`, the dialog state machine, the kafra window (open, move in, move out, close, count), same-shard warps, and the map-role gate that drops walk/attack/pickup/use/equip while a dialog is open (`pc_cant_act`). Open: no `if`/`switch`/labels, so a `select` cannot branch — the 1-based index is stored in `@menu` and the script continues linearly; `input` only takes a number (`ZC_OPEN_EDITDLG`), not a string (0x01D4); no `cutin`, `set`, `while`, shops, or `F_Kafra`; the inventory pane of the kafra window stays empty (M7's missing list packets); `warp` lines from `npc/pre-re/warps/` are not parsed; a cross-shard warp is refused (M9). |
+| Cross-shard warp | High | M8's `warp` moves a player only inside the shard that serves the target map. A warp to a map another shard serves logs `world: script warp refused, map is not served by this shard (M9)` and leaves the player standing. `internal/zone` already resolves map → endpoint; the client-facing redirect (`ZC_NPCACK_SERVERMOVE` + session re-handoff) is M9's. |
+| Kafra demo NPC | Low | The fork's own kafra (`npc/pre-re/kafras/kafras.txt` → `F_Kafra`, five arguments, menus) is past the M8 subset and is not parsed. `scripts/npc_demo.txt` carries a Guide and a Kafra in the shard's script form at `prt_fild08` 197..203,200, beside the compose stack's start cell, and `map.npc_files` names it. |
 | Cross-shard redirect (M9) | Medium | `internal/zone` resolves map → endpoint and the char role uses it. The client-facing redirect and the session re-handoff are not wired. |
 | `CA_LOGIN_PCBANG` / `CA_LOGIN_CHANNEL` | Medium | Both are in the opcode table (`0x0277`, `0x02B0`) but the login role does not handle them. Their bodies are the `CA_LOGIN` shape plus `ip[16]`/`mac[13]` (and `is_gravity` for the channel variant), so the clear-text path can be extended to cover them. |
 | The delete trio | Medium | rAthena's char-delete is a three-packet exchange (`0x0827` → `0x0829` → `0x082B`) *and* a single-shot `CH_DELETE_CHAR` (`0x01FB`). The char role implements only the single-shot path; the trio is not handled. |
@@ -722,4 +834,5 @@ no birthdate at all. The tests cover both modes
 | this commit | M4: the map role (`internal/world`), the map wire packets, the config `map:` section, zone claims, and the `Characters.Create` column fix |
 | `2854227` | M5: World: the shard goroutine, AOI grid, 20 ms tick, spawn parser, mob spawn/respawn, hardcoded drop, pickup into the inventory, and the map packets they need |
 | this commit | M6: pre-renewal melee (`internal/world/combat.go`), the attack/cooldown/death/exp path (`attack.go`), `mob_db.yml` drops with real per-row rates, `CZ_RESTART` + `ZC_NPCACK_MAPMOVE` respawn, `ZC_NOTIFY_ACT` damage; evidence `go test -race ./...` and the e2e's `combat: you->mob hit 50` / `Poring died` / `drop item 909` / `base exp total 2` |
+| this commit | M8: the `script` NPC parser and the seven-statement compiler (`internal/world/npc.go`), the dialog state machine and same-shard warp (`dialog.go`), the kafra window (`kafra.go`), the dialog/kafra wire packets (`internal/protocol/npc.go`), `map.npc_files`, the `pc_cant_act` gate, and `scripts/npc_demo.txt`; evidence `go test -race ./...` and the e2e's kafra and dialog legs |
 | this commit | M5 follow-up, three M4 fixes: refuse `CZ_ENTER` with the fork's 0x006A instead of the uncalled 0x0074, fill the status window with `ZC_COUPLESTATUS` (and record the `ZC_STATUS` deferral), and spawn from the fork's region-named field scripts with an explicit empty-map warning; the AOI corner test now goes through the announce path |

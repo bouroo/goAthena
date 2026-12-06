@@ -164,4 +164,87 @@ const (
 	// HeaderZCStatus is ZC_STATUS (0x00BD, 44 bytes; packets.hpp:909-939):
 	// the status window's stat, attack, defence, HIT/FLEE/CRIT and ASPD block.
 	HeaderZCStatus uint16 = 0x00BD
+	// --- M8: NPC dialog, kafra storage, warps ---
+
+	// HeaderCZContactNPC is CZ_CONTACTNPC (0x0090, 7 bytes: int16 opcode,
+	// uint32 AID, uint8 type; packets_struct.hpp:5412-5417), the click on an
+	// NPC's object id.
+	HeaderCZContactNPC uint16 = 0x0090
+	// HeaderCZSelectMenu is CZ_SELECT_MENU (0x00B8, 7 bytes: uint32 npcID,
+	// uint8 choice; clif_packetdb.hpp:62). The choice is 1-based and 255 is
+	// the cancel button (clif_parse_NpcSelectMenu, clif.cpp:13339).
+	HeaderCZSelectMenu uint16 = 0x00B8
+	// HeaderCZNextDialog is CZ_NEXT_DIALOG (0x00B9, 6 bytes: uint32 npcID;
+	// clif_packetdb.hpp:63).
+	HeaderCZNextDialog uint16 = 0x00B9
+	// HeaderCZInputEditDlg is CZ_INPUT_EDITDLG (0x0143, 10 bytes: uint32
+	// npcID, int32 value; clif_packetdb.hpp:128).
+	HeaderCZInputEditDlg uint16 = 0x0143
+	// HeaderCZCloseDialog is CZ_CLOSE_DIALOG (0x0146, 6 bytes: uint32 npcID;
+	// clif_packetdb.hpp:130).
+	HeaderCZCloseDialog uint16 = 0x0146
+
+	// HeaderCZMoveToStorage is CZ_MOVE_ITEM_FROM_BODY_TO_STORE at this
+	// PACKETVER. The brief's 0x00F3 is registered as clif_parse_GlobalMessage
+	// by a later block, and the generator's last-wins rule resolves the
+	// opcode to 0x08AC (clif_packetdb.hpp:1626). 8 bytes: uint16 index,
+	// int32 amount.
+	HeaderCZMoveToStorage uint16 = 0x08AC
+	// HeaderCZMoveFromStorage is CZ_MOVE_ITEM_FROM_STORE_TO_BODY at this
+	// PACKETVER: 0x00F5 is clif_parse_TakeItem here and the last registration
+	// is 0x0874 (clif_packetdb.hpp:1618). 8 bytes: uint16 index, int32 amount.
+	HeaderCZMoveFromStorage uint16 = 0x0874
+	// HeaderCZCloseStorage is CZ_CLOSE_STORE at this PACKETVER: 0x00F7 is
+	// clif_parse_MoveFromKafra here and the close registration survives at
+	// 0x0193 (clif_packetdb.hpp:503). 2 bytes: opcode only.
+	HeaderCZCloseStorage uint16 = 0x0193
+
+	// HeaderZCSayDialog is ZC_SAY_DIALOG (0x00B4, variable: uint32 npcID then
+	// the message; clif_scriptmes, clif.cpp:2470-2481,
+	// packets_struct.hpp:5486). The fork sends this, not 0x0972: PACKETVER
+	// 20250604 is below the >= 20220504 branch that reassigns it.
+	HeaderZCSayDialog uint16 = 0x00B4
+	// HeaderZCWaitDialog is ZC_WAIT_DIALOG (0x00B5, 6 bytes: uint32 npcID;
+	// packets_struct.hpp:5513, clif_scriptnext).
+	HeaderZCWaitDialog uint16 = 0x00B5
+	// HeaderZCMenuList is ZC_MENU_LIST (0x00B7, variable: uint32 npcID then
+	// the colon-separated menu; packets.hpp:761-767, clif_scriptmenu
+	// clif.cpp:2630).
+	HeaderZCMenuList uint16 = 0x00B7
+	// HeaderZCCloseDialog is ZC_CLOSE_DIALOG (0x00B6, 6 bytes: uint32 npcID;
+	// packets.hpp:755-759, clif_scriptclose).
+	HeaderZCCloseDialog uint16 = 0x00B6
+	// HeaderZCOpenEditDlg is ZC_OPEN_EDITDLG (0x0142, 6 bytes: uint32 npcID;
+	// packets.hpp:769-773, clif_scriptinput).
+	HeaderZCOpenEditDlg uint16 = 0x0142
+
+	// HeaderZCInventoryStart / HeaderZCInventoryEnd frame every inventory and
+	// storage list at PACKETVER_MAIN_NUM >= 20181002 (clif_inventoryStart,
+	// clif.cpp:3020; 0x0B08 and 0x0B0B).
+	HeaderZCInventoryStart uint16 = 0x0B08
+	HeaderZCInventoryEnd   uint16 = 0x0B0B
+	// HeaderZCStoreItemListNormal is storageListNormalType at this
+	// PACKETVER: 0x0B09 (packets_struct.hpp:164), variable length with an
+	// invType byte and NORMALITEM_INFO rows.
+	HeaderZCStoreItemListNormal uint16 = 0x0B09
+	// HeaderZCStoreItemListEquip is storageListEquipType: 0x0B0A
+	// (packets_struct.hpp:175), EQUIPITEM_INFO rows.
+	HeaderZCStoreItemListEquip uint16 = 0x0B0A
+	// HeaderZCStoreItemCount is ZC_NOTIFY_STOREITEM_COUNTINFO (0x00F2,
+	// 6 bytes: amount u16, max u16; packets.hpp:1044).
+	HeaderZCStoreItemCount uint16 = 0x00F2
+	// HeaderZCAddItemToStore is ZC_ADD_ITEM_TO_STORE at
+	// PACKETVER_MAIN_NUM >= 20200916: 0x0B44, 58 bytes
+	// (packets_struct.hpp:2367).
+	HeaderZCAddItemToStore uint16 = 0x0B44
+	// HeaderZCDeleteItemFromStore is ZC_DELETE_ITEM_FROM_STORE (0x00F6,
+	// 8 bytes: index u16, amount u32; packets.hpp:1037).
+	HeaderZCDeleteItemFromStore uint16 = 0x00F6
+	// HeaderZCCloseStore is ZC_CLOSE_STORE (0x00F8, 2 bytes;
+	// packets.hpp:1032).
+	HeaderZCCloseStore uint16 = 0x00F8
+	// HeaderZCDeleteItemFromBody is ZC_DELETE_ITEM_FROM_BODY (0x07FA,
+	// 8 bytes: deleteType i16, index u16, count i16; packets.hpp:825),
+	// which clif_delitem sends with reason 4 when an item moved to storage.
+	HeaderZCDeleteItemFromBody uint16 = 0x07FA
 )

@@ -58,4 +58,25 @@ var outgoingLengths = map[uint16]int{
 	HeaderZCUseItemAck:         15,
 	HeaderZCReqWearEquipAck:    11,
 	HeaderZCReqTakeoffEquipAck: 9,
+
+	// M8: dialog, warp and storage. Sizes are sizeof of the fork's packed
+	// structs at PACKETVER 20250604 (compiled probe).
+	// ZC_SAY_DIALOG and ZC_MENU_LIST carry a uint16 length at @2 and the
+	// message after the 4-byte header.
+	HeaderZCSayDialog:   -1,
+	HeaderZCWaitDialog:  6,
+	HeaderZCMenuList:    -1,
+	HeaderZCCloseDialog: 6,
+	HeaderZCOpenEditDlg: 6,
+	// The storage burst: an inventory-start frame per list, the rows, then
+	// the end frame and the count line.
+	HeaderZCInventoryStart:      -1,
+	HeaderZCInventoryEnd:        4,
+	HeaderZCStoreItemListNormal: -1,
+	HeaderZCStoreItemListEquip:  -1,
+	HeaderZCStoreItemCount:      6,
+	HeaderZCAddItemToStore:      58,
+	HeaderZCDeleteItemFromStore: 8,
+	HeaderZCCloseStore:          2,
+	HeaderZCDeleteItemFromBody:  8,
 }

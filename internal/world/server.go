@@ -18,6 +18,8 @@ func (s *Server) shardConfig() ShardConfig {
 	return ShardConfig{
 		Grids:      s.Grids,
 		Spawns:     s.Spawns,
+		NPCs:       s.NPCs,
+		Served:     servedSet(s),
 		RespawnMS:  s.RespawnMS,
 		DropItem:   s.DropItem,
 		DropAmount: s.DropAmount,
@@ -28,6 +30,19 @@ func (s *Server) shardConfig() ShardConfig {
 		Log:        s.Log,
 		Persist:    s.persistShard,
 	}
+}
+
+// servedSet is the maps this shard answers for: the configured list, else
+// every map it has a grid for.
+func servedSet(s *Server) map[string]bool {
+	if len(s.Served) > 0 {
+		return s.Served
+	}
+	out := make(map[string]bool, len(s.Grids))
+	for name := range s.Grids {
+		out[name] = true
+	}
+	return out
 }
 
 // persistShard writes a row the shard handed over on death or on an experience

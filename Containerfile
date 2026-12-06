@@ -14,6 +14,7 @@ WORKDIR /app
 COPY --from=build /out/goathena /goathena
 COPY --from=build /out/healthcheck /healthcheck
 COPY --from=build /src/config.yaml /app/config.yaml
+COPY --from=build /src/scripts /app/scripts
 # The game data (db/pre-re) and the spawn scripts live in the third_party
 # submodule, which stays out of the build context because it carries the
 # multi-GB client assets. The compose stack mounts it at /app/third_party.

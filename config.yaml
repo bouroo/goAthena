@@ -84,6 +84,12 @@ map:
     - "third_party/rathenaThailand/npc/pre-re/mobs/fields/prontera.txt"
     # The town's own spawn (a Wild Rose), so the default start map has mobs.
     - "third_party/rathenaThailand/npc/pre-re/mobs/citycleaners.txt"
+  # The `script` NPC files this shard loads, through the M8 NPC loader. It
+  # sits beside spawn_files because a spawn file may hold only monster lines
+  # while an NPC file holds only script lines; `duplicate(...)` lines are
+  # skipped, every other command is refused with file:line.
+  npc_files:
+    - "scripts/npc_demo.txt"
   # Default respawn delay for a spawn line without its own, and the floor for a
   # line's own delay (rAthena's npc_parse_mob fallback is 5000).
   respawn_ms: 5000
