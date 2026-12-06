@@ -4,6 +4,7 @@ bin/
 /protocolgen
 /goathena
 /healthcheck
+/e2e
 *.exe
 *.dll
 *.so
