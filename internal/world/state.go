@@ -12,6 +12,7 @@ import (
 	"github.com/bouroo/goAthena/internal/data"
 	"github.com/bouroo/goAthena/internal/mapcache"
 	gonet "github.com/bouroo/goAthena/internal/net"
+	"github.com/bouroo/goAthena/internal/persistence"
 )
 
 // Shard owns every piece of mutable world state and is the only goroutine that
@@ -44,9 +45,12 @@ type Shard struct {
 	respawnMS  int64
 	dropItem   uint32
 	dropAmount uint16
-	manual     bool
-	debug      bool
-	owner      int64
+	// persist writes a player's live HP and experience row. Nil means the
+	// shard does not save mid-session and only the map role's own save runs.
+	persist func(persistence.Character)
+	manual  bool
+	debug   bool
+	owner   int64
 }
 
 // ShardConfig is what a shard needs at boot.
@@ -60,10 +64,15 @@ type ShardConfig struct {
 	// battle_config.mob_respawn_time is the floor (1000,
 	// conf/battle/monster.conf:333) and the loader enforces it.
 	RespawnMS int64
-	// DropItem and DropAmount are the fixed 100% drop of M5; M6/M7 replace it
-	// with the itemdb drop table.
+	// DropItem and DropAmount are the fallback loot of a mob the database
+	// does not know. A mob with a mob_db.yml row drops that row's table
+	// instead; these keys survive so a deployment without the database still
+	// leaves loot on the floor.
 	DropItem   uint32
 	DropAmount uint16
+	// Persist saves a player's row after a death and an experience grant, so
+	// a crash between a kill and the disconnect loses nothing. Nil is valid.
+	Persist func(persistence.Character)
 	// Mobs and Items supply the entity stats and the drop's item type. Nil is
 	// valid: every mob then gets the packet defaults and a drop is IT_ETC.
 	Mobs  *data.Mobs
@@ -107,6 +116,7 @@ func newShard(cfg ShardConfig) *Shard {
 		respawnMS:  cfg.RespawnMS,
 		dropItem:   cfg.DropItem,
 		dropAmount: cfg.DropAmount,
+		persist:    cfg.Persist,
 		manual:     cfg.ManualTicks,
 		debug:      cfg.Debug,
 	}
@@ -267,19 +277,25 @@ func (s *Shard) schedule(d int64, fn func()) {
 }
 
 // runTimers fires every timer that is due.
+//
+// The survivors and the timers a callback schedules are collected separately:
+// runTimers detaches the list before it runs anything, because a callback that
+// calls schedule (a respawn, or the re-armed attack of a mob in a fight) would
+// otherwise be appended into the slice being compacted and then dropped when the
+// compactor overwrote it.
 func (s *Shard) runTimers() {
 	if len(s.timers) == 0 {
 		return
 	}
-	live := s.timers[:0]
-	for _, t := range s.timers {
+	due := s.timers
+	s.timers = nil
+	for _, t := range due {
 		if t.at > s.clock {
-			live = append(live, t)
+			s.timers = append(s.timers, t)
 			continue
 		}
 		t.fn()
 	}
-	s.timers = live
 }
 
 // Advance steps the simulation by d of shard time in whole buckets. It is the

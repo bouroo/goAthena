@@ -58,6 +58,15 @@ func (s *Shard) AddPlayer(p Player) {
 			sess: p.Sess, charID: p.CharID, known: make(map[uint32]bool),
 		}
 		e.look = appearanceOf(p.Char, 0)
+		e.char = p.Char
+		e.stats = playerStats(p.Char)
+		e.stats.player = true
+		e.stats.dmotion = 0
+		e.hp = int32(p.Char.HP) //nolint:gosec // the schema is uint32
+		if e.hp < 1 {
+			e.hp = int32(p.Char.MaxHP) //nolint:gosec // same
+		}
+		e.atkDelay = playerAttackDelay(e.stats.agi, e.stats.dex)
 		e.look.speed = p.Speed
 		if e.look.speed == 0 {
 			e.look.speed = protocol.DefaultWalkSpeed

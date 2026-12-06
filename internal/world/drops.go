@@ -1,42 +1,78 @@
 package world
 
-import "github.com/bouroo/goAthena/internal/protocol"
+import (
+	"github.com/bouroo/goAthena/internal/data"
+	"github.com/bouroo/goAthena/internal/protocol"
+)
 
-// flooritemLifetime is 60000 ms.
+// flooritemLifetime is battle_config.flooritem_lifetime,
+// conf/battle/drops.conf:14 (60000 ms).
 const flooritemLifetime int64 = 60000
 
-// dropLoot puts a mob's drop on the floor where it died. M5 hardcodes one
-// guaranteed item in place of the itemdb drop table:
+// dropRollBase is the denominator of every drop roll: `rnd() % 10000 >=
+// drop_rate` (src/map/mob.cpp:3335).
+const dropRollBase = 10000
+
+// dropLoot puts a mob's loot on the floor where it died, one item entity per
+// row that passed its roll.
 //
-//   - the item is ShardConfig.DropItem (default 909, Jellopy),
-//   - the amount is ShardConfig.DropAmount (default 1),
-//   - the chance is 100%, so a death always leaves something to pick up.
+// The table is mob_db.yml's Drops (data.MobDrop, rates resolved at load). The
+// fork's order is mob_dead's loop (src/map/mob.cpp:3323): every row rolls
+// independently, and a row with rate 10000 always drops. mob_getdroprate's
+// player-luck and level-penalty modifiers (mob.cpp:2823) are not applied,
+// because v1 has no LUK bonus, no party and no renewal drop penalty; see
+// docs/handoff.md §4.
 //
-// M6/M7 own the real rates and the itemdb effects; nothing here reads a drop
-// table.
+// A mob the database does not know drops nothing. M5's fixed map.drop_item
+// item is gone: the config keys survive as the fallback for exactly that case
+// (ShardConfig.DropItem/DropAmount), so a deployment without mob_db.yml still
+// gets loot.
 func (s *Shard) dropLoot(e *entity) {
-	if s.dropItem == 0 {
-		return
+	rows := s.mobDrops(e)
+	if len(rows) == 0 {
+		// Unknown mob: the configured fallback, still 100%.
+		if s.dropItem == 0 {
+			return
+		}
+		rows = []data.MobDrop{{ID: s.dropItem, Rate: dropRollBase}}
 	}
+	for _, d := range rows {
+		if d.Rate < dropRollBase && s.rngInt(0, dropRollBase-1) >= d.Rate {
+			continue
+		}
+		s.dropItemOnFloor(e, d.ID, 1)
+	}
+}
+
+// mobDrops returns the drop table of the mob an entity came from.
+func (s *Shard) mobDrops(e *entity) []data.MobDrop {
+	if s.mobs == nil || e.spawn == nil {
+		return nil
+	}
+	m, ok := s.mobs.Get(e.spawn.point.MobID)
+	if !ok {
+		return nil
+	}
+	return m.Drops
+}
+
+// dropItemOnFloor places one item entity and tells the area it fell.
+func (s *Shard) dropItemOnFloor(e *entity, itemID uint32, amount uint16) {
 	it := &entity{
 		id:     s.nextItem,
 		kind:   kindItem,
 		m:      e.m,
 		x:      e.x,
 		y:      e.y,
-		itemID: s.dropItem,
-		amount: s.dropAmount,
+		itemID: itemID,
+		amount: amount,
 	}
 	s.nextItem++
 	buildEntry(it)
 	s.add(it)
 	s.announceFall(it)
-	// flooritem_lifetime, conf/battle/drops.conf:14 (60000 ms).
 	s.schedule(flooritemLifetime, func() { s.despawn(it, 0) })
 }
-
-// flooritemLifetime is how long a dropped item stays on the floor:
-// battle_config.flooritem_lifetime, conf/battle/drops.conf:14 (60000 ms).
 
 // Pickup takes a floor item for a character. The item row is written through the
 // repository the caller supplies (persistence.Items.InsertInventory in

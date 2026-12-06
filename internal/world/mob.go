@@ -27,10 +27,29 @@ func (s *Shard) spawnMob(sp *spawnState) {
 	s.nextMob++
 	e.look = s.mobAppearance(p)
 	e.x, e.y = s.spawnCell(e.m, p)
+	s.applyMobStats(e, p)
 	buildEntry(e)
 	sp.alive++
 	s.add(e)
 	s.announce(e)
+}
+
+// applyMobStats fills a mob's combat matrix from mob_db.yml. A mob the
+// database does not know keeps the packet defaults and a 1 HP, 1..1 attack
+// body so it is still killable and still hits back.
+func (s *Shard) applyMobStats(e *entity, p SpawnPoint) {
+	m, ok := data.Mob{}, false
+	if s.mobs != nil {
+		m, ok = s.mobs.Get(p.MobID)
+	}
+	if !ok {
+		m = data.Mob{ID: p.MobID, Level: 1, HP: 1, Attack: 1, Attack2: 1, AttackRange: 1}
+	}
+	e.stats = mobStats(m)
+	e.stats.player = false
+	e.stats.dmotion = int32(m.DamageMotion) //nolint:gosec // mob_db uint16
+	e.hp = int32(m.HP)                      //nolint:gosec // a mob_db HP fits int32
+	e.atkDelay = mobAttackDelay(m)
 }
 
 // mobAppearance reads a mob's stats for the two unit packets. A mob missing from
@@ -198,9 +217,8 @@ func (s *Shard) announce(e *entity) {
 	}
 }
 
-// killMob removes a mob, drops its loot and schedules its respawn. M5 has no
-// combat, so a test hook and the drop path are its only callers; M6 drives it
-// from real damage.
+// killMob removes a mob, drops its loot and schedules its respawn. The damage
+// path calls it when HP reaches 0; the M5 test hook still does.
 func (s *Shard) killMob(e *entity) {
 	if sp := e.spawn; sp != nil {
 		if sp.alive > 0 {

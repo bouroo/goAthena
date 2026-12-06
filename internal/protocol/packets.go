@@ -519,6 +519,20 @@ func DecodeCZItemPickup(body []byte) (CZItemPickup, error) {
 	return CZItemPickup{ID: binary.LittleEndian.Uint32(body)}, nil
 }
 
+// CZRestart is the 1-byte CZ_RESTART body. Type 0 means respawn, 1 goes back to
+// the character list (clif_parse_Restart, src/map/clif.cpp:11859).
+type CZRestart struct {
+	Type uint8
+}
+
+// DecodeCZRestart parses the 3-byte packet body.
+func DecodeCZRestart(body []byte) (CZRestart, error) {
+	if len(body) != 1 {
+		return CZRestart{}, errors.New("protocol: CZ_RESTART body must be 1 byte")
+	}
+	return CZRestart{Type: body[0]}, nil
+}
+
 // CZActionRequest is a basic attack or skill request.
 type CZActionRequest struct {
 	TargetID uint32
@@ -745,12 +759,17 @@ func (p ZCNotifyTime) Encode() ([]byte, error) {
 	return out, nil
 }
 
-// The ZC_NOTIFY_ACT type values M5 sends: clif_takeitem, clif_sitting and
-// clif_standing (src/map/clif.hpp:691 enum e_damage_type).
+// The ZC_NOTIFY_ACT type values this tree sends, from e_damage_type
+// (src/map/clif.hpp:691): clif_damage's DMG_NORMAL and DMG_CRITICAL,
+// clif_takeitem's DMG_PICKUP_ITEM, clif_sitting's DMG_SIT_DOWN and
+// clif_standing's DMG_STAND_UP. A miss is DMG_NORMAL with damage 0 and div 1,
+// which is what clif_damage does for ATK_FLEE.
 const (
-	ActPickupItem uint8 = 1
-	ActSitDown    uint8 = 2
-	ActStandUp    uint8 = 3
+	ActDamage     uint8 = 0  // DMG_NORMAL
+	ActPickupItem uint8 = 1  // DMG_PICKUP_ITEM
+	ActSitDown    uint8 = 2  // DMG_SIT_DOWN
+	ActStandUp    uint8 = 3  // DMG_STAND_UP
+	ActCritical   uint8 = 10 // DMG_CRITICAL
 )
 
 // ZCNotifyAct is the 34-byte PACKET_ZC_NOTIFY_ACT. The sit/stand notification
@@ -1146,6 +1165,26 @@ func cString(b []byte) string {
 		}
 	}
 	return string(b)
+}
+
+// ZCNpcAckMapMove is PACKET_ZC_NPCACK_MAPMOVE (0x0091, src/map/packets.hpp:696):
+// the client is moved to another cell or map without a reconnect, which is how
+// clif_changemap answers a warp and a respawn. The map name field is
+// MAP_NAME_LENGTH_EXT (16, src/common/mmo.hpp:164) and wants the `.gat`
+// extension, which mapindex_getmapname_ext appends (src/common/mapindex.cpp:45).
+type ZCNpcAckMapMove struct {
+	MapName string
+	X, Y    uint16
+}
+
+// Encode writes the packet including its 2-byte opcode.
+func (p ZCNpcAckMapMove) Encode() ([]byte, error) {
+	out := make([]byte, 22)
+	putLE16(out, HeaderZCNpcAckMapMove)
+	putCString(out[2:18], p.MapName)
+	binary.LittleEndian.PutUint16(out[18:], p.X)
+	binary.LittleEndian.PutUint16(out[20:], p.Y)
+	return out, nil
 }
 
 // putCString writes s into a fixed field, truncating to leave room for the NUL.

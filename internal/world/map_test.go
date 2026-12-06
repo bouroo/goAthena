@@ -191,6 +191,12 @@ func newServerFull(t *testing.T, inv Inventory, spawns ...SpawnPoint) (*gonet.Se
 // type paths read.
 func newServerGameData(t *testing.T, inv Inventory, items *data.Items, spawns ...SpawnPoint) (*gonet.Server, *fakeCharacters, *Shard) {
 	t.Helper()
+	return newServerCombat(t, inv, items, nil, spawns...)
+}
+
+// newServerCombat is newServerGameData with the mob database a fight needs.
+func newServerCombat(t *testing.T, inv Inventory, items *data.Items, mobs *data.Mobs, spawns ...SpawnPoint) (*gonet.Server, *fakeCharacters, *Shard) {
+	t.Helper()
 
 	chrs := newFakeCharacters()
 	chrs.chars[testCharID] = persistence.Character{
@@ -239,9 +245,11 @@ func newServerGameData(t *testing.T, inv Inventory, items *data.Items, spawns ..
 	// A manual shard makes the tick deterministic: a test steps it itself
 	// instead of racing a 20 ms ticker.
 	ctx, cancelShard := context.WithCancel(context.Background())
+	srv.Mobs = mobs
 	srv.Shard = NewShard(ctx, ShardConfig{
 		Grids:       srv.Grids,
 		Spawns:      spawns,
+		Mobs:        mobs,
 		Log:         slog.New(slog.DiscardHandler),
 		ManualTicks: true,
 	})

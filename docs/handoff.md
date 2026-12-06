@@ -23,7 +23,7 @@
 | **M3b** | Char role: `:6121`, char list, create/delete, select → map address | ✅ | `internal/char`; `internal/char/char_test.go` |
 | **M4** | Map role core: `:5121`, `CZ_ENTER` → `ZC_ACCEPT_ENTER`, init burst, movement | ✅ | `internal/world`; `go test ./internal/world`; `go run ./cmd/e2e -map 127.0.0.1:5121 …` enters the character's stored map, sends the status burst and the stand entry, and walks |
 | **M5** | World: entities, AOI, 50 Hz tick, spawns, drops, pickup | ✅ | `internal/world`; `go test -race ./internal/world` (AOI edge, deterministic tick, spawn parse with file:line rejections, two real TCP clients seeing and walking each other, drop + pickup); e2e prints the mob in the area burst |
-| **M6** | Combat: pre-renewal melee, damage, death/respawn, exp | 📋 | not started |
+| **M6** | Combat: pre-renewal melee, damage, death/respawn, exp | ✅ | `internal/world/combat.go` + `attack.go`, `combat_test.go` + `fight_test.go`; `go test -race ./...`; e2e kills a Poring and prints the damage, the drop and the exp: `combat: you->mob hit 50`, `combat: Poring died at swing 1`, `combat: drop item 909 x1`, `combat: base exp total 2` |
 | **M7** | Inventory + equipment: containers, itemdb effects, zeny | 📋 | not started |
 | **M8** | NPC script subset: compiler, dialog packets, kafra, warps | 📋 | not started |
 | **M9** | Shard redirect + zone directory, cross-shard handoff | 🟡 partial | `internal/zone` resolves map → endpoint and the char role uses it; nothing moves a client *between* shards |
@@ -126,7 +126,18 @@ go run ./cmd/e2e -map 127.0.0.1:5121 …
 
 `prt_fild08` is 400x400 with 140 mobs, so a single 29x29 view usually holds
 nothing; `area: 0 units in view` is the normal answer there, and the e2e
-prints the count for that reason.
+prints the count for that reason. M6's e2e sweeps the field in 20-cell legs
+until a mob is in view, walks beside it, and fights; a level-1 Novice dies to a
+Poring (40 HP against 15 a hit), so the fight step also exercises death and
+`CZ_RESTART`. To watch the kill land on the first swing, give the test
+character a mid-game row first:
+
+```sh
+docker compose exec -T mariadb mariadb -ugoathena -pgoathena ragnarok -e \
+  "UPDATE \`char\` SET base_level=20, str=20, agi=20, vit=20, dex=20, luk=10, \
+  max_hp=300, hp=300, last_map='prt_fild08', last_x=200, last_y=200 \
+  WHERE account_id=2000000;"
+```
 
 Service-backed tests need live dependencies:
 
@@ -438,11 +449,16 @@ channel variant) fields.
   (`src/map/npc.cpp:5222`). `mob_respawn_time` (1000,
   `conf/battle/monster.conf:333`) is the floor a line's delay is checked
   against, not the default.
-- **Drops are hardcoded in M5**: every mob death leaves
-  `map.drop_item` × `map.drop_amount` (909 Jellopy × 1 by default) at the
-  death cell, 100% of the time. `mob_db.yml`'s `Drops` table is M6's. The floor
-  item expires after `flooritem_lifetime` (60000 ms,
-  `conf/battle/drops.conf:14`).
+- **Drops come from `mob_db.yml`'s `Drops` table as of M6.** Every row rolls
+  independently (`rnd() % 10000 >= drop_rate`, `src/map/mob.cpp:3335`), so a
+  mob with a 7000/10000 Jellopy row drops one about 70% of the time and a
+  second Poring that day drops two items. The table is capped at `MAX_MOB_DROP`
+  10 rows and a 10000 rate (`src/map/mob.hpp:27`, `src/map/mob.cpp:2879`), the
+  AegisName is resolved to an id at load (`data.Items.ByAegisName`), and
+  `mob_getdroprate`'s LUK and renewal level modifiers are not applied. The M5
+  `map.drop_item`/`drop_amount` keys survive as the fallback for a mob
+  `mob_db.yml` does not know. The floor item expires after `flooritem_lifetime`
+  (60000 ms, `conf/battle/drops.conf:14`).
 - **Pickup is `CZ_ITEM_PICKUP` 0x0933 at this PACKETVER**, not the classic
   0x009F: that value is `clif_parse_UseItem`'s last registration here
   (`src/map/clif_packetdb.hpp:1205`), and 0x0933 is the last
@@ -463,6 +479,100 @@ channel variant) fields.
 - **`Characters.Create` had one value too many** for its 31-column list, so
   every character creation failed with `Error 1136`. Found by the M4 e2e; the
   repository tests skipped because they need a live DSN.
+
+### Combat (M6)
+
+- **The fork's default build is RENEWAL; v1 implements the pre-renewal
+  branches.** `src/config/renewal.hpp:24` does `#define RENEWAL` unless `PRERE`
+  is defined, and `configure.ac:136` defaults `enable_prere="no"`, so a stock
+  build of `third_party/rathenaThailand` is renewal. The plan of record and the
+  Thai Classic target are pre-renewal, so every formula below takes the
+  `#ifndef RENEWAL` branch and says so at the site. This is a **deliberate
+  divergence from the fork's default build**, not an oversight: where the two
+  differ the pre-re branch is the one that ships, and a reader comparing code to
+  `battle.cpp` must read the `#else`/`#ifndef` side.
+- **HIT and FLEE are `level+DEX` and `level+AGI`.** The familiar `+175`/`+100`
+  constants live in `status_calc_misc`'s `#ifdef RENEWAL` block
+  (`src/map/status.cpp:2640`); the `#else` branch is `stat += level + dex` and
+  `stat += level + agi` (`:2704`, `:2708`). `internal/world/combat.go`'s
+  `playerStats`/`mobStats` port the `#else` branch.
+- **The hit roll starts at 80%.** `hitrate = 80` is the `#else` of
+  `#ifdef RENEWAL` in `is_attack_hitting` (`src/map/battle.cpp:3236`), plus
+  HIT − FLEE, clamped to `min_hitrate` 5 / `max_hitrate` 100
+  (`battle.cpp:3312`, `conf/battle/battle.conf:78-79`). A renewal server starts
+  at 0.
+- **DEF reduction is the pre-renewal `#else` branch of
+  `battle_calc_defense_reduction`** (`src/map/battle.cpp:4885`): `def1` capped
+  at 100, damage × (100−def1)/100, minus the vitality defence, floored at 1 by
+  `battle_min_damage` (`:3578`). The vitality defence is the player formula
+  `[VIT*0.3] + rnd(0, [VIT²/150] − [VIT*0.3] − 1) + [VIT*0.5]`
+  (`:4805`, `#ifndef RENEWAL`) or the mob formula
+  `def2 + rnd(0, [def2/20]² − 1)` (`:4827`). The renewal branch is the
+  `def1*4000/(4000+10*def1)` curve and is not implemented.
+- **A pre-renewal critical ignores DEF and soft DEF, and carries no 1.4×
+  factor.** `attack_ignores_def` returns true for a critical in its
+  `#ifndef RENEWAL` head (`src/map/battle.cpp:3335`), so the defence reduction
+  is skipped; the 1.4× multiplier exists only in the renewal blocks
+  (`battle.cpp:2630`, `:5646`) and is compiled out here. `resolveMelee` encodes
+  that: a critical takes `rhw.atk2` (unrolled) plus `batk` and bypasses
+  `defenseDamage`.
+- **The weapon roll is `rnd(atkmin, atkmax) + batk`** (`src/map/battle.cpp:2515`,
+  `:2625`). With no equipment a player's `atkmin = atkmax = DEX` (`:2569`) and
+  `batk = STR + (STR/10)² + DEX/5 + LUK/5` (`src/map/status.cpp:2479`, the
+  `default` branch of `enable_baseatk`'s `#else`). M7's equipment fills the
+  weapon half.
+- **Attack speed is `amotion`, and a player's is the fist's 500 ms minus
+  `aspd_base*(4*AGI+DEX)/1000`** (`src/map/status.cpp:2404`, the `#ifndef
+  RENEWAL_ASPD` branch; the fist base comes from `job_aspd.yml`). A mob's is
+  `max(AttackDelay, AttackMotion)` (`src/map/mob.cpp:5441`, `:5617`), so a
+  Poring's cadence is its 1872 ms AttackDelay, not its 672 ms motion. The
+  shard gates the next attack on that value (`ud->attackabletime`,
+  `src/map/unit.cpp:3005`).
+- **Damage and death ride the existing packets.** `ZC_NOTIFY_ACT` 0x08C8
+  carries the hit (type 0 damage, 10 critical, damage 0 for a miss), and
+  `clif_damage` sends it with AREA, so both clients in the square see it. A
+  death is `ZC_NOTIFY_VANISH` 0x0080 with type 1 (CLR_DEAD) — to the dying
+  player's own client too, because `clif_clearunit_area` uses AREA for
+  CLR_DEAD and AREA_WOS otherwise (`src/map/clif.cpp:977`). A mob's death then
+  drops its loot and grants exp.
+- **Experience is the mob's own `BaseExp`/`JobExp` for a single killer.**
+  `mob_dead`'s share is `per = dmg/max_hp` clamped to 1
+  (`src/map/mob.cpp:3180`), so one attacker gets the row's value:
+  `apply_rate2(base_exp, 1, 1)` = `base_exp`. It arrives on
+  `ZC_LONGLONGPAR_CHANGE` (`SP_BASEEXP` 1 / `SP_JOBEXP` 2). Party split,
+  `SC_RICHMANKIM`, the first-attacker bonus and `RENEWAL_EXP`'s level penalty
+  are not applied. **No level-up**: it needs `job_exp.yml`'s curve and
+  `job_stats.yml`'s HP, neither of which the map role loads — M7's.
+- **A dead player stays dead until `CZ_RESTART` (0x00B2) type 0.**
+  `clif_parse_Restart` (`src/map/clif.cpp:11859`) calls `pc_respawn`
+  (`src/map/pc.cpp:9722`), which stands the character, restores its HP and
+  warps it to the save point. v1 respawns it in place on the current map with
+  full HP, answers `ZC_NPCACK_MAPMOVE` (0x0091) plus the stand entry, and
+  reports a **cross-map respawn as owed**: it needs the zone handoff (M9). A
+  restart on a living character is refused, as the fork's `if (!pc_isdead)`
+  does.
+- **A mob fights back but does not chase.** `retaliate` re-arms a swing at the
+  mob's `adelay` while the attacker stays in range, which is
+  `mob_ai_sub_hard` → `unit_attack` → `unit_attack_timer` (`src/map/mob.cpp:2141`,
+  `src/map/unit.cpp:3005`). A mob whose target steps out of range simply stops:
+  the chase (`unit_walktobl`, `mob_ai_sub_hard`'s move branch) is not ported.
+- **`runTimers` detaches its list before firing.** A timer callback that
+  schedules another timer (a respawn, or a mob's re-armed attack) appended into
+  the slice the compactor was rewriting, and the new timer was silently
+  dropped. The fight test caught it; the fix is a two-list swap.
+- **Not ported, deliberately.** Size modifiers (a player's
+  `right_weapon.atkmods`, `src/map/status.cpp:4240`: no equipment in v1, so all
+  100), the element table (`attr_fix.yml` is not loaded, and a neutral attacker
+  against a neutral target is 100% anyway), race/class card bonuses, refine
+  bonuses, masteries, the agi and vit penalties for being mobbed
+  (`battle.cpp:3265`, `:4780`: they need a live attacker count), lucky dodge is
+  ported (`flee2`, `battle.cpp:5427`), skills, statuses, chase, mob skills and
+  the death penalty (`death_penalty_type: 1` in `conf/battle/exp.conf`).
+- **The e2e's fight is one command.** `cmd/e2e` walks to the nearest mob, swings
+  until it dies, and prints each damage packet, both sides' HP, the respawn, the
+  drop and the exp. A level-1 Novice cannot beat a Poring before dying, so the
+  loop also demonstrates death → `CZ_RESTART` → respawn live; the shipped run
+  seeds the character so the kill lands on the first swing.
 
 ### Data
 
@@ -510,7 +620,9 @@ no birthdate at all. The tests cover both modes
 
 | Item | Priority | Notes |
 |---|---|---|
-| Combat, inventory (M6–M7) | High | In plan order. M5's shard already owns death (`killMob`), the respawn timer and the drop path; M6 adds damage, the attack delay and the exp grant, and replaces the hardcoded 100% drop with `mob_db.yml`'s `Drops` table. The plan's effort note: the script VM, skills and combat dominate — the protocol work is small. |
+| Inventory + equipment (M7) | High | Next in plan order. M6 leaves three hooks for it: a player's weapon ATK and DEF are 0 in `playerStats`, the size-fix table and `job_stats.yml`'s max weight are unread, and `ZC_STATUS` (0x00BD) still wants the derived HIT/FLEE/CRIT/ASPD column. |
+| Combat leftovers | Medium | Deliberately not ported (see §4 "Combat"): chase, the element table, size modifiers, card/race/refine bonuses, the mobbed agi/vit penalties, party exp split, level-up, the death penalty, and a cross-map respawn (needs M9). |
+| Level-up on exp gain | Medium | `grantExp` adds to `BaseExp`/`JobExp` and saves, but never levels: that needs `job_exp.yml`'s next-level curve and `job_stats.yml`'s HP/SP, neither loaded by the map role. |
 | NPC script subset (M8) | Medium | The plan's v1 script subset is deliberately strict: `mes/next/select/input/close/warp`. The fork's `script.cpp` is ~29k LOC; the v1 subset must not grow into it. |
 | Cross-shard redirect (M9) | Medium | `internal/zone` resolves map → endpoint and the char role uses it. The client-facing redirect and the session re-handoff are not wired. |
 | `CA_LOGIN_PCBANG` / `CA_LOGIN_CHANNEL` | Medium | Both are in the opcode table (`0x0277`, `0x02B0`) but the login role does not handle them. Their bodies are the `CA_LOGIN` shape plus `ip[16]`/`mac[13]` (and `is_gravity` for the channel variant), so the clear-text path can be extended to cover them. |
@@ -559,4 +671,5 @@ no birthdate at all. The tests cover both modes
 | `f32ead9` | `docs/handoff.md`; fix the character-delete key check |
 | this commit | M4: the map role (`internal/world`), the map wire packets, the config `map:` section, zone claims, and the `Characters.Create` column fix |
 | `2854227` | M5: World: the shard goroutine, AOI grid, 20 ms tick, spawn parser, mob spawn/respawn, hardcoded drop, pickup into the inventory, and the map packets they need |
+| this commit | M6: pre-renewal melee (`internal/world/combat.go`), the attack/cooldown/death/exp path (`attack.go`), `mob_db.yml` drops with real per-row rates, `CZ_RESTART` + `ZC_NPCACK_MAPMOVE` respawn, `ZC_NOTIFY_ACT` damage; evidence `go test -race ./...` and the e2e's `combat: you->mob hit 50` / `Poring died` / `drop item 909` / `base exp total 2` |
 | this commit | M5 follow-up, three M4 fixes: refuse `CZ_ENTER` with the fork's 0x006A instead of the uncalled 0x0074, fill the status window with `ZC_COUPLESTATUS` (and record the `ZC_STATUS` deferral), and spawn from the fork's region-named field scripts with an explicit empty-map warning; the AOI corner test now goes through the announce path |

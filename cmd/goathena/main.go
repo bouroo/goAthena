@@ -302,6 +302,8 @@ func newMapServer(
 		Spawn:      world.Spawn{Map: cfg.Map.SpawnMap, X: cfg.Map.SpawnX, Y: cfg.Map.SpawnY},
 		Spawns:     spawns,
 		RespawnMS:  cfg.Map.RespawnMS,
+		DropItem:   cfg.Map.DropItem,
+		DropAmount: cfg.Map.DropAmount,
 		Mobs:       mobs,
 		Items:      items,
 		Inventory:  persistence.Items{DB: db},
@@ -367,15 +369,17 @@ func loadGameData(dir string, log *slog.Logger) (*data.Mobs, *data.Items) {
 		log.Warn("map data dir unusable: mob and item defaults apply", "dir", dir, "err", err)
 		return nil, nil
 	}
-	mobs, err := root.LoadMobs()
-	if err != nil {
-		log.Warn("mob database unusable", "dir", dir, "err", err)
-		mobs = nil
-	}
+	// Items first: a mob's drop table names its drops, so the mob load needs
+	// the item index to resolve them.
 	items, err := root.LoadItems()
 	if err != nil {
 		log.Warn("item database unusable", "dir", dir, "err", err)
 		items = nil
+	}
+	mobs, err := root.LoadMobs(items)
+	if err != nil {
+		log.Warn("mob database unusable", "dir", dir, "err", err)
+		mobs = nil
 	}
 	return mobs, items
 }

@@ -74,6 +74,11 @@ const (
 	HeaderCZActionRequest uint16 = 0x088E
 	HeaderCZTickSend      uint16 = 0x0363
 	HeaderCZLoadEndAck    uint16 = 0x007D
+	// HeaderCZRestart is the death/system menu answer (clif_parse_Restart,
+	// src/map/clif.cpp:11859): type 0 respawns, type 1 goes to the character
+	// list. It is one of the few client packets the fork keeps listening for
+	// while the character is dead.
+	HeaderCZRestart uint16 = 0x00B2
 
 	// HeaderCZItemPickup asks for the floor item with this object id. The
 	// opcode is the fork's last registration for clif_parse_TakeItem at

@@ -58,7 +58,11 @@ func TestLoadItemsFromFork(t *testing.T) {
 
 func TestLoadMobsFromFork(t *testing.T) {
 	root := openFork(t)
-	mobs, err := root.LoadMobs()
+	items, err := root.LoadItems()
+	if err != nil {
+		t.Fatalf("LoadItems: %v", err)
+	}
+	mobs, err := root.LoadMobs(items)
 	if err != nil {
 		t.Fatalf("LoadMobs: %v", err)
 	}
@@ -124,5 +128,101 @@ func TestJobNameCoversFirstClasses(t *testing.T) {
 	// Unknown ids fall back to the novice row rather than failing a lookup.
 	if got := JobName(4001); got != "Novice" {
 		t.Errorf("JobName(4001) = %q, want Novice", got)
+	}
+}
+
+// TestMobDropsResolveAegisNames is the drop-table wiring: mob_db.yml names its
+// drops, the loader resolves them to ids through the item database, and the
+// rate is kept in its per-10000 scale (src/map/mob.cpp:7118, :3335).
+func TestMobDropsResolveAegisNames(t *testing.T) {
+	root := openFork(t)
+	items, err := root.LoadItems()
+	if err != nil {
+		t.Fatalf("LoadItems: %v", err)
+	}
+	mobs, err := root.LoadMobs(items)
+	if err != nil {
+		t.Fatalf("LoadMobs: %v", err)
+	}
+	poring, ok := mobs.Get(1002)
+	if !ok {
+		t.Fatal("mob 1002 (Poring) missing")
+	}
+	if len(poring.Drops) == 0 {
+		t.Fatal("Poring has no drop table")
+	}
+	byID := map[uint32]int{}
+	for _, d := range poring.Drops {
+		if d.ID == 0 {
+			t.Fatalf("drop %q did not resolve to an item id", d.Item)
+		}
+		if d.Rate <= 0 || d.Rate > 10000 {
+			t.Fatalf("drop %q rate %d is outside 1..10000", d.Item, d.Rate)
+		}
+		byID[d.ID] = d.Rate
+	}
+	// Jellopy 909 at 7000/10000 and the Poring Card 4001 at 1/10000 are the
+	// two ends of the table.
+	if got := byID[909]; got != 7000 {
+		t.Fatalf("Jellopy rate = %d, want 7000", got)
+	}
+	if got := byID[4001]; got != 1 {
+		t.Fatalf("Poring Card rate = %d, want 1", got)
+	}
+	// A rate of exactly 10000 is a guaranteed drop, which the shard's roll
+	// honours (`rnd() % 10000 >= 10000` never passes).
+	for _, d := range poring.Drops {
+		if d.Rate == 10000 {
+			t.Logf("guaranteed drop: %s (%d)", d.Item, d.ID)
+		}
+	}
+}
+
+// TestMobDropCapAndFiltering pins the loader's bounds: a name the item database
+// does not know is skipped, a rate above 10000 is capped, and no more than
+// MAX_MOB_DROP rows survive.
+func TestMobDropCapAndFiltering(t *testing.T) {
+	root := openFork(t)
+	items, err := root.LoadItems()
+	if err != nil {
+		t.Fatalf("LoadItems: %v", err)
+	}
+	rows := []MobDrop{{Item: "Jellopy", Rate: 7000}}
+	for i := range 20 {
+		rows = append(rows, MobDrop{Item: "No_Such_Item", Rate: 100 + i})
+	}
+	rows = append(rows, MobDrop{Item: "Poring_Card", Rate: 999999})
+	got := resolveDrops(rows, items)
+	if len(got) != 2 {
+		t.Fatalf("resolved %d rows, want 2 (Jellopy and the capped Poring Card)", len(got))
+	}
+	if got[0].ID != 909 || got[0].Rate != 7000 {
+		t.Fatalf("first row = %+v, want Jellopy 909 at 7000", got[0])
+	}
+	if got[1].ID != 4001 || got[1].Rate != 10000 {
+		t.Fatalf("second row = %+v, want Poring Card 4001 capped to 10000", got[1])
+	}
+	// No item database means no resolved drops, never a panic.
+	if n := len(resolveDrops(rows, nil)); n != 0 {
+		t.Fatalf("resolveDrops(nil) returned %d rows, want 0", n)
+	}
+}
+
+// TestItemsByAegisName covers the new lookup the drop resolution needs.
+func TestItemsByAegisName(t *testing.T) {
+	root := openFork(t)
+	items, err := root.LoadItems()
+	if err != nil {
+		t.Fatalf("LoadItems: %v", err)
+	}
+	for name, want := range map[string]uint32{
+		"Jellopy": 909, "Knife_": 1202, "Unripe_Apple": 619, "Poring_Card": 4001,
+	} {
+		if got, ok := items.ByAegisName(name); !ok || got != want {
+			t.Errorf("ByAegisName(%q) = %d (ok %v), want %d", name, got, ok, want)
+		}
+	}
+	if _, ok := items.ByAegisName("No_Such_Item"); ok {
+		t.Error("ByAegisName resolved an unknown name")
 	}
 }

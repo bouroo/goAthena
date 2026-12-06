@@ -91,13 +91,14 @@ type Item struct {
 // Items is the merged item database. rAthena splits it across usable/equip/etc
 // files; the merge is by Id, last file wins, matching the fork's load order.
 type Items struct {
-	byID map[uint32]Item
+	byID    map[uint32]Item
+	byAegis map[string]uint32
 }
 
 // LoadItems reads the three item files in rAthena's order.
 func (r Root) LoadItems() (*Items, error) {
 	files := []string{"item_db_usable.yml", "item_db_equip.yml", "item_db_etc.yml"}
-	out := &Items{byID: make(map[uint32]Item)}
+	out := &Items{byID: make(map[uint32]Item), byAegis: make(map[string]uint32)}
 	for _, f := range files {
 		path := filepath.Join(r.Dir, f)
 		if _, err := os.Stat(path); err != nil {
@@ -115,12 +116,22 @@ func (r Root) LoadItems() (*Items, error) {
 				it.Type = ItemTypeEtc
 			}
 			out.byID[it.ID] = it
+			if it.AegisName != "" {
+				out.byAegis[it.AegisName] = it.ID
+			}
 		}
 	}
 	if len(out.byID) == 0 {
 		return nil, errors.New("data: item database is empty")
 	}
 	return out, nil
+}
+
+// ByAegisName resolves an AegisName to an item id, which is the lookup a mob's
+// drop table needs: mob_db.yml names its drops, not numbers them.
+func (i *Items) ByAegisName(name string) (uint32, bool) {
+	id, ok := i.byAegis[name]
+	return id, ok
 }
 
 // Get returns one item.
@@ -132,37 +143,52 @@ func (i *Items) Get(id uint32) (Item, bool) {
 // Len reports how many items loaded.
 func (i *Items) Len() int { return len(i.byID) }
 
+// MobDrop is one row of a mob's Drops table. Item is the item's AegisName; Rate
+// is in units of 1/10000, the scale the drop roll uses (`rnd() % 10000 >=
+// drop_rate`, src/map/mob.cpp:3335). mob_db.yml's own maximum is 100000
+// (src/map/mob.cpp:7118), but the roll and mob_getdroprate's cap are per
+// 10000 (src/map/mob.cpp:2879), so a rate above that always drops. LoadMobs
+// resolves Item into ID so the shard never looks up a name at runtime.
+type MobDrop struct {
+	Item string `yaml:"Item"`
+	Rate int    `yaml:"Rate"`
+	ID   uint32 `yaml:"-"`
+}
+
 // Mob is one mob_db row, reduced to what v1 uses.
 type Mob struct {
-	ID           uint32          `yaml:"Id"`
-	AegisName    string          `yaml:"AegisName"`
-	Name         string          `yaml:"Name"`
-	Level        int             `yaml:"Level"`
-	HP           int             `yaml:"Hp"`
-	SP           int             `yaml:"Sp"`
-	BaseExp      int             `yaml:"BaseExp"`
-	JobExp       int             `yaml:"JobExp"`
-	Attack       int             `yaml:"Attack"`
-	Attack2      int             `yaml:"Attack2"`
-	Defense      int             `yaml:"Defense"`
-	MagicDefense int             `yaml:"MagicDefense"`
-	Str          int             `yaml:"Str"`
-	Agi          int             `yaml:"Agi"`
-	Vit          int             `yaml:"Vit"`
-	Int          int             `yaml:"Int"`
-	Dex          int             `yaml:"Dex"`
-	Luk          int             `yaml:"Luk"`
-	AttackRange  int             `yaml:"AttackRange"`
-	ChaseRange   int             `yaml:"ChaseRange"`
-	Size         string          `yaml:"Size"`
-	Race         string          `yaml:"Race"`
-	Element      string          `yaml:"Element"`
-	ElementLevel int             `yaml:"ElementLevel"`
-	WalkSpeed    int             `yaml:"WalkSpeed"`
-	AttackDelay  int             `yaml:"AttackDelay"`
-	AttackMotion int             `yaml:"AttackMotion"`
-	DamageMotion int             `yaml:"DamageMotion"`
-	Modes        map[string]bool `yaml:"Modes"`
+	ID           uint32 `yaml:"Id"`
+	AegisName    string `yaml:"AegisName"`
+	Name         string `yaml:"Name"`
+	Level        int    `yaml:"Level"`
+	HP           int    `yaml:"Hp"`
+	SP           int    `yaml:"Sp"`
+	BaseExp      int    `yaml:"BaseExp"`
+	JobExp       int    `yaml:"JobExp"`
+	Attack       int    `yaml:"Attack"`
+	Attack2      int    `yaml:"Attack2"`
+	Defense      int    `yaml:"Defense"`
+	MagicDefense int    `yaml:"MagicDefense"`
+	Str          int    `yaml:"Str"`
+	Agi          int    `yaml:"Agi"`
+	Vit          int    `yaml:"Vit"`
+	Int          int    `yaml:"Int"`
+	Dex          int    `yaml:"Dex"`
+	Luk          int    `yaml:"Luk"`
+	AttackRange  int    `yaml:"AttackRange"`
+	ChaseRange   int    `yaml:"ChaseRange"`
+	Size         string `yaml:"Size"`
+	Race         string `yaml:"Race"`
+	Element      string `yaml:"Element"`
+	ElementLevel int    `yaml:"ElementLevel"`
+	WalkSpeed    int    `yaml:"WalkSpeed"`
+	AttackDelay  int    `yaml:"AttackDelay"`
+	AttackMotion int    `yaml:"AttackMotion"`
+	DamageMotion int    `yaml:"DamageMotion"`
+	// Drops is the mob's normal drop table, capped at MAX_MOB_DROP (10,
+	// src/map/mob.hpp:27) the way MobDatabase::parseDropNode enforces it.
+	Drops []MobDrop       `yaml:"Drops"`
+	Modes map[string]bool `yaml:"Modes"`
 }
 
 // AttackMin and AttackMax normalise the pre-renewal attack pair: rAthena reads
@@ -181,8 +207,11 @@ func (m Mob) AttackMax() int {
 // Mobs is the mob database.
 type Mobs struct{ byID map[uint32]Mob }
 
-// LoadMobs reads mob_db.yml.
-func (r Root) LoadMobs() (*Mobs, error) {
+// LoadMobs reads mob_db.yml. Drops are resolved against items when one is
+// supplied: a name the item database does not know is skipped, matching
+// MobDatabase::parseDropNode ("Item %s does not exist", src/map/mob.cpp:7106).
+// Rates are capped at 10000, the roll's scale.
+func (r Root) LoadMobs(items *Items) (*Mobs, error) {
 	rows, err := readDatabase[Mob](filepath.Join(r.Dir, "mob_db.yml"))
 	if err != nil {
 		return nil, err
@@ -198,6 +227,7 @@ func (r Root) LoadMobs() (*Mobs, error) {
 		if m.HP == 0 {
 			m.HP = 1
 		}
+		m.Drops = resolveDrops(m.Drops, items)
 		out.byID[m.ID] = m
 	}
 	if len(out.byID) == 0 {
@@ -206,11 +236,44 @@ func (r Root) LoadMobs() (*Mobs, error) {
 	return out, nil
 }
 
+// maxMobDrop is MAX_MOB_DROP: the rows a mob's table keeps
+// (src/map/mob.hpp:27).
+const maxMobDrop = 10
+
+// resolveDrops turns a mob's drop rows into ids and applies the fork's bounds:
+// at most maxMobDrop rows, a rate in 1..10000, and a name the item database
+// knows. Everything else is skipped rather than guessed at.
+func resolveDrops(rows []MobDrop, items *Items) []MobDrop {
+	var out []MobDrop
+	for _, d := range rows {
+		if len(out) == maxMobDrop {
+			break
+		}
+		if items == nil || d.Item == "" || d.Rate <= 0 {
+			continue
+		}
+		id, ok := items.ByAegisName(d.Item)
+		if !ok {
+			continue
+		}
+		if d.Rate > 10000 {
+			d.Rate = 10000
+		}
+		d.ID = id
+		out = append(out, d)
+	}
+	return out
+}
+
 // Get returns one mob.
 func (m *Mobs) Get(id uint32) (Mob, bool) {
 	v, ok := m.byID[id]
 	return v, ok
 }
+
+// Set replaces one row. It exists for tests that need a controlled drop table
+// without editing mob_db.yml; the loader is still the only production writer.
+func (m *Mobs) Set(id uint32, mob Mob) { m.byID[id] = mob }
 
 // Len reports how many mobs loaded.
 func (m *Mobs) Len() int { return len(m.byID) }

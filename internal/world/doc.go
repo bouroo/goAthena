@@ -42,6 +42,11 @@ const (
 	vanishDead       uint8 = 1
 )
 
+// actRepeatAttack is DMG_REPEAT (src/map/clif.hpp:699), the continuous-attack
+// action the fork treats as the same swing with attack_continue set
+// (clif_parse_ActionRequest_sub's `case DMG_NORMAL: case DMG_REPEAT`).
+const actRepeatAttack uint8 = 7
+
 // playerGrid is xSize/ySize clif_spawn writes for a player: 5, while every
 // other actor gets 0 (`p.xSize = p.ySize = (sd) ? 5 : 0`).
 const playerGrid uint8 = 5

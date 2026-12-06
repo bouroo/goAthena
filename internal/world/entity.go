@@ -88,6 +88,61 @@ type entity struct {
 	itemID uint32
 	amount uint16
 	taken  bool
+
+	// stats is the combat matrix. Its values are what the pre-renewal
+	// formulas read, filled from the character row or mob_db.yml once.
+	stats stats
+	// char is the stored character row of a player. The shard keeps it so a
+	// save merges live HP and experience into the same row, and so the map
+	// role never re-reads it mid-session.
+	char persistence.Character
+	// fighting marks a mob with a queued swing, so one target does not
+	// re-arm the attack timer per hit.
+	fighting bool
+	// hp is current HP; dead marks HP that reached 0 and has been reported.
+	hp   int32
+	dead bool
+	// atkDelay is status_data.amotion: the attack animation length, which
+	// gates the next attack; atkReady is when the next one may start (the
+	// fork's ud->attackabletime, unit.cpp:3005). lastHit is the attacker of
+	// the last damage, so exp and the mob's retaliation know whose hit it was.
+	atkDelay int32
+	atkReady int64
+	lastHit  uint32
+}
+
+// stats is the damage-relevant part of status_data. The pre-renewal formulas
+// read these directly (battle.cpp:3236 onwards); every field is filled once,
+// at spawn, because nothing in v1 buffs them.
+type stats struct {
+	level      int32
+	str, agi   int32
+	vit, intel int32
+	dex, luk   int32
+	// def1 is status_get_def's hard defence (the item+base DEF a mob_db
+	// "Defense" sets, clif.cpp:5188's def), def2 its soft defence.
+	def1, def2 int32
+	// hit and flee are the finished status_calc_misc values, not the raw
+	// stats: a player's is level+DEX+175+..., a mob's level+DEX+150 (no
+	// player-only branches, status.cpp:2640).
+	hit, flee int32
+	// cri is the critical chance in 1/1000, flee2 the lucky-dodge chance in
+	// 1/1000; both already scaled by the fork's enable_critical rule.
+	cri, flee2 int32
+	// atkMin/atkMax are the weapon attack range battle_calc_base_damage rolls
+	// (rhw.atk/rhw.atk2, battle.cpp:2545).
+	atkMin, atkMax int32
+	// batk is status_base_atk, added after the weapon roll
+	// (battle.cpp:2625, status.cpp:2424).
+	batk int32
+	// range is the weapon's attack range in cells.
+	rangeCells int32
+	// dmotion is status_data.dmotion: how long the flinch lasts, which the
+	// damage packet carries as dmgSpeed (clif_damage, battle.cpp:5401).
+	dmotion int32
+	// player selects the player branch of the vitality-defence roll
+	// (battle.cpp:4805 vs :4827) and the player half of status_calc_misc.
+	player bool
 }
 
 func (e *entity) isPlayer() bool { return e.kind == kindPlayer }

@@ -63,6 +63,10 @@ type Server struct {
 	Spawns []SpawnPoint
 	// RespawnMS is the default respawn delay for a spawn line without one.
 	RespawnMS int64
+	// DropItem and DropAmount are the fallback loot of a mob mob_db.yml does
+	// not know; see ShardConfig.
+	DropItem   uint32
+	DropAmount uint16
 	// Mobs and Items are the game data the entity packets and the drop answer
 	// read. Nil is valid; see ShardConfig.
 	Mobs  *data.Mobs
@@ -142,6 +146,8 @@ func (s *Server) Handle(sess *gonet.Session, f protocol.Frame) error {
 		return s.handlePickup(sess, st, f)
 	case protocol.HeaderCZTickSend:
 		return s.handleTick(sess, st)
+	case protocol.HeaderCZRestart:
+		return s.handleRestart(sess, st, f)
 	case protocol.HeaderPing:
 		return nil
 	default:
@@ -158,6 +164,13 @@ func (s *Server) Closed(sess *gonet.Session) {
 	}
 	ctx := s.context()
 	if st.shard != nil {
+		// The shard owns HP and experience while the character is on the
+		// map, so the row saved below carries its live copy rather than the
+		// one the client entered with.
+		if live, ok := st.shard.PlayerSnapshot(st.accountID); ok {
+			st.char.HP, st.char.MaxHP = live.HP, live.MaxHP
+			st.char.BaseExp, st.char.JobExp = live.BaseExp, live.JobExp
+		}
 		// Only the membership goes: st.x/st.y stay the cell the client was
 		// last told it occupies, which is the destination of an accepted
 		// walk even when the tick has not played it out yet. rAthena saves
@@ -479,10 +492,13 @@ func (s *Server) handleChangeDir(sess *gonet.Session, st *state, f protocol.Fram
 	return sess.Send(pkt)
 }
 
-// handleAction answers sit and stand. The fork sends the new state with
-// ZC_NOTIFY_ACT even when the client is already in it ("bugged client? just
-// refresh them"), so no state machine is needed. Attack (0/7) is M6;
-// pickup (1) travels as CZ_ITEM_PICKUP, not here.
+// handleAction answers sit, stand and a normal attack. The fork sends the new
+// sit state with ZC_NOTIFY_ACT even when the client is already in it ("bugged
+// client? just refresh them"), so no state machine is needed. Attack (0) and
+// continuous attack (7) both mean one melee swing in v1: the fork's
+// unit_attack(src, target, continuous&1) differs only in whether the attack
+// timer re-arms, and a mob's retaliation is the same either way. Pickup (1)
+// travels as CZ_ITEM_PICKUP, not here.
 func (s *Server) handleAction(sess *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed {
 		return errors.New("world: not entered")
@@ -493,6 +509,11 @@ func (s *Server) handleAction(sess *gonet.Session, st *state, f protocol.Frame) 
 	}
 	var typ uint8
 	switch act.Action {
+	case protocol.ActDamage, actRepeatAttack:
+		if st.shard != nil {
+			st.shard.Attack(st.accountID, act.TargetID)
+		}
+		return nil
 	case protocol.ActSitDown:
 		st.sitting = true
 		typ = protocol.ActSitDown
@@ -500,7 +521,7 @@ func (s *Server) handleAction(sess *gonet.Session, st *state, f protocol.Frame) 
 		st.sitting = false
 		typ = protocol.ActStandUp
 	default:
-		return nil // combat is M6
+		return nil // skills and everything else are out of v1 scope
 	}
 	if st.shard != nil {
 		st.shard.Sit(st.accountID, st.sitting)
@@ -537,6 +558,43 @@ func (s *Server) handlePickup(_ *gonet.Session, st *state, f protocol.Frame) err
 		})
 	})
 	return nil
+}
+
+// handleRestart is CZ_RESTART: a dead client asked to come back. clif_parse_Restart
+// (src/map/clif.cpp:11859) sends type 0 to pc_respawn, which stands the character
+// and warps it to its save point; type 1 is the character-list request, which
+// v1 answers by ending the connection (the char role's list is the entry
+// point).
+func (s *Server) handleRestart(sess *gonet.Session, st *state, f protocol.Frame) error {
+	if !st.authed {
+		return nil
+	}
+	rs, err := protocol.DecodeCZRestart(f.Body)
+	if err != nil {
+		return err
+	}
+	switch rs.Type {
+	case 0:
+		if st.shard == nil {
+			return nil
+		}
+		// The shard places the character and re-announces it with
+		// ZC_NOTIFY_STANDENTRY11, so the client sees itself again without a
+		// map reload.
+		x, y, mapName, ok := st.shard.Restart(st.accountID)
+		if !ok {
+			return nil
+		}
+		st.x, st.y, st.mapName, st.sitting = x, y, mapName, false
+		st.grid = s.Grids[mapName]
+		return nil
+	default:
+		// Type 1: the client asked for the character list. gnet's close
+		// runs Closed, which saves and clears online; the client reconnects
+		// to the char role on its own.
+		sess.Close()
+		return nil
+	}
 }
 
 // handleTick answers CZ_TICK_SEND the way clif_parse_TickSend does: remember

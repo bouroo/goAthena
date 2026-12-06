@@ -962,3 +962,113 @@ func TestM5OpcodesAtThisPacketver(t *testing.T) {
 		}
 	}
 }
+
+// TestZCNotifyActDamageLayout pins the damage form of PACKET_ZC_NOTIFY_ACT
+// (0x08C8, src/map/packets.hpp:1413, sizeof 34): srcID@2 targetID@6
+// serverTick@10 srcSpeed@14 dmgSpeed@18 damage@22 isSPDamage@26 div@27 type@29
+// damage2@30. The sit/stand and pickup forms leave every field zero but SrcID
+// and Type, so the damage form is the one that proves the whole struct.
+func TestZCNotifyActDamageLayout(t *testing.T) {
+	pkt, err := ZCNotifyAct{
+		SrcID: 0x01020304, TargetID: 0x05060708,
+		ServerTick: 1234, SrcSpeed: 482, DmgSpeed: 480,
+		Damage: 37, IsSPDamage: 0, Div: 1, Type: ActCritical, Damage2: 0,
+	}.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if len(pkt) != 34 {
+		t.Fatalf("len = %d, want sizeof 34", len(pkt))
+	}
+	fields := []struct {
+		off  int
+		got  uint32
+		want uint32
+	}{
+		{2, binary.LittleEndian.Uint32(pkt[2:]), 0x01020304},
+		{6, binary.LittleEndian.Uint32(pkt[6:]), 0x05060708},
+		{10, binary.LittleEndian.Uint32(pkt[10:]), 1234},
+		{14, binary.LittleEndian.Uint32(pkt[14:]), 482},
+		{18, binary.LittleEndian.Uint32(pkt[18:]), 480},
+		{22, binary.LittleEndian.Uint32(pkt[22:]), 37},
+		{30, binary.LittleEndian.Uint32(pkt[30:]), 0},
+	}
+	for _, f := range fields {
+		if f.got != f.want {
+			t.Errorf("offset %d = %d, want %d", f.off, f.got, f.want)
+		}
+	}
+	if pkt[26] != 0 {
+		t.Errorf("isSPDamage@26 = %d, want 0", pkt[26])
+	}
+	if got := binary.LittleEndian.Uint16(pkt[27:]); got != 1 {
+		t.Errorf("div@27 = %d, want 1", got)
+	}
+	if pkt[29] != ActCritical {
+		t.Errorf("type@29 = %d, want ActCritical %d", pkt[29], ActCritical)
+	}
+	// The damage-type enum values the map role sends (src/map/clif.hpp:691).
+	for _, c := range []struct {
+		name string
+		got  uint8
+		want uint8
+	}{
+		{"DMG_NORMAL", ActDamage, 0},
+		{"DMG_PICKUP_ITEM", ActPickupItem, 1},
+		{"DMG_SIT_DOWN", ActSitDown, 2},
+		{"DMG_STAND_UP", ActStandUp, 3},
+		{"DMG_CRITICAL", ActCritical, 10},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s = %d, want %d", c.name, c.got, c.want)
+		}
+	}
+}
+
+// TestZCNpcAckMapMoveLayout pins PACKET_ZC_NPCACK_MAPMOVE (0x0091,
+// src/map/packets.hpp:696, sizeof 22): mapName[16]@2 x@18 y@20, with the .gat
+// extension the fork's mapindex_getmapname_ext adds.
+func TestZCNpcAckMapMoveLayout(t *testing.T) {
+	pkt, err := ZCNpcAckMapMove{MapName: "prontera.gat", X: 156, Y: 191}.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if len(pkt) != 22 {
+		t.Fatalf("len = %d, want 22", len(pkt))
+	}
+	if got := binary.LittleEndian.Uint16(pkt); got != HeaderZCNpcAckMapMove {
+		t.Fatalf("opcode = 0x%04X, want 0x0091", got)
+	}
+	if got := string(bytes.TrimRight(pkt[2:18], "\x00")); got != "prontera.gat" {
+		t.Fatalf("mapName = %q, want prontera.gat", got)
+	}
+	if got := binary.LittleEndian.Uint16(pkt[18:]); got != 156 {
+		t.Fatalf("x = %d, want 156", got)
+	}
+	if got := binary.LittleEndian.Uint16(pkt[20:]); got != 191 {
+		t.Fatalf("y = %d, want 191", got)
+	}
+	// A name longer than the field is truncated, never overflowed.
+	long, err := ZCNpcAckMapMove{MapName: "abcdefghijklmnopqrstuvwxyz"}.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if got := len(string(bytes.TrimRight(long[2:18], "\x00"))); got != 15 {
+		t.Fatalf("truncated name length = %d, want 15 (16-byte field, NUL kept)", got)
+	}
+}
+
+// TestCZRestartDecodes pins CZ_RESTART (0x00B2, 3 bytes: opcode + type,
+// clif_packetdb.hpp:61 and clif.cpp:11859).
+func TestCZRestartDecodes(t *testing.T) {
+	rs, err := DecodeCZRestart([]byte{0})
+	if err != nil || rs.Type != 0 {
+		t.Fatalf("DecodeCZRestart(0) = %+v, %v; want type 0", rs, err)
+	}
+	if _, err := DecodeCZRestart([]byte{0, 0}); err == nil {
+		t.Fatal("DecodeCZRestart accepted a 2-byte body")
+	}
+	if got := mapInboundLengths[HeaderCZRestart]; got != 3 {
+		t.Fatalf("CZ_RESTART length = %d, want 3", got)
+	}
+}

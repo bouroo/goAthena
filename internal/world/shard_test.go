@@ -637,7 +637,11 @@ func TestSpawnUsesMobDatabaseStats(t *testing.T) {
 	if err != nil {
 		t.Skipf("rAthena fork not checked out: %v", err)
 	}
-	mobs, err := root.LoadMobs()
+	items, err := root.LoadItems()
+	if err != nil {
+		t.Fatalf("LoadItems: %v", err)
+	}
+	mobs, err := root.LoadMobs(items)
 	if err != nil {
 		t.Fatalf("LoadMobs: %v", err)
 	}
