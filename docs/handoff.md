@@ -41,7 +41,6 @@ client a map endpoint through it, but the client-facing redirect is not wired.
 cmd/goathena        serve + migrate; the composition root
 cmd/healthcheck     container/orchestrator probe
 cmd/e2e             manual login→char→map drive against a running server
-spawns/            the deployment's spawn files (M5: one new_1-1 Poring)
 internal/protocol   opcode tables, frame codec, packet bodies  (pure, no I/O)
 internal/net        gnet v2 event loops, per-role framing, session write queue
 internal/auth       login role
@@ -96,9 +95,9 @@ go run ./cmd/e2e -addr 127.0.0.1:6900 -char 127.0.0.1:6121 -map 127.0.0.1:5121 \
 
 Expected output: a salt, `accepted: account … login ids …/… sex 1`, the slot
 layout, the character list (the tool creates `E2EHero` on an empty account),
-`map handoff: new_1-1.gat …`, `map enter: E2EHero at 53,111 dir 0`, the status
-burst count, the stand entry, `area: mob Poring at 53,113` (M5's spawn), and
-`walk: 53,111 -> 54,111`. Pass `-map ""` to stop after the character list.
+`map handoff: prontera.gat …`, `map enter: E2EHero at 156,191 dir 0`, the status
+burst count, the stand entry, `area: 1 units in view` (the town spawn), and a
+`walk:` line. Pass `-map ""` to stop after the character list.
 
 The compose stack mounts `third_party/rathenaThailand` at
 `/app/third_party/rathenaThailand` and sets `GOATHENA_MAP_DATA_DIR` and
@@ -109,13 +108,14 @@ from. A deployment without the mount still boots: walks are unvalidated and
 mobs use the packet defaults.
 
 The boot log names the mob count per served map,
-`map spawns loaded … mobs {"new_1-1": 1, "prt_fild08": 140}`, and warns
+`map spawns loaded … mobs {"prontera": 1, "prt_fild08": 140}`, and warns
 `no spawn line covers this served map: it stays empty` for any served map the
 files do not mention. That is the check for the trap in §4: the fork's spawn
 scripts are named after a region, so `fields/prontera.txt` covers
-`prt_fild00`..`prt_fild09` and *not* the town map.
+`prt_fild00`..`prt_fild09` and *not* the town map; the town's own line comes
+from `npc/pre-re/mobs/citycleaners.txt`.
 
-To see the fork's own field spawns on the wire rather than the `new_1-1` stub,
+To see a field's own spawns rather than the town's single Wild Rose:
 
 ```sh
 docker run --rm --network goathena_default mariadb:11.4 mariadb -h mariadb \
@@ -412,12 +412,20 @@ channel variant) fields.
   walking form is `packet_unit_walking` (0x09FD, sizeof 114). Both sizes were
   confirmed with a compiled `sizeof`/`offsetof` probe against the fork.
 - **The fork's spawn tree has no `npc/pre-re/mobs/prontera.txt`.** Spawn
-  scripts live in `npc/pre-re/mobs/fields/`, `dungeons/` and `cities/`, named
-  after the *region*; `fields/prontera.txt` covers `prt_fild00`..`prt_fild09`,
-  not the town map. A shard configured for `prontera` and nothing else spawns
-  nothing, so the shipped `config.yaml` serves `prt_fild08` (140 mobs from that
-  file) alongside `new_1-1`, and `loadSpawns` logs a warning naming the files
-  and maps when the loaded set is empty rather than staying silent.
+  scripts live in `npc/pre-re/mobs/fields/`, `dungeons/` and `citycleaners.txt`,
+  named after the *region*; `fields/prontera.txt` covers `prt_fild00`..`prt_fild09`,
+  not the town map. `citycleaners.txt` does carry `prontera,0,0 monster Wild
+  Rose 1261,1`, so the shipped `config.yaml` serves `prontera` (start map, one
+  mob) and `prt_fild08` (140 mobs from the field file), and `loadSpawns` logs a
+  warning naming the files and maps when a served map gets nothing.
+- **The start map is configured, not hardcoded.** `char.start_map/start_x/
+  start_y` (default `prontera,156,191`) is where a new character is created.
+  rAthena's own `start_point_pre` is `new_1-1,53,111`, but the shipped
+  `db/pre-re/map_cache.dat` holds eight maps and no `new_1-1`, so that start
+  lands a character on the one map where neither cell validation nor a spawn
+  exists. The default therefore points at a cached, spawn-covered map; a
+  deployment that wants the training ground sets the config and ships a cache
+  compiled from GRF with `src/tool/mapcache.cpp`.
 - **Spawn syntax is `monster` and `boss_monster` only.** The loader refuses
   every other command with `file:line`, because the fork's mob tree mixes spawn
   lines with `script` NPCs (niflheim, thor_v03, lhz_dun02) and a loose parser
@@ -512,7 +520,7 @@ no birthdate at all. The tests cover both modes
 | `char_del_option` is not configurable | Low | The char role honours `Server.DeleteOption`, but nothing sets it from the configuration; the fork's `char_athena.conf` value (2, the birthdate) is the default. |
 | `HC_NOTIFY_ACCESSIBLE_MAPNAME` | Low | rAthena lets the player pick a map when the character's own map has no server (`src/char/char_clif.cpp:1093`). The char role refuses instead. |
 | Rename | Low | `CH_REQ_IS_VALID_CHARNAME` (`0x028D`) and `CH_REQ_CHANGE_CHARNAME` (`0x08FC`) are not implemented. |
-| GRF→map-cache compile tool | Low | The fork ships `db/pre-re/map_cache.dat` and `internal/mapcache` reads it, so the tool is optional. `third_party/rathenaThailand/src/tool/mapcache.cpp` is the reference if it is ever needed. |
+| GRF→map-cache compile tool | Medium | `db/pre-re/map_cache.dat` holds eight maps (alberta, izlude, morocc, prontera, prt_church, prt_fild05, prt_fild08, prt_in) and no training ground, so `new_1-1` (rAthena's `start_point_pre`) is unplayable until a cache is compiled from GRF with `third_party/rathenaThailand/src/tool/mapcache.cpp`. The default start is `prontera` for that reason; compile the cache before pointing `char.start_map` back at `new_1-1`. |
 | Coverage gate | Low | The old handoff had a 60% floor. The rebuilt tree has no coverage gate yet. |
 
 ---

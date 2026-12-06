@@ -44,6 +44,7 @@ type Config struct {
 	Valkey    Valkey    `yaml:"valkey"`
 	Auth      Auth      `yaml:"auth"`
 	Zone      Zone      `yaml:"zone"`
+	Char      Char      `yaml:"char"`
 	Map       Map       `yaml:"map"`
 	Listen    Listen    `yaml:"listen"`
 }
@@ -127,6 +128,19 @@ type Map struct {
 	DataDir string `yaml:"data_dir" env:"MAP_DATA_DIR"`
 }
 
+// Char configures the char role.
+type Char struct {
+	// StartMap and StartX/StartY are where a new character is created. The
+	// default is a map the shipped map_cache.dat and the fork's spawn scripts
+	// both cover, so the default login → walk → spawn path is validated. Set
+	// them to rAthena's char_athena.conf start_point_pre (new_1-1,53,111) only
+	// with a map cache compiled for the training ground: the shipped cache has
+	// no new_1-1, so walks there are unvalidated and no spawn covers it.
+	StartMap string `yaml:"start_map" env:"CHAR_START_MAP"`
+	StartX   uint16 `yaml:"start_x" env:"CHAR_START_X"`
+	StartY   uint16 `yaml:"start_y" env:"CHAR_START_Y"`
+}
+
 // Log configures the slog handler.
 type Log struct {
 	Level  string `yaml:"level" env:"LOG_LEVEL"`
@@ -172,9 +186,21 @@ func Default() Config {
 			IPBan:      true,
 			SessionTTL: 5 * time.Minute,
 		},
+		Char:   Char{StartMap: DefaultStartMap, StartX: DefaultStartX, StartY: DefaultStartY},
 		Listen: Listen{Login: ":6900", Char: ":6121", Map: ":5121"},
 	}
 }
+
+// The default new-character position. prontera is in the shipped
+// db/pre-re/map_cache.dat and the fork's npc/pre-re/mobs/citycleaners.txt, so
+// the default path validates cells and has a spawn. rAthena's own
+// char_athena.conf start_point_pre (new_1-1,53,111) is not usable out of the
+// box: the shipped cache has no new_1-1.
+const (
+	DefaultStartMap = "prontera"
+	DefaultStartX   = 156
+	DefaultStartY   = 191
+)
 
 // Load reads path (empty means defaults only), applies GOATHENA_* overrides and
 // validates the result.
@@ -206,6 +232,7 @@ func (c Config) Validate() error {
 	errs = append(errs, c.validateHTTP()...)
 	errs = append(errs, c.validateAuth()...)
 	errs = append(errs, c.validateZone()...)
+	errs = append(errs, c.validateChar()...)
 	errs = append(errs, c.validateMap()...)
 	return errors.Join(errs...)
 }
@@ -297,6 +324,17 @@ func (c Config) validateMap() []error {
 		// A drop of zero would be an entity the client draws with no amount;
 		// the shard defaults it, and the config says so instead of hiding it.
 		errs = append(errs, errors.New("map.drop_amount: set the amount for map.drop_item"))
+	}
+	return errs
+}
+
+func (c Config) validateChar() []error {
+	var errs []error
+	if c.Char.StartMap == "" {
+		errs = append(errs, errors.New("char.start_map: must not be empty"))
+	}
+	if c.Char.StartX == 0 || c.Char.StartY == 0 {
+		errs = append(errs, errors.New("char.start_x and char.start_y: must be set"))
 	}
 	return errs
 }

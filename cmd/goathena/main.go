@@ -214,7 +214,7 @@ func buildGameServers(
 			Accounts:   persistence.Accounts{DB: db},
 			Sessions:   shared.sessions,
 			Zones:      shared.zones,
-			Context:    ctx,
+			Start:      char.StartPoint{Map: cfg.Char.StartMap, X: cfg.Char.StartX, Y: cfg.Char.StartY},
 			Log:        log,
 		}
 		servers = append(servers, &gonet.Server{

@@ -31,14 +31,17 @@ const MinChars = 15
 // NameMinLength is char_athena.conf's char_name_min_length.
 const NameMinLength = 4
 
-// startPoint is where a new character starts: char_athena.conf's
-// start_point_pre, the pre-renewal training ground.
-var startPoint = mapPoint{Map: "new_1-1", X: 53, Y: 111}
-
-type mapPoint struct {
+// StartPoint is where a new character is created. The zero value means
+// char_athena.conf's start_point_pre, the pre-renewal training ground
+// (new_1-1, 53,111) — which the shipped map_cache.dat does not cover, so a
+// deployment that wants cell validation sets it to a cached map.
+type StartPoint struct {
 	Map  string
 	X, Y uint16
 }
+
+// defaultStartPoint is char_athena.conf's start_point_pre.
+var defaultStartPoint = StartPoint{Map: "new_1-1", X: 53, Y: 111}
 
 // Characters is the character repository the role needs.
 type Characters interface {
@@ -79,6 +82,9 @@ type Server struct {
 	// deleteByBirthdate. Zero means deleteByBirthdate, which is what the
 	// fork's char_athena.conf selects.
 	DeleteOption uint8
+	// Start is where a new character is created. An empty map means
+	// defaultStartPoint.
+	Start StartPoint
 	// Context bounds the work done for one client.
 	Context context.Context
 	// Log receives the server's own events.
@@ -312,6 +318,10 @@ func (s *Server) handleMake(sess *gonet.Session, st *state, f protocol.Frame) er
 	if taken {
 		return s.refuseMake(sess, refuseMakeNameTaken)
 	}
+	start := s.Start
+	if start.Map == "" {
+		start = defaultStartPoint
+	}
 
 	ch := persistence.Character{
 		AccountID: st.accountID,
@@ -331,12 +341,12 @@ func (s *Server) handleMake(sess *gonet.Session, st *state, f protocol.Frame) er
 		Hair:      uint8(mk.HairStyle), //nolint:gosec // the hair style is an index
 		HairColor: mk.HairColor,
 		Body:      uint16(mk.Job), //nolint:gosec // the job id fits a body type
-		LastMap:   startPoint.Map,
-		LastX:     startPoint.X,
-		LastY:     startPoint.Y,
-		SaveMap:   startPoint.Map,
-		SaveX:     startPoint.X,
-		SaveY:     startPoint.Y,
+		LastMap:   start.Map,
+		LastX:     start.X,
+		LastY:     start.Y,
+		SaveMap:   start.Map,
+		SaveX:     start.X,
+		SaveY:     start.Y,
 		Sex:       sexLetter(mk.Sex),
 	}
 	charID, err := s.Characters.Create(ctx, ch)

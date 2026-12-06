@@ -140,7 +140,16 @@ func newServer(t *testing.T) (*gonet.Server, *fakeCharacters) {
 // then only read from the event loop, never written after boot.
 func newServerWithDelete(t *testing.T, mode uint8) (*gonet.Server, *fakeCharacters) {
 	t.Helper()
+	return newServerFull(t, mode, StartPoint{})
+}
 
+// newServerWithStart is newServer with an explicit new-character position.
+func newServerWithStart(t *testing.T, start StartPoint) (*gonet.Server, *fakeCharacters) {
+	t.Helper()
+	return newServerFull(t, deleteByBirthdate, start)
+}
+
+func newServerFull(t *testing.T, mode uint8, start StartPoint) (*gonet.Server, *fakeCharacters) {
 	chrs := newFakeCharacters()
 	chrs.put(persistence.Character{
 		CharID: 150000, AccountID: testAccountID, Slot: 0, Name: "Hero",
@@ -175,6 +184,7 @@ func newServerWithDelete(t *testing.T, mode uint8) (*gonet.Server, *fakeCharacte
 		}, zone.Endpoint{IP: "127.0.0.1", Port: 5121}),
 		Log:          slog.New(slog.DiscardHandler),
 		DeleteOption: mode,
+		Start:        start,
 	}
 
 	gs := &gonet.Server{
@@ -431,6 +441,79 @@ func TestCharMakeCreatesCharacter(t *testing.T) {
 	}
 	if _, ok := chrs.has(150001); !ok {
 		t.Fatal("the character was not stored")
+	}
+}
+
+// TestCharMakeUsesTheConfiguredStartPoint is the regression for the default
+// path: a new character must be created where the map shard can validate its
+// cells and has spawns, not on the training ground the shipped map cache does
+// not carry.
+func TestCharMakeUsesTheConfiguredStartPoint(t *testing.T) {
+	gs, chrs := newServerWithStart(t, StartPoint{Map: "prontera", X: 156, Y: 191})
+	conn := dial(t, gs)
+
+	connect(t, conn)
+	echo := make([]byte, 4)
+	readFull(t, conn, echo)
+	for range 4 {
+		readPacket(t, conn)
+	}
+
+	body := make([]byte, 34)
+	copy(body[0:], "Starter")
+	body[24] = 1
+	body[33] = 1
+	pkt := make([]byte, 2+len(body))
+	binary.LittleEndian.PutUint16(pkt, protocol.HeaderCHMakeChar)
+	copy(pkt[2:], body)
+	if _, err := conn.Write(pkt); err != nil {
+		t.Fatal(err)
+	}
+	if opcode, _ := readPacket(t, conn); opcode != protocol.HeaderHCAcceptMakeChar {
+		t.Fatalf("opcode = 0x%04X, want HC_ACCEPT_MAKE_CHAR", opcode)
+	}
+
+	ch, ok := chrs.has(150001)
+	if !ok {
+		t.Fatal("the character was not stored")
+	}
+	if ch.LastMap != "prontera" || ch.LastX != 156 || ch.LastY != 191 {
+		t.Fatalf("last point = %s %d,%d, want prontera 156,191", ch.LastMap, ch.LastX, ch.LastY)
+	}
+	if ch.SaveMap != "prontera" || ch.SaveX != 156 || ch.SaveY != 191 {
+		t.Fatalf("save point = %s %d,%d, want prontera 156,191", ch.SaveMap, ch.SaveX, ch.SaveY)
+	}
+}
+
+// TestCharMakeFallsBackToTheTrainingGround pins the zero-value behaviour: a
+// server without a configured start uses char_athena.conf's start_point_pre.
+func TestCharMakeFallsBackToTheTrainingGround(t *testing.T) {
+	gs, chrs := newServerWithStart(t, StartPoint{})
+	conn := dial(t, gs)
+
+	connect(t, conn)
+	echo := make([]byte, 4)
+	readFull(t, conn, echo)
+	for range 4 {
+		readPacket(t, conn)
+	}
+
+	body := make([]byte, 34)
+	copy(body[0:], "Novice")
+	body[24] = 1
+	body[33] = 1
+	pkt := make([]byte, 2+len(body))
+	binary.LittleEndian.PutUint16(pkt, protocol.HeaderCHMakeChar)
+	copy(pkt[2:], body)
+	if _, err := conn.Write(pkt); err != nil {
+		t.Fatal(err)
+	}
+	if opcode, _ := readPacket(t, conn); opcode != protocol.HeaderHCAcceptMakeChar {
+		t.Fatalf("opcode = 0x%04X, want HC_ACCEPT_MAKE_CHAR", opcode)
+	}
+	ch, _ := chrs.has(150001)
+	if ch.LastMap != "new_1-1" || ch.LastX != 53 || ch.LastY != 111 {
+		t.Fatalf("last point = %s %d,%d, want new_1-1 53,111", ch.LastMap, ch.LastX, ch.LastY)
 	}
 }
 

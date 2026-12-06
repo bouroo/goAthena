@@ -47,11 +47,21 @@ zone:
   # itself in the shared store; this table is the fallback.
   maps: {}
 
+char:
+  # Where a new character is created. prontera is in the shipped map_cache.dat
+  # and covered by npc/pre-re/mobs/citycleaners.txt, so the default path has
+  # cell validation and a spawn. rAthena's start_point_pre (new_1-1,53,111) is
+  # not usable with the shipped cache: it has no new_1-1, so walks there go
+  # unvalidated and no spawn file covers it.
+  start_map: "prontera"
+  start_x: 156
+  start_y: 191
+
 map:
   # The maps this shard serves. The shard registers each one in the zone
   # directory at its own listener address. Empty is valid: the role still
   # boots and the char role falls back to zone.default.
-  maps: ["new_1-1", "prt_fild08"]
+  maps: ["prontera", "prt_fild08"]
   # db/pre-re/map_cache.dat. Empty serves the maps without cell validation,
   # which is the single-node default: the cache ships inside third_party.
   map_cache: "third_party/rathenaThailand/db/pre-re/map_cache.dat"
@@ -67,9 +77,8 @@ map:
     # The fork's own field spawns. prontera.txt covers prt_fild00..prt_fild09;
     # the shard keeps the lines of the maps it serves.
     - "third_party/rathenaThailand/npc/pre-re/mobs/fields/prontera.txt"
-    # new_1-1 has no spawn script in the fork (the novice ground map), so the
-    # deployment adds one for the e2e character it starts there.
-    - "spawns/new_1-1.txt"
+    # The town's own spawn (a Wild Rose), so the default start map has mobs.
+    - "third_party/rathenaThailand/npc/pre-re/mobs/citycleaners.txt"
   # Default respawn delay for a spawn line without its own, and the floor for a
   # line's own delay (rAthena's npc_parse_mob fallback is 5000).
   respawn_ms: 5000
