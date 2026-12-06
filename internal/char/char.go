@@ -1,0 +1,548 @@
+// Package char serves the char role: the character list, character creation
+// and deletion, and the handoff to a map server.
+//
+// The client reaches this role straight after the login role: it connects to
+// the char server and sends the login ids the login server handed out. The
+// char role checks them against the session the login role minted, then serves
+// the character list.
+package char
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	gonet "github.com/bouroo/goAthena/internal/net"
+	"github.com/bouroo/goAthena/internal/persistence"
+	"github.com/bouroo/goAthena/internal/protocol"
+	"github.com/bouroo/goAthena/internal/session"
+	"github.com/bouroo/goAthena/internal/zone"
+)
+
+// MaxChars is MAX_CHARS at PACKETVER 20250604.
+const MaxChars = 15
+
+// MinChars is MIN_CHARS: the slots an account has without a premium service.
+const MinChars = 15
+
+// NameMinLength is char_athena.conf's char_name_min_length.
+const NameMinLength = 4
+
+// startPoint is where a new character starts: char_athena.conf's
+// start_point_pre, the pre-renewal training ground.
+var startPoint = mapPoint{Map: "new_1-1", X: 53, Y: 111}
+
+type mapPoint struct {
+	Map  string
+	X, Y uint16
+}
+
+// Characters is the character repository the role needs.
+type Characters interface {
+	ListByAccount(ctx context.Context, accountID uint32) ([]persistence.Character, error)
+	ByID(ctx context.Context, charID uint32) (persistence.Character, error)
+	BySlot(ctx context.Context, accountID uint32, slot uint8) (persistence.Character, error)
+	NameTaken(ctx context.Context, name string) (bool, error)
+	Create(ctx context.Context, ch persistence.Character) (uint32, error)
+	MarkDeleted(ctx context.Context, charID uint32, when uint32) error
+}
+
+// Accounts reads the account row a deletion key is checked against.
+type Accounts interface {
+	ByID(ctx context.Context, accountID uint32) (persistence.Account, error)
+}
+
+// Server serves the char role.
+type Server struct {
+	// Characters reads and writes the legacy character tables.
+	Characters Characters
+	// Accounts reads the account row.
+	Accounts Accounts
+	// Sessions holds the login sessions the login role minted.
+	Sessions session.Store
+	// Zones resolves the map server that serves a map.
+	Zones *zone.Directory
+	// CharSlots is the number of slots an account may use. Zero means
+	// MinChars.
+	CharSlots uint8
+	// Context bounds the work done for one client.
+	Context context.Context
+	// Log receives the server's own events.
+	Log *slog.Logger
+}
+
+// state is the per-connection state of the char role.
+type state struct {
+	accountID uint32
+	loginID1  uint32
+	loginID2  uint32
+	sex       uint8
+	authed    bool
+	// account is the account row, loaded once when the client connects.
+	account persistence.Account
+}
+
+// Handle serves one decoded client frame.
+func (s *Server) Handle(sess *gonet.Session, f protocol.Frame) error {
+	st, ok := sess.State.(*state)
+	if !ok {
+		st = &state{}
+		sess.State = st
+	}
+
+	switch f.Opcode {
+	case protocol.HeaderCLReqConnect:
+		return s.handleConnect(sess, st, f)
+	case protocol.HeaderCHSelectChar:
+		return s.handleSelect(sess, st, f)
+	case protocol.HeaderCHMakeChar:
+		return s.handleMake(sess, st, f)
+	case protocol.HeaderCHDeleteChar:
+		return s.handleDelete(sess, st, f)
+	case protocol.HeaderCHCharListReq:
+		return s.sendCharList(sess, st)
+	case protocol.HeaderPing:
+		return nil
+	default:
+		return fmt.Errorf("char: unexpected opcode 0x%04X", f.Opcode)
+	}
+}
+
+// Closed releases the per-connection state.
+func (s *Server) Closed(*gonet.Session) {}
+
+// handleConnect authenticates the client against the session the login role
+// minted and sends the character list.
+func (s *Server) handleConnect(sess *gonet.Session, st *state, f protocol.Frame) error {
+	conn, err := protocol.DecodeCLReqConnect(f.Body)
+	if err != nil {
+		return err
+	}
+	ctx := s.context()
+
+	record, found, err := s.Sessions.Get(ctx, conn.AccountID)
+	if err != nil {
+		return err
+	}
+	if !found || record.LoginID1 != conn.LoginID1 || record.LoginID2 != conn.LoginID2 || record.Sex != conn.Sex {
+		s.log().Warn("char session refused", "account", conn.AccountID)
+		if err := s.refuseEnter(sess); err != nil {
+			return err
+		}
+		return errors.New("char: session refused")
+	}
+
+	acc, err := s.Accounts.ByID(ctx, conn.AccountID)
+	if err != nil {
+		return err
+	}
+	st.account = acc
+	st.accountID = conn.AccountID
+	st.loginID1 = conn.LoginID1
+	st.loginID2 = conn.LoginID2
+	st.sex = conn.Sex
+	st.authed = true
+
+	// rAthena echoes the account id back before the character list.
+	if err := sess.Send(accountIDBytes(conn.AccountID)); err != nil {
+		return err
+	}
+	s.log().Info("char session accepted", "account", conn.AccountID)
+	return s.sendCharList(sess, st)
+}
+
+// sendCharList sends the character list the way rAthena does: the slot layout
+// first, then the list itself, the page count and the blocked characters.
+func (s *Server) sendCharList(sess *gonet.Session, st *state) error {
+	if !st.authed {
+		return errors.New("char: not authenticated")
+	}
+	ctx := s.context()
+
+	chars, err := s.Characters.ListByAccount(ctx, st.accountID)
+	if err != nil {
+		return err
+	}
+	slots := s.charSlots(st)
+
+	layout, err := protocol.HCACceptEnter2{
+		Normal:     MinChars,
+		Premium:    0,
+		Billing:    0,
+		Producible: slots,
+		Total:      MaxChars,
+	}.Encode()
+	if err != nil {
+		return err
+	}
+	if err := sess.Send(layout); err != nil {
+		return err
+	}
+
+	infos := make([]protocol.CharacterInfo, 0, len(chars))
+	for _, c := range chars {
+		infos = append(infos, characterInfo(c))
+	}
+	list, err := protocol.HCAcceptEnter{
+		Total:        MaxChars,
+		PremiumStart: MinChars,
+		PremiumEnd:   MinChars,
+		Characters:   infos,
+	}.Encode()
+	if err != nil {
+		return err
+	}
+	if err := sess.Send(list); err != nil {
+		return err
+	}
+
+	// The client counts three characters per page.
+	pages := uint32(slots / 3)
+	if pages == 0 {
+		pages = 1
+	}
+	notify, err := protocol.HCCharListNotify{Total: pages}.Encode()
+	if err != nil {
+		return err
+	}
+	if err := sess.Send(notify); err != nil {
+		return err
+	}
+
+	// The blocked character list is always sent, empty when nothing is
+	// blocked.
+	blocked, err := protocol.HCBlockCharacter{}.Encode()
+	if err != nil {
+		return err
+	}
+	return sess.Send(blocked)
+}
+
+// handleSelect sends the client to the map server that serves the character's
+// map.
+func (s *Server) handleSelect(sess *gonet.Session, st *state, f protocol.Frame) error {
+	if !st.authed {
+		return errors.New("char: not authenticated")
+	}
+	sel, err := protocol.DecodeCHSelectChar(f.Body)
+	if err != nil {
+		return err
+	}
+	ctx := s.context()
+
+	ch, err := s.Characters.BySlot(ctx, st.accountID, sel.Slot)
+	if err != nil {
+		s.log().Warn("character select failed", "account", st.accountID, "slot", sel.Slot, "err", err)
+		return s.refuseEnter(sess)
+	}
+
+	mapName := ch.SaveMap
+	if mapName == "" {
+		mapName = ch.LastMap
+	}
+	endpoint, found, err := s.Zones.Endpoint(ctx, mapName)
+	if err != nil {
+		return err
+	}
+	if !found {
+		s.log().Error("no map server serves this map", "map", mapName)
+		return s.refuseEnter(sess)
+	}
+	ip, ok := endpoint.IPv4()
+	if !ok {
+		s.log().Error("zone endpoint is not an ipv4 address", "endpoint", endpoint.Addr())
+		return s.refuseEnter(sess)
+	}
+
+	pkt, err := protocol.HCNotifyZoneSvr{
+		CID:     ch.CharID,
+		MapName: mapName + ".gat",
+		IP:      ip,
+		Port:    endpoint.Port,
+	}.Encode()
+	if err != nil {
+		return err
+	}
+	s.log().Info("character selected", "account", st.accountID, "char", ch.CharID, "map", mapName)
+	return sess.Send(pkt)
+}
+
+// handleMake creates a character.
+func (s *Server) handleMake(sess *gonet.Session, st *state, f protocol.Frame) error {
+	if !st.authed {
+		return errors.New("char: not authenticated")
+	}
+	mk, err := protocol.DecodeCHMakeChar(f.Body)
+	if err != nil {
+		return err
+	}
+	ctx := s.context()
+
+	switch {
+	case !validName(mk.Name):
+		return s.refuseMake(sess, refuseMakeDenied)
+	case mk.Slot >= s.charSlots(st):
+		return s.refuseMake(sess, refuseMakeNoSlot)
+	case mk.Sex > 1:
+		return s.refuseMake(sess, refuseMakeDenied)
+	}
+
+	taken, err := s.Characters.NameTaken(ctx, mk.Name)
+	if err != nil {
+		return err
+	}
+	if taken {
+		return s.refuseMake(sess, refuseMakeNameTaken)
+	}
+
+	ch := persistence.Character{
+		AccountID: st.accountID,
+		Slot:      mk.Slot,
+		Name:      mk.Name,
+		Class:     uint16(mk.Job), //nolint:gosec // the job id fits a class id
+		Str:       1,
+		Agi:       1,
+		Vit:       1,
+		Int:       1,
+		Dex:       1,
+		Luk:       1,
+		MaxHP:     40,
+		HP:        40,
+		MaxSP:     11,
+		SP:        11,
+		Hair:      uint8(mk.HairStyle), //nolint:gosec // the hair style is an index
+		HairColor: mk.HairColor,
+		Body:      uint16(mk.Job), //nolint:gosec // the job id fits a body type
+		LastMap:   startPoint.Map,
+		LastX:     startPoint.X,
+		LastY:     startPoint.Y,
+		SaveMap:   startPoint.Map,
+		SaveX:     startPoint.X,
+		SaveY:     startPoint.Y,
+		Sex:       sexLetter(mk.Sex),
+	}
+	charID, err := s.Characters.Create(ctx, ch)
+	if err != nil {
+		return err
+	}
+	ch.CharID = charID
+
+	pkt, err := protocol.HCAcceptMakeChar{Character: characterInfo(ch)}.Encode()
+	if err != nil {
+		return err
+	}
+	s.log().Info("character created", "account", st.accountID, "char", charID, "name", mk.Name)
+	return sess.Send(pkt)
+}
+
+// handleDelete schedules a character for deletion. The client proves the
+// request with the account's e-mail address or birthdate.
+func (s *Server) handleDelete(sess *gonet.Session, st *state, f protocol.Frame) error {
+	if !st.authed {
+		return errors.New("char: not authenticated")
+	}
+	del, err := protocol.DecodeCHDeleteChar(f.Body)
+	if err != nil {
+		return err
+	}
+	ctx := s.context()
+
+	ch, err := s.Characters.ByID(ctx, del.CID)
+	if err != nil || ch.AccountID != st.accountID {
+		return s.refuseDelete(sess, refuseDeleteInvalidSlot)
+	}
+
+	acc, err := s.Accounts.ByID(ctx, st.accountID)
+	if err != nil {
+		return err
+	}
+	if !deleteKeyMatches(del.Key, acc) {
+		return s.refuseDelete(sess, refuseDeleteWrongKey)
+	}
+
+	// rAthena keeps the row and sets delete_date; the cleanup pass removes it
+	// later.
+	if err := s.Characters.MarkDeleted(ctx, ch.CharID, uint32(time.Now().Unix())); err != nil { //nolint:gosec // a unix timestamp fits
+		return err
+	}
+	pkt, err := protocol.HCAcceptDelete{}.Encode()
+	if err != nil {
+		return err
+	}
+	s.log().Info("character deleted", "account", st.accountID, "char", ch.CharID)
+	return sess.Send(pkt)
+}
+
+// Refusal codes for HC_REFUSE_MAKECHAR.
+const (
+	refuseMakeNameTaken = 0x00
+	refuseMakeNoSlot    = 0x03
+	refuseMakeDenied    = 0xFF
+)
+
+// Refusal codes for HC_REFUSE_DELETECHAR.
+const (
+	refuseDeleteWrongKey    = 0x00
+	refuseDeleteInvalidSlot = 0x01
+)
+
+func (s *Server) refuseEnter(sess *gonet.Session) error {
+	pkt, err := protocol.HCRefuseEnter{Error: 0}.Encode()
+	if err != nil {
+		return err
+	}
+	return sess.Send(pkt)
+}
+
+func (s *Server) refuseMake(sess *gonet.Session, code uint8) error {
+	pkt, err := protocol.HCRefuseMakeChar{Error: code}.Encode()
+	if err != nil {
+		return err
+	}
+	return sess.Send(pkt)
+}
+
+func (s *Server) refuseDelete(sess *gonet.Session, code uint8) error {
+	pkt, err := protocol.HCRefuseDelete{Error: code}.Encode()
+	if err != nil {
+		return err
+	}
+	return sess.Send(pkt)
+}
+
+// charSlots is the number of slots an account may use. The account row
+// decides, capped to the slots the client supports; a row without a value
+// gets the default.
+func (s *Server) charSlots(st *state) uint8 {
+	if st.account.CharacterSlots > 0 && st.account.CharacterSlots <= MaxChars {
+		return st.account.CharacterSlots
+	}
+	if s.CharSlots > 0 && s.CharSlots <= MaxChars {
+		return s.CharSlots
+	}
+	return MinChars
+}
+
+// validName applies the character name rules of the fork: at least
+// NameMinLength characters, no control characters, no channel symbol, and
+// none of the forbidden symbols.
+func validName(name string) bool {
+	if len(name) < NameMinLength {
+		return false
+	}
+	if len(name) > protocol.CharacterNameField-1 {
+		return false
+	}
+	if strings.HasPrefix(name, "#") {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+		// char_name_option 2 forbids these symbols.
+		if r == '@' || r == '#' {
+			return false
+		}
+	}
+	return true
+}
+
+// deleteKeyMatches checks the key the client sent with the account's e-mail
+// address or birthdate. Clients send the birthdate in a few shapes, so all
+// of them are accepted.
+func deleteKeyMatches(key string, acc persistence.Account) bool {
+	if key == "" {
+		return false
+	}
+	if acc.Email != "" && strings.EqualFold(key, acc.Email) {
+		return true
+	}
+	birthdate := acc.Birthdate.Time.Format("2006-01-02")
+	if birthdate != "" && key == birthdate {
+		return true
+	}
+	if len(birthdate) == 10 && key == birthdate[2:] {
+		return true
+	}
+	return false
+}
+
+// sexLetter maps the sex number the client sends to the letter the table
+// stores.
+func sexLetter(sex uint8) string {
+	if sex == 0 {
+		return "F"
+	}
+	return "M"
+}
+
+// accountIDBytes is the raw account id rAthena echoes to the client.
+func accountIDBytes(accountID uint32) []byte { //nolint:gosec // the id is written as four bytes
+	out := make([]byte, 4)
+	out[0] = byte(accountID)       //nolint:gosec // the id is written as four bytes
+	out[1] = byte(accountID >> 8)  //nolint:gosec // the id is written as four bytes
+	out[2] = byte(accountID >> 16) //nolint:gosec // the id is written as four bytes
+	out[3] = byte(accountID >> 24)
+	return out
+}
+
+// characterInfo maps a stored character to the client's CHARACTER_INFO.
+func characterInfo(c persistence.Character) protocol.CharacterInfo { //nolint:gosec // the wire fields are narrower than the stored values
+	return protocol.CharacterInfo{
+		ID:        c.CharID,
+		Exp:       int64(c.BaseExp), //nolint:gosec // the experience fits an int64
+		Money:     int32(c.Zeny),    //nolint:gosec // the zeny fits an int32
+		JobExp:    int64(c.JobExp),  //nolint:gosec // the experience fits an int64
+		JobLevel:  int32(c.JobLevel),
+		JobPoint:  0,
+		HP:        int64(c.HP),
+		MaxHP:     int64(c.MaxHP),
+		SP:        int64(c.SP),
+		MaxSP:     int64(c.MaxSP),
+		Speed:     150,
+		Job:       int16(c.Class),     //nolint:gosec // the class id fits
+		Head:      int16(c.Hair),      //nolint:gosec // the hair index fits
+		Body:      int16(c.Body),      //nolint:gosec // the body type fits
+		Weapon:    int16(c.Weapon),    //nolint:gosec // the weapon id fits
+		Level:     int16(c.BaseLevel), //nolint:gosec // the level fits
+		SPPoint:   0,
+		Name:      c.Name,
+		Str:       uint8(c.Str), //nolint:gosec // a stat fits a byte
+		Agi:       uint8(c.Agi), //nolint:gosec // a stat fits a byte
+		Vit:       uint8(c.Vit), //nolint:gosec // a stat fits a byte
+		Int:       uint8(c.Int), //nolint:gosec // a stat fits a byte
+		Dex:       uint8(c.Dex), //nolint:gosec // a stat fits a byte
+		Luk:       uint8(c.Luk), //nolint:gosec // a stat fits a byte
+		Slot:      c.Slot,
+		HairColor: uint8(c.HairColor), //nolint:gosec // the hair colour is an index
+		MapName:   c.SaveMap,
+		Sex:       sexNumber(c.Sex),
+	}
+}
+
+// sexNumber maps the stored sex to the number the client expects: SEX_FEMALE
+// is 0 and SEX_MALE is 1 in e_sex.
+func sexNumber(sex string) uint8 {
+	if sex == "F" {
+		return 0
+	}
+	return 1
+}
+
+func (s *Server) context() context.Context {
+	if s.Context != nil {
+		return s.Context
+	}
+	return context.Background()
+}
+
+func (s *Server) log() *slog.Logger {
+	if s.Log != nil {
+		return s.Log
+	}
+	return slog.Default()
+}

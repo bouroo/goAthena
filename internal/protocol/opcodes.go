@@ -1,0 +1,86 @@
+package protocol
+
+// PacketVersion is the single client version this server speaks.
+const PacketVersion = 20250604
+
+// Fixed string sizes on the wire.
+const (
+	// NameLength is NAME_LENGTH: 23 bytes plus a NUL.
+	NameLength = 24
+	// MapNameLength is MAP_NAME_LENGTH: 11 bytes plus a NUL.
+	MapNameLength = 12
+	// MapNameLengthExt is MAP_NAME_LENGTH_EXT, the packed 16-byte map field.
+	MapNameLengthExt = 16
+	// WebAuthTokenLength is WEB_AUTH_TOKEN_LENGTH: 16 bytes plus a NUL.
+	WebAuthTokenLength = 17
+	// CharacterNameField is the CHARACTER_INFO name field width.
+	CharacterNameField = 24
+	// ExtensionField is the HC_ACCEPT_ENTER extension width.
+	ExtensionField = 20
+	// CharacterInfoSize is sizeof(CHARACTER_INFO) at this PACKETVER, verified
+	// against the packed C struct.
+	CharacterInfoSize = 175
+)
+
+// Opcodes used by the v1 flows. Every value was read from the PACKETVER
+// 20250604 headers, not from a legacy table: several common opcodes were
+// reassigned by later clients, so 0x0436 is FriendsListAdd at this version and
+// CZ_ENTER is 0x0888.
+const (
+	// Login server, client to server.
+	HeaderCALogin              uint16 = 0x0064
+	HeaderCALogin2             uint16 = 0x01DD
+	HeaderCALogin3             uint16 = 0x01FA
+	HeaderCALogin4             uint16 = 0x027C
+	HeaderCALoginPCBang        uint16 = 0x0277
+	HeaderCALoginChannel       uint16 = 0x02B0
+	HeaderCAConnectInfoChanged uint16 = 0x0200
+	HeaderCAExeHashCheck       uint16 = 0x0204
+	HeaderCAReqHash            uint16 = 0x01DB
+
+	// Login server, server to client.
+	HeaderACAckHash     uint16 = 0x01DC
+	HeaderACAcceptLogin uint16 = 0x0AC4
+	HeaderACRefuseLogin uint16 = 0x083E
+
+	// Char server, client to server.
+	HeaderCLReqConnect          uint16 = 0x0065
+	HeaderCHSelectChar          uint16 = 0x0066
+	HeaderCHMakeChar            uint16 = 0x0A39
+	HeaderCHDeleteChar          uint16 = 0x01FB
+	HeaderCHCharListReq         uint16 = 0x09A1
+	HeaderCHReqIsValidName      uint16 = 0x028D
+	HeaderCHReqChangeName       uint16 = 0x08FC
+	HeaderCHReqChangeSlot       uint16 = 0x08D4
+	HeaderCHSelectAccessibleMap uint16 = 0x0841
+	HeaderPing                  uint16 = 0x0187
+
+	// Char server, server to client.
+	HeaderHCAcceptEnter    uint16 = 0x006B
+	HeaderHCRefuseEnter    uint16 = 0x006C
+	HeaderHCAcceptMakeChar uint16 = 0x0B6F
+	HeaderHCRefuseMakeChar uint16 = 0x006E
+	HeaderHCAcceptDelete   uint16 = 0x006F
+	HeaderHCRefuseDelete   uint16 = 0x0070
+	HeaderHCNotifyZoneSvr  uint16 = 0x0AC5
+	HeaderHCAcceptEnter2   uint16 = 0x082D
+	HeaderHCCharListNotify uint16 = 0x09A0
+	HeaderHCBlockCharacter uint16 = 0x020D
+
+	// Map server, client to server.
+	HeaderCZEnter         uint16 = 0x0888
+	HeaderCZRequestWalk   uint16 = 0x0881
+	HeaderCZChangeDir     uint16 = 0x0897
+	HeaderCZActionRequest uint16 = 0x088E
+	HeaderCZTickSend      uint16 = 0x0363
+	HeaderCZLoadEndAck    uint16 = 0x007D
+
+	// Map server, server to client.
+	HeaderZCAcceptEnter   uint16 = 0x02EB
+	HeaderZCRefuseEnter   uint16 = 0x0074
+	HeaderZCNotifyMove    uint16 = 0x0087
+	HeaderZCChangeDir     uint16 = 0x009C
+	HeaderZCNotifyVanish  uint16 = 0x0080
+	HeaderZCNpcAckMapMove uint16 = 0x0091
+	HeaderSCNotifyBan     uint16 = 0x0081
+)

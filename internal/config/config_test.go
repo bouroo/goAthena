@@ -1,9 +1,7 @@
-//go:build unit
-
 package config
 
 import (
-	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,351 +9,147 @@ import (
 	"time"
 )
 
-func TestDefaults(t *testing.T) {
-	c := defaults()
-	if c.App.Environment != "development" {
-		t.Errorf("environment = %q, want development", c.App.Environment)
-	}
-	if c.HTTP.Port != 8080 {
-		t.Errorf("http port = %d, want 8080", c.HTTP.Port)
-	}
-	if c.DB.Driver != "mariadb" {
-		t.Errorf("db driver = %q, want mariadb", c.DB.Driver)
-	}
-	if c.Gateway.LoginPort != 6900 || c.Gateway.CharPort != 6121 || c.Gateway.MapPort != 5121 {
-		t.Errorf("gateway ports = %+v, want login6900/char6121/map5121", c.Gateway)
-	}
-	if c.Zone.TickRateHz != 50 {
-		t.Errorf("tick rate = %d, want 50", c.Zone.TickRateHz)
-	}
-}
-
-func TestLoad_FromYAML(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	body := []byte(`
-app:
-  name: goathena-test
-  environment: production
-  port: 9090
-http:
-  port: 9091
-db:
-  driver: postgres
-  host: db.local
-  port: 5432
-  name: ro
-  user: ro
-identity:
-  use_md5_passwords: false
-  max_chars: 12
-`)
-	if err := os.WriteFile(path, body, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	c, err := Load(path)
+func TestLoadDefaults(t *testing.T) {
+	clearEnv(t)
+	cfg, err := Load("")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if c.App.Environment != "production" {
-		t.Errorf("environment = %q", c.App.Environment)
+	if cfg.Role != RoleAll {
+		t.Fatalf("role = %q, want %q", cfg.Role, RoleAll)
 	}
-	if c.App.Port != 9090 {
-		t.Errorf("app port = %d", c.App.Port)
+	if cfg.Listen.Login != ":6900" || cfg.Listen.Char != ":6121" || cfg.Listen.Map != ":5121" {
+		t.Fatalf("listen = %+v, want default ports", cfg.Listen)
 	}
-	if c.DB.Driver != "postgres" || c.DB.Port != 5432 {
-		t.Errorf("db = %+v", c.DB)
-	}
-	if c.Identity.UseMD5Passwords {
-		t.Error("use_md5_passwords should be false")
-	}
-	if c.Identity.MaxChars != 12 {
-		t.Errorf("max_chars = %d, want 12", c.Identity.MaxChars)
+	if got := cfg.Level(); got != slog.LevelInfo {
+		t.Fatalf("level = %v, want info", got)
 	}
 }
 
-func TestLoad_EnvOverridesFile(t *testing.T) {
-	t.Setenv("APP_PORT", "7070")
-	t.Setenv("HTTP_PORT", "7071")
-	t.Setenv("DB_DRIVER", "postgres")
-	t.Setenv("DB_HOST", "db.local") // Validate requires db connection fields.
-	t.Setenv("DB_NAME", "ro")
-	t.Setenv("DB_USER", "ro")
+func TestLoadFileThenEnvOverrides(t *testing.T) {
+	clearEnv(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte("app:\n  environment: production\n"), 0o600); err != nil {
+	body := "role: login\nlog:\n  level: warn\nhttp:\n  addr: \":9090\"\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c, err := Load(path)
+	t.Setenv(EnvPrefix+"_HTTP_ADDR", ":7070")
+
+	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if c.App.Port != 7070 {
-		t.Errorf("app port = %d, env should win", c.App.Port)
+	if cfg.Role != RoleLogin {
+		t.Fatalf("role = %q, want login", cfg.Role)
 	}
-	if c.HTTP.Port != 7071 {
-		t.Errorf("http port = %d, env should win", c.HTTP.Port)
+	if cfg.HTTP.Addr != ":7070" {
+		t.Fatalf("http.addr = %q, want env override :7070", cfg.HTTP.Addr)
 	}
-	if c.DB.Driver != "postgres" {
-		t.Errorf("db driver = %q, env should win", c.DB.Driver)
-	}
-}
-
-func TestLoad_EnvParsesDuration(t *testing.T) {
-	t.Setenv("APP_SHUTDOWN_TIMEOUT", "45s")
-	t.Setenv("DB_HOST", "db.local") // Validate requires db connection fields.
-	t.Setenv("DB_NAME", "ro")
-	t.Setenv("DB_USER", "ro")
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte("app:\n  environment: development\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	c, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if c.App.ShutdownTimeout != 45*time.Second {
-		t.Errorf("shutdown timeout = %v, want 45s", c.App.ShutdownTimeout)
+	if got := cfg.Level(); got != slog.LevelWarn {
+		t.Fatalf("level = %v, want warn", got)
 	}
 }
 
-// TestLoad_EnvParsesStringMap proves a map[string]string env var parses.
-//
-// The zone directory's route table is one: a deployment that pins a map's
-// address per node cannot ship a config file to every node, so the table
-// has to be settable from the environment. Before the map case existed
-// in the env overlay, ZONE_DIRECTORY_ROUTES failed the boot with
-// "unsupported kind map" — which made the static directory unreachable
-// from a container deployment.
-func TestLoad_EnvParsesStringMap(t *testing.T) {
-	t.Setenv("ZONE_DIRECTORY_ROUTES", "geffen=10.0.4.7:5121, payon=10.0.4.8:5121")
-	t.Setenv("ZONE_DIRECTORY_MODE", "static")
-	t.Setenv("DB_HOST", "db.local") // Validate requires db connection fields.
-	t.Setenv("DB_NAME", "ro")
-	t.Setenv("DB_USER", "ro")
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte("app:\n  environment: development\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	c, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	want := map[string]string{"geffen": "10.0.4.7:5121", "payon": "10.0.4.8:5121"}
-	if len(c.Zone.Directory.Routes) != len(want) {
-		t.Fatalf("routes = %v, want %v", c.Zone.Directory.Routes, want)
-	}
-	for k, v := range want {
-		if c.Zone.Directory.Routes[k] != v {
-			t.Errorf("route %q = %q, want %q", k, c.Zone.Directory.Routes[k], v)
-		}
+func TestLoadMissingFile(t *testing.T) {
+	clearEnv(t)
+	if _, err := Load(filepath.Join(t.TempDir(), "absent.yaml")); err == nil {
+		t.Fatal("Load: want error for a missing config file, got nil")
 	}
 }
 
-// TestLoad_EnvRejectsMalformedStringMap proves a malformed map env var
-// fails the boot instead of being silently dropped: a route table with a
-// typo in it would send players to the wrong address.
-func TestLoad_EnvRejectsMalformedStringMap(t *testing.T) {
-	t.Setenv("ZONE_DIRECTORY_ROUTES", "geffen10.0.4.7:5121")
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte("app:\n  environment: development\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(path); err == nil {
-		t.Error("Load should reject a map env var without '='")
-	}
-}
-
-func TestValidate_BadDriver(t *testing.T) {
-	c := defaults()
-	c.DB.Driver = "oracle"
-	if err := c.Validate(); err == nil {
-		t.Error("Validate should reject driver oracle")
-	}
-}
-
-func TestValidate_BadEnvironment(t *testing.T) {
-	c := defaults()
-	c.App.Environment = "moon"
-	if err := c.Validate(); err == nil {
-		t.Error("Validate should reject environment moon")
-	}
-}
-
-func TestDSN(t *testing.T) {
-	cases := []struct {
-		name    string
-		db      DBConfig
-		wantSub string
-		wantErr bool
+func TestValidateRejectsBadValues(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+		want   string
 	}{
-		{"mariadb", DBConfig{Driver: "mariadb", User: "u", Password: "p", Host: "h", Port: 3306, Name: "n", SSLMode: "disable"}, "u:p@tcp(h:3306)/n", false},
-		{"postgres", DBConfig{Driver: "postgres", User: "u", Password: "p", Host: "h", Port: 5432, Name: "n", SSLMode: "disable"}, "postgres://u:p@h:5432/n", false},
-		{"unknown", DBConfig{Driver: "oracle"}, "", true},
+		{"role", func(c *Config) { c.Role = "gateway" }, "role"},
+		{"level", func(c *Config) { c.Log.Level = "loud" }, "log.level"},
+		{"format", func(c *Config) { c.Log.Format = "xml" }, "log.format"},
+		{"http addr", func(c *Config) { c.HTTP.Addr = "" }, "http.addr"},
+		{
+			name: "telemetry service name",
+			mutate: func(c *Config) {
+				c.Telemetry.OTLPEndpoint = "collector:4317"
+				c.Telemetry.ServiceName = ""
+			},
+			want: "telemetry.service_name",
+		},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dsn, err := tc.db.DSN()
-			if tc.wantErr {
-				if err == nil {
-					t.Fatal("expected error, got nil")
-				}
-				return
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Default()
+			tt.mutate(&cfg)
+			err := cfg.Validate()
+			if err == nil {
+				t.Fatalf("Validate: want error mentioning %q, got nil", tt.want)
 			}
-			if err != nil {
-				t.Fatalf("DSN: %v", err)
-			}
-			if !contains(dsn, tc.wantSub) {
-				t.Errorf("dsn = %q, want it to contain %q", dsn, tc.wantSub)
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Validate error = %q, want mention of %q", err, tt.want)
 			}
 		})
 	}
 }
 
-func TestValidate_Valid(t *testing.T) {
-	c := defaults()
-	c.DB.Host = "db.local"
-	c.DB.Name = "ro"
-	c.DB.User = "ro"
-	if err := c.Validate(); err != nil {
-		t.Fatalf("valid config should pass Validate, got: %v", err)
-	}
-}
-
-func TestValidate_NATSRemoteRequiresUsableURL(t *testing.T) {
-	base := func() *Config {
-		c := defaults()
-		c.DB.Host, c.DB.Name, c.DB.User = "db.local", "ro", "ro"
-		c.NATS.Economy = "remote"
-		return c
-	}
-	empty := base()
-	empty.NATS.URL = "" // defaults pre-seed a local URL; the remote operator must supply their own
-	if err := empty.Validate(); err == nil || !strings.Contains(err.Error(), "nats.url is required") {
-		t.Errorf("remote without url should fail with the nats.url error, got: %v", err)
-	}
-	bad := base()
-	bad.NATS.URL = "http://wrong-scheme:4222"
-	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "nats:// or tls://") {
-		t.Errorf("remote with non-nats scheme should fail, got: %v", err)
-	}
-	good := base()
-	good.NATS.URL = "nats://bus:4222"
-	if err := good.Validate(); err != nil {
-		t.Errorf("remote with nats:// url should pass, got: %v", err)
-	}
-	tls := base()
-	tls.NATS.URL = "tls://bus:4222"
-	if err := tls.Validate(); err != nil {
-		t.Errorf("remote with tls:// url should pass, got: %v", err)
-	}
-}
-
-func TestValidate_StaticDirectoryRequiresRoutes(t *testing.T) {
-	base := func() *Config {
-		c := defaults()
-		c.DB.Host, c.DB.Name, c.DB.User = "db.local", "ro", "ro"
-		c.Zone.Directory.Mode = "static"
-		return c
-	}
-	empty := base()
-	if err := empty.Validate(); err == nil || !strings.Contains(err.Error(), "zone.directory.routes is required") {
-		t.Errorf("static directory without routes should fail, got: %v", err)
-	}
-	good := base()
-	good.Zone.Directory.Routes = map[string]string{"geffen": "10.0.4.7:5121"}
-	if err := good.Validate(); err != nil {
-		t.Errorf("static directory with routes should pass, got: %v", err)
-	}
-}
-
-func TestValidate_MissingRequired(t *testing.T) {
-	c := defaults() // db.host/name/user left empty
-	err := c.Validate()
+func TestApplyEnvRejectsBadBool(t *testing.T) {
+	cfg := Default()
+	err := applyEnv(&cfg, func(name string) (string, bool) {
+		if name == EnvPrefix+"_TELEMETRY_INSECURE" {
+			return "maybe", true
+		}
+		return "", false
+	})
 	if err == nil {
-		t.Fatal("Validate should reject config missing required db fields")
-	}
-	if !IsFatal(err) {
-		t.Errorf("missing required field should be fatal; got %v", err)
+		t.Fatal("applyEnv: want error for a non-bool boolean field, got nil")
 	}
 }
 
-func TestLoad_MalformedYAML(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(path, []byte("app:\n  port: [1, 2"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_, err := Load(path)
-	if err == nil {
-		t.Fatal("Load should reject malformed YAML")
-	}
-	if !errors.Is(err, ErrConfigFatal) {
-		t.Errorf("malformed YAML should wrap ErrConfigFatal; got %v", err)
-	}
-}
-
-func TestLoad_MissingFile_UsesDefaultsAndEnv(t *testing.T) {
-	t.Setenv("DB_HOST", "db.local")
-	t.Setenv("DB_NAME", "ro")
-	t.Setenv("DB_USER", "ro")
-	cfg, err := Load(filepath.Join(t.TempDir(), "absent.yaml"))
+func TestApplyEnvReadsDuration(t *testing.T) {
+	cfg := Default()
+	err := applyEnv(&cfg, func(name string) (string, bool) {
+		if name == EnvPrefix+"_AUTH_SESSION_TTL" {
+			return "90s", true
+		}
+		return "", false
+	})
 	if err != nil {
-		t.Fatalf("missing file should fall back to defaults+env, got: %v", err)
+		t.Fatalf("applyEnv: %v", err)
 	}
-	if cfg.App.Environment != "development" {
-		t.Errorf("environment = %q, want default development", cfg.App.Environment)
-	}
-	if cfg.DB.Host != "db.local" {
-		t.Errorf("db.host = %q, want env override db.local", cfg.DB.Host)
+	if cfg.Auth.SessionTTL != 90*time.Second {
+		t.Fatalf("session ttl = %v, want 90s", cfg.Auth.SessionTTL)
 	}
 }
 
-func TestIsFatal(t *testing.T) {
-	if IsFatal(nil) {
-		t.Error("IsFatal(nil) = true, want false")
-	}
-	if IsFatal(errors.New("transient outage")) {
-		t.Error("plain error should not be classified fatal")
-	}
-	if !IsFatal(fatal(errors.New("bad config"))) {
-		t.Error("ErrConfigFatal-wrapped error should be classified fatal")
-	}
-}
+func TestValidateRejectsBadZoneAndServers(t *testing.T) {
+	cfg := Default()
+	cfg.Auth.CharServers = []Server{{Name: "char", IP: "not-an-ip", Port: 6121}}
+	cfg.Zone.Maps = map[string]Server{"prontera": {IP: "10.0.0.7"}}
+	cfg.Auth.SessionTTL = 0
 
-func TestValidate_MinDurationFloor(t *testing.T) {
-	// The min_duration rule reads the field through reflection, so the
-	// boundary is worth pinning: exactly one second passes, anything
-	// below it fails.
-	cases := []struct {
-		name string
-		val  time.Duration
-		ok   bool
-	}{
-		{"above", 2 * time.Second, true},
-		{"exactly one second", time.Second, true},
-		{"below", 500 * time.Millisecond, false},
-		{"zero", 0, false},
-		{"negative", -time.Second, false},
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate: want errors, got nil")
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := validate().Var(tc.val, "min_duration")
-			if got := err == nil; got != tc.ok {
-				t.Errorf("min_duration(%v) accepted = %v, want %v (err %v)", tc.val, got, tc.ok, err)
-			}
-		})
-	}
-}
-
-func contains(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
+	for _, want := range []string{"auth.char_servers[0].ip", "zone.maps[\"prontera\"].port", "auth.session_ttl"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("Validate error = %q, want mention of %q", err, want)
 		}
 	}
-	return false
+}
+
+// clearEnv drops every GOATHENA_* variable the config reads so tests are not
+// steered by the developer's shell.
+func clearEnv(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{
+		"ROLE", "LOG_LEVEL", "LOG_FORMAT", "HTTP_ADDR",
+		"TELEMETRY_SERVICE_NAME", "TELEMETRY_OTLP_ENDPOINT", "TELEMETRY_INSECURE",
+		"DATABASE_DSN", "LISTEN_LOGIN", "LISTEN_CHAR", "LISTEN_MAP",
+		"VALKEY_ADDR", "VALKEY_PASSWORD",
+		"AUTH_MD5_PASSWORDS", "AUTH_IP_BAN", "AUTH_SESSION_TTL",
+	} {
+		t.Setenv(EnvPrefix+"_"+name, "")
+		_ = os.Unsetenv(EnvPrefix + "_" + name)
+	}
 }

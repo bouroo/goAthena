@@ -1,87 +1,81 @@
-# goAthena local stack. Hobbyist tier: one goathena + MariaDB + Valkey + NATS.
-# `podman compose up -d mariadb valkey nats` starts just the backing services;
-# the goathena service runs the app (builds from Containerfile).
+# Single-node deployment: one goathena process running all three roles, plus the
+# database and the shared stores later milestones use.
 services:
-  mariadb:
-    image: mariadb:11.8
+  # The schema is written only by `goathena migrate`, so it runs as its own
+  # step before the roles start.
+  migrate:
+    build:
+      context: .
+      dockerfile: Containerfile
+    depends_on:
+      mariadb:
+        condition: service_healthy
     environment:
-      MARIADB_ROOT_PASSWORD: ragnarok
-      MARIADB_DATABASE: ragnarok
-      MARIADB_USER: ragnarok
-      MARIADB_PASSWORD: ragnarok
-    ports:
-      - "3306:3306"
-    volumes:
-      - mariadb-data:/var/lib/mysql
-    healthcheck:
-      # Use the env var (not a hardcoded password) so this stays correct if the
-      # root password changes. $$ escapes the $ so compose doesn't interpolate it;
-      # the container's sh resolves MARIADB_ROOT_PASSWORD at healthcheck time.
-      test: ["CMD-SHELL", "mariadb-admin ping -uroot -p\"$$MARIADB_ROOT_PASSWORD\""]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 15s
-
-  valkey:
-    image: valkey/valkey:9
-    command: ["valkey-server", "--save", "", "--appendonly", "no"]
-    ports:
-      - "6379:6379"
-    healthcheck:
-      test: ["CMD", "valkey-cli", "ping"]
-      interval: 10s
-      timeout: 3s
-      retries: 10
-
-  nats:
-    # 2-alpine ships wget (the scratch nats:2 has no shell/http-client), so a
-    # healthcheck can probe the monitoring /healthz endpoint.
-    image: nats:2-alpine
-    command: ["-js", "-m", "8222"] # JetStream + HTTP monitoring on 8222
-    ports:
-      - "4222:4222" # client
-      - "8222:8222" # monitoring
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz"]
-      interval: 10s
-      timeout: 3s
-      retries: 10
-      start_period: 5s
+      GOATHENA_DATABASE_DSN: "goathena:goathena@tcp(mariadb:3306)/ragnarok?parseTime=true&loc=UTC&charset=utf8mb4"
+    command: ["migrate", "-config", "/app/config.yaml"]
+    restart: "no"
 
   goathena:
     build:
       context: .
       dockerfile: Containerfile
-      args:
-        # The stamp the running binary reports at /version. It is what makes
-        # a stale image visible: a `compose up` that reuses an old image
-        # serves an old commit's code while the health probes stay green.
-        VERSION: ${VERSION:-dev}
-        COMMIT: ${COMMIT:-none}
-        BUILD_TIME: ${BUILD_TIME:-unknown}
     depends_on:
-      mariadb: { condition: service_healthy }
-      valkey: { condition: service_healthy }
-      nats: { condition: service_healthy }
+      mariadb:
+        condition: service_healthy
+      valkey:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
     environment:
-      APP_ENVIRONMENT: production
-      DB_HOST: mariadb
-      DB_NAME: ragnarok
-      DB_USER: ragnarok
-      DB_PASSWORD: ragnarok
-      VALKEY_HOST: valkey
-      NATS_URL: nats://nats:4222
-      # Local-tier credentials matching the mariadb service above (not
-      # secrets). The login rate limiter interpolates so the loadtest target
-      # can disable it; unset → the production-shaped 5-burst/1s defaults.
-      GATEWAY_LOGIN_RATE_BURST: ${GATEWAY_LOGIN_RATE_BURST:-5}
-      GATEWAY_LOGIN_RATE_PER_SEC: ${GATEWAY_LOGIN_RATE_PER_SEC:-1}
+      GOATHENA_DATABASE_DSN: "goathena:goathena@tcp(mariadb:3306)/ragnarok?parseTime=true&loc=UTC&charset=utf8mb4"
+      GOATHENA_VALKEY_ADDR: "valkey:6379"
+      GOATHENA_ROLE: all
     ports:
-      - "8080:8080" # control plane (health/metrics/ops)
-      - "6900:6900" # login
-      - "6121:6121" # char
-      - "5121:5121" # map
+      - "6900:6900"   # login
+      - "6121:6121"   # char
+      - "5121:5121"   # map
+      - "8080:8080"   # healthz / readyz / metrics
+    healthcheck:
+      test: ["CMD", "/healthcheck", "-addr", "http://127.0.0.1:8080", "-ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  mariadb:
+    image: mariadb:11.4
+    environment:
+      MARIADB_DATABASE: ragnarok
+      MARIADB_USER: goathena
+      MARIADB_PASSWORD: goathena
+      MARIADB_ROOT_PASSWORD: root
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_general_ci"]
+    volumes:
+      - mariadb-data:/var/lib/mysql
+    ports:
+      - "3306:3306"
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Not read by any milestone before M3/M9; present so the deploy shape is
+  # identical to the target.
+  valkey:
+    image: valkey/valkey:8-alpine
+    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "6379:6379"
+
+  nats:
+    image: nats:2-alpine
+    command: ["-js", "-sd", "/data"]
+    volumes:
+      - nats-data:/data
+    ports:
+      - "4222:4222"
 
 volumes:
-  mariadb-data: {}
+  mariadb-data:
+  nats-data:

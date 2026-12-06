@@ -1,0 +1,501 @@
+package char
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"testing"
+	"time"
+
+	gonet "github.com/bouroo/goAthena/internal/net"
+	"github.com/bouroo/goAthena/internal/persistence"
+	"github.com/bouroo/goAthena/internal/protocol"
+	"github.com/bouroo/goAthena/internal/session"
+	"github.com/bouroo/goAthena/internal/zone"
+)
+
+// fakeCharacters is an in-memory character table.
+type fakeCharacters struct {
+	chars  map[uint32]persistence.Character
+	nextID uint32
+}
+
+func newFakeCharacters() *fakeCharacters {
+	return &fakeCharacters{chars: make(map[uint32]persistence.Character), nextID: 150000}
+}
+
+func (f *fakeCharacters) ListByAccount(_ context.Context, accountID uint32) ([]persistence.Character, error) {
+	var out []persistence.Character
+	for _, c := range f.chars {
+		if c.AccountID == accountID && c.DeleteDate == 0 {
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeCharacters) ByID(_ context.Context, charID uint32) (persistence.Character, error) {
+	c, ok := f.chars[charID]
+	if !ok {
+		return persistence.Character{}, fmt.Errorf("%w: character %d", persistence.ErrNotFound, charID)
+	}
+	return c, nil
+}
+
+func (f *fakeCharacters) BySlot(_ context.Context, accountID uint32, slot uint8) (persistence.Character, error) {
+	for _, c := range f.chars {
+		if c.AccountID == accountID && c.Slot == slot && c.DeleteDate == 0 {
+			return c, nil
+		}
+	}
+	return persistence.Character{}, fmt.Errorf("%w: slot %d", persistence.ErrNotFound, slot)
+}
+
+func (f *fakeCharacters) NameTaken(_ context.Context, name string) (bool, error) {
+	for _, c := range f.chars {
+		if c.Name == name {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (f *fakeCharacters) Create(_ context.Context, ch persistence.Character) (uint32, error) {
+	f.nextID++
+	ch.CharID = f.nextID
+	f.chars[ch.CharID] = ch
+	return ch.CharID, nil
+}
+
+func (f *fakeCharacters) MarkDeleted(_ context.Context, charID uint32, when uint32) error {
+	c, ok := f.chars[charID]
+	if !ok {
+		return fmt.Errorf("%w: character %d", persistence.ErrNotFound, charID)
+	}
+	c.DeleteDate = when
+	f.chars[charID] = c
+	return nil
+}
+
+// fakeAccounts is an in-memory account table.
+type fakeAccounts struct{ acc persistence.Account }
+
+func (f *fakeAccounts) ByID(_ context.Context, accountID uint32) (persistence.Account, error) {
+	if f.acc.AccountID != accountID {
+		return persistence.Account{}, fmt.Errorf("%w: account %d", persistence.ErrNotFound, accountID)
+	}
+	return f.acc, nil
+}
+
+const (
+	testAccountID = 2000001
+	testLoginID1  = 111111
+	testLoginID2  = 222222
+)
+
+// newServer starts the char role with an account that already owns one
+// character.
+func newServer(t *testing.T) (*gonet.Server, *fakeCharacters) {
+	t.Helper()
+
+	chrs := newFakeCharacters()
+	chrs.chars[150000] = persistence.Character{
+		CharID: 150000, AccountID: testAccountID, Slot: 0, Name: "Hero",
+		Class: 0, BaseLevel: 1, JobLevel: 1, Str: 1, Agi: 1, Vit: 1, Int: 1, Dex: 1, Luk: 1,
+		HP: 40, MaxHP: 40, SP: 11, MaxSP: 11, Hair: 1, HairColor: 0,
+		LastMap: "new_1-1", LastX: 53, LastY: 111,
+		SaveMap: "new_1-1", SaveX: 53, SaveY: 111, Sex: "M",
+	}
+
+	store := session.NewMemory()
+	if err := store.Put(context.Background(), session.Session{
+		AccountID: testAccountID,
+		LoginID1:  testLoginID1,
+		LoginID2:  testLoginID2,
+		Sex:       1,
+		IP:        "127.0.0.1",
+		ExpiresAt: time.Now().Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("store session: %v", err)
+	}
+
+	srv := &Server{
+		Characters: chrs,
+		Accounts: &fakeAccounts{acc: persistence.Account{
+			AccountID: testAccountID, UserID: "hero", Sex: "M", Email: "hero@example.com",
+			CharacterSlots: 15,
+		}},
+		Sessions: store,
+		Zones: zone.New(map[string]zone.Endpoint{
+			"new_1-1": {IP: "10.0.0.7", Port: 5121},
+		}, zone.Endpoint{IP: "127.0.0.1", Port: 5121}),
+		Log: slog.New(slog.DiscardHandler),
+	}
+
+	gs := &gonet.Server{
+		Addr:        "127.0.0.1:0",
+		Name:        "char",
+		Table:       protocol.TableChar,
+		Handler:     srv,
+		Log:         slog.New(slog.DiscardHandler),
+		IdleTimeout: 5 * time.Second,
+	}
+	if err := gs.Bind(); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = gs.Serve(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		gs.Close()
+		<-done
+	})
+	return gs, chrs
+}
+
+func dial(t *testing.T, gs *gonet.Server) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", gs.BoundAddr())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+func readFull(t *testing.T, conn net.Conn, buf []byte) {
+	t.Helper()
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatalf("read %d bytes: %v", len(buf), err)
+	}
+}
+
+// readPacket reads one server packet, honouring the framing of each opcode.
+func readPacket(t *testing.T, conn net.Conn) (uint16, []byte) {
+	t.Helper()
+	head := make([]byte, 2)
+	readFull(t, conn, head)
+	opcode := binary.LittleEndian.Uint16(head)
+
+	switch opcode {
+	case protocol.HeaderHCAcceptEnter2:
+		rest := make([]byte, 27)
+		readFull(t, conn, rest)
+		return opcode, rest[2:]
+	case protocol.HeaderHCAcceptEnter, protocol.HeaderHCBlockCharacter:
+		lenBuf := make([]byte, 2)
+		readFull(t, conn, lenBuf)
+		length := int(binary.LittleEndian.Uint16(lenBuf))
+		body := make([]byte, length-4)
+		readFull(t, conn, body)
+		return opcode, body
+	case protocol.HeaderHCCharListNotify:
+		rest := make([]byte, 4)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderHCNotifyZoneSvr:
+		rest := make([]byte, 154)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderHCAcceptMakeChar:
+		rest := make([]byte, 175)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderHCRefuseEnter, protocol.HeaderHCRefuseMakeChar, protocol.HeaderHCRefuseDelete:
+		rest := make([]byte, 1)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderHCAcceptDelete:
+		return opcode, nil
+	default:
+		t.Fatalf("unexpected opcode 0x%04X", opcode)
+		return 0, nil
+	}
+}
+
+// connect sends the 0x0065 packet the client sends after the login role.
+func connect(t *testing.T, conn net.Conn) {
+	t.Helper()
+	body := make([]byte, 15)
+	binary.LittleEndian.PutUint32(body[0:], testAccountID)
+	binary.LittleEndian.PutUint32(body[4:], testLoginID1)
+	binary.LittleEndian.PutUint32(body[8:], testLoginID2)
+	body[14] = 1
+
+	pkt := make([]byte, 2+len(body))
+	binary.LittleEndian.PutUint16(pkt, protocol.HeaderCLReqConnect)
+	copy(pkt[2:], body)
+	if _, err := conn.Write(pkt); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCharListIsSentAfterConnect(t *testing.T) {
+	gs, _ := newServer(t)
+	conn := dial(t, gs)
+
+	connect(t, conn)
+
+	// rAthena echoes the account id first.
+	echo := make([]byte, 4)
+	readFull(t, conn, echo)
+	if got := binary.LittleEndian.Uint32(echo); got != testAccountID {
+		t.Fatalf("account id echo = %d, want %d", got, testAccountID)
+	}
+
+	opcode, body := readPacket(t, conn)
+	if opcode != protocol.HeaderHCAcceptEnter2 {
+		t.Fatalf("opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCAcceptEnter2)
+	}
+	if body[0] != MinChars || body[3] != 15 || body[4] != MaxChars {
+		t.Fatalf("slot layout = normal %d producible %d total %d", body[0], body[3], body[4])
+	}
+
+	opcode, body = readPacket(t, conn)
+	if opcode != protocol.HeaderHCAcceptEnter {
+		t.Fatalf("opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCAcceptEnter)
+	}
+	if len(body) != 23+protocol.CharacterInfoSize {
+		t.Fatalf("list body = %d bytes, want %d", len(body), 23+protocol.CharacterInfoSize)
+	}
+	if got := binary.LittleEndian.Uint32(body[23:]); got != 150000 {
+		t.Fatalf("first character id = %d, want 150000", got)
+	}
+	if got := cString(body[23+108 : 23+108+24]); got != "Hero" {
+		t.Fatalf("character name = %q, want Hero", got)
+	}
+
+	opcode, body = readPacket(t, conn)
+	if opcode != protocol.HeaderHCCharListNotify {
+		t.Fatalf("opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCCharListNotify)
+	}
+	if got := binary.LittleEndian.Uint32(body); got != 5 {
+		t.Fatalf("pages = %d, want 5", got)
+	}
+
+	opcode, body = readPacket(t, conn)
+	if opcode != protocol.HeaderHCBlockCharacter {
+		t.Fatalf("opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCBlockCharacter)
+	}
+	if len(body) != 0 {
+		t.Fatalf("blocked characters = %d, want 0", len(body))
+	}
+}
+
+func TestCharConnectRefusesUnknownSession(t *testing.T) {
+	gs, _ := newServer(t)
+	conn := dial(t, gs)
+
+	body := make([]byte, 15)
+	binary.LittleEndian.PutUint32(body[0:], testAccountID)
+	binary.LittleEndian.PutUint32(body[4:], 999) // a login id the login role never minted
+	body[14] = 1
+	pkt := make([]byte, 2+len(body))
+	binary.LittleEndian.PutUint16(pkt, protocol.HeaderCLReqConnect)
+	copy(pkt[2:], body)
+	if _, err := conn.Write(pkt); err != nil {
+		t.Fatal(err)
+	}
+
+	opcode, body := readPacket(t, conn)
+	if opcode != protocol.HeaderHCRefuseEnter {
+		t.Fatalf("opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCRefuseEnter)
+	}
+	if body[0] != 0 {
+		t.Fatalf("error = %d, want 0", body[0])
+	}
+}
+
+func TestCharSelectSendsMapServer(t *testing.T) {
+	gs, _ := newServer(t)
+	conn := dial(t, gs)
+
+	connect(t, conn)
+	// Drain the char list.
+	echo := make([]byte, 4)
+	readFull(t, conn, echo)
+	for range 4 {
+		readPacket(t, conn)
+	}
+
+	sel := []byte{byte(protocol.HeaderCHSelectChar), 0x00, 0x00}
+	if _, err := conn.Write(sel); err != nil {
+		t.Fatal(err)
+	}
+	opcode, body := readPacket(t, conn)
+	if opcode != protocol.HeaderHCNotifyZoneSvr {
+		t.Fatalf("opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCNotifyZoneSvr)
+	}
+	if got := binary.LittleEndian.Uint32(body[0:]); got != 150000 {
+		t.Fatalf("CID = %d, want 150000", got)
+	}
+	if got := cString(body[4:20]); got != "new_1-1.gat" {
+		t.Fatalf("mapname = %q, want new_1-1.gat", got)
+	}
+	if !bytesEqual(body[20:24], []byte{10, 0, 0, 7}) {
+		t.Fatalf("ip = %v, want 10.0.0.7", body[20:24])
+	}
+	if got := binary.LittleEndian.Uint16(body[24:]); got != 5121 {
+		t.Fatalf("port = %d, want 5121", got)
+	}
+}
+
+func TestCharMakeCreatesCharacter(t *testing.T) {
+	gs, chrs := newServer(t)
+	conn := dial(t, gs)
+
+	connect(t, conn)
+	echo := make([]byte, 4)
+	readFull(t, conn, echo)
+	for range 4 {
+		readPacket(t, conn)
+	}
+
+	body := make([]byte, 34)
+	copy(body[0:], "Newbie")
+	body[24] = 1 // slot
+	binary.LittleEndian.PutUint16(body[25:], 7)
+	binary.LittleEndian.PutUint16(body[27:], 3)
+	binary.LittleEndian.PutUint32(body[29:], 0)
+	body[33] = 1
+	pkt := make([]byte, 2+len(body))
+	binary.LittleEndian.PutUint16(pkt, protocol.HeaderCHMakeChar)
+	copy(pkt[2:], body)
+	if _, err := conn.Write(pkt); err != nil {
+		t.Fatal(err)
+	}
+
+	opcode, resp := readPacket(t, conn)
+	if opcode != protocol.HeaderHCAcceptMakeChar {
+		t.Fatalf("opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCAcceptMakeChar)
+	}
+	if got := cString(resp[108 : 108+24]); got != "Newbie" {
+		t.Fatalf("name = %q, want Newbie", got)
+	}
+	if got := resp[138]; got != 1 {
+		t.Fatalf("slot = %d, want 1", got)
+	}
+	if _, ok := chrs.chars[150001]; !ok {
+		t.Fatalf("the character was not stored: %+v", chrs.chars)
+	}
+}
+
+func TestCharMakeRefusesTakenName(t *testing.T) {
+	gs, _ := newServer(t)
+	conn := dial(t, gs)
+
+	connect(t, conn)
+	echo := make([]byte, 4)
+	readFull(t, conn, echo)
+	for range 4 {
+		readPacket(t, conn)
+	}
+
+	body := make([]byte, 34)
+	copy(body[0:], "Hero") // already in use
+	body[24] = 1
+	body[33] = 1
+	pkt := make([]byte, 2+len(body))
+	binary.LittleEndian.PutUint16(pkt, protocol.HeaderCHMakeChar)
+	copy(pkt[2:], body)
+	if _, err := conn.Write(pkt); err != nil {
+		t.Fatal(err)
+	}
+
+	opcode, resp := readPacket(t, conn)
+	if opcode != protocol.HeaderHCRefuseMakeChar {
+		t.Fatalf("opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCRefuseMakeChar)
+	}
+	if resp[0] != refuseMakeNameTaken {
+		t.Fatalf("error = %d, want %d", resp[0], refuseMakeNameTaken)
+	}
+}
+
+func TestCharDeleteAcceptsAccountEmail(t *testing.T) {
+	gs, _ := newServer(t)
+	conn := dial(t, gs)
+
+	connect(t, conn)
+	echo := make([]byte, 4)
+	readFull(t, conn, echo)
+	for range 4 {
+		readPacket(t, conn)
+	}
+
+	body := make([]byte, 54)
+	binary.LittleEndian.PutUint32(body[0:], 150000)
+	copy(body[4:], "hero@example.com")
+	pkt := make([]byte, 2+len(body))
+	binary.LittleEndian.PutUint16(pkt, protocol.HeaderCHDeleteChar)
+	copy(pkt[2:], body)
+	if _, err := conn.Write(pkt); err != nil {
+		t.Fatal(err)
+	}
+
+	opcode, _ := readPacket(t, conn)
+	if opcode != protocol.HeaderHCAcceptDelete {
+		t.Fatalf("opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCAcceptDelete)
+	}
+}
+
+func TestCharDeleteRefusesWrongKey(t *testing.T) {
+	gs, _ := newServer(t)
+	conn := dial(t, gs)
+
+	connect(t, conn)
+	echo := make([]byte, 4)
+	readFull(t, conn, echo)
+	for range 4 {
+		readPacket(t, conn)
+	}
+
+	body := make([]byte, 54)
+	binary.LittleEndian.PutUint32(body[0:], 150000)
+	copy(body[4:], "someone@example.com")
+	pkt := make([]byte, 2+len(body))
+	binary.LittleEndian.PutUint16(pkt, protocol.HeaderCHDeleteChar)
+	copy(pkt[2:], body)
+	if _, err := conn.Write(pkt); err != nil {
+		t.Fatal(err)
+	}
+
+	opcode, resp := readPacket(t, conn)
+	if opcode != protocol.HeaderHCRefuseDelete {
+		t.Fatalf("opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCRefuseDelete)
+	}
+	if resp[0] != refuseDeleteWrongKey {
+		t.Fatalf("error = %d, want %d", resp[0], refuseDeleteWrongKey)
+	}
+}
+
+// cString reads a NUL-terminated field.
+func cString(b []byte) string {
+	for i, c := range b {
+		if c == 0 {
+			return string(b[:i])
+		}
+	}
+	return string(b)
+}
+
+func bytesEqual(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
