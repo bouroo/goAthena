@@ -44,7 +44,7 @@ func (s *Shard) stepWalkers() {
 func (s *Shard) refreshVisibility(e *entity, from cell) {
 	for _, id := range e.m.grid.around(int(e.x), int(e.y), AreaSize) {
 		other, ok := s.ents[id]
-		if !ok || other.id == e.id || !other.isPlayer() {
+		if !ok || other.id == e.id || !e.isPlayer() {
 			continue
 		}
 		if e.known[other.id] || !visible(e, other) {
@@ -52,8 +52,12 @@ func (s *Shard) refreshVisibility(e *entity, from cell) {
 		}
 		e.known[other.id] = true
 		s.sendTo(e, other.entry)
-		other.known[e.id] = true
-		s.sendTo(other, e.entry)
+		// A mob has no client to tell; only a player remembers and hears
+		// about the walker (clif_insight's other half).
+		if other.isPlayer() {
+			other.known[e.id] = true
+			s.sendTo(other, e.entry)
+		}
 	}
 	// Left behind: anything that was known and is now outside the square.
 	for id := range e.known {

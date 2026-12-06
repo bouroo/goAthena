@@ -150,6 +150,15 @@ func newServerWithStart(t *testing.T, start StartPoint) (*gonet.Server, *fakeCha
 }
 
 func newServerFull(t *testing.T, mode uint8, start StartPoint) (*gonet.Server, *fakeCharacters) {
+	t.Helper()
+	return newServerConfigured(t, mode, start, nil)
+}
+
+// newServerConfigured is newServerFull with a hook that fills the handler
+// before the listener serves, so a test never writes a field the event loop
+// reads.
+func newServerConfigured(t *testing.T, mode uint8, start StartPoint, setup func(*Server)) (*gonet.Server, *fakeCharacters) {
+	t.Helper()
 	chrs := newFakeCharacters()
 	chrs.put(persistence.Character{
 		CharID: 150000, AccountID: testAccountID, Slot: 0, Name: "Hero",
@@ -185,6 +194,9 @@ func newServerFull(t *testing.T, mode uint8, start StartPoint) (*gonet.Server, *
 		Log:          slog.New(slog.DiscardHandler),
 		DeleteOption: mode,
 		Start:        start,
+	}
+	if setup != nil {
+		setup(srv)
 	}
 
 	gs := &gonet.Server{
@@ -655,4 +667,69 @@ func bytesEqual(a, b []byte) bool {
 		}
 	}
 	return true
+}
+
+// fakeStartItems records the rows the char role seeds on creation.
+type fakeStartItems struct {
+	mu   sync.Mutex
+	rows []persistence.Item
+	err  error
+}
+
+func (f *fakeStartItems) InsertInventory(_ context.Context, _ uint32, it persistence.Item) (uint32, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return 0, f.err
+	}
+	f.rows = append(f.rows, it)
+	return uint32(len(f.rows)), nil //nolint:gosec // test-only index
+}
+
+// TestCharMakeSeedsStartItems pins char_athena.conf's start_items shape on
+// character creation: one row per triple, identified, with the configured equip
+// mask (conf/char_athena.conf:125, src/char/char.cpp:1518).
+func TestCharMakeSeedsStartItems(t *testing.T) {
+	inv := &fakeStartItems{}
+	kit := []StartItem{
+		{ItemID: 1201, Amount: 1, Equip: 2},  // Knife at EQP_WEAPON
+		{ItemID: 2301, Amount: 1, Equip: 16}, // Cotton Shirt at EQP_ARMOR
+		{ItemID: 501, Amount: 5, Equip: 0},   // five Red Potions loose
+	}
+	gs, _ := newServerConfigured(t, deleteByBirthdate, StartPoint{}, func(srv *Server) {
+		srv.Inventory = inv
+		srv.StartItems = kit
+	})
+
+	conn := dial(t, gs)
+	connectAndDrain(t, conn)
+
+	body := make([]byte, 34)
+	copy(body[0:], "KitHero")
+	body[24] = 0 // slot
+	binary.LittleEndian.PutUint16(body[25:], 7)
+	binary.LittleEndian.PutUint16(body[27:], 3)
+	binary.LittleEndian.PutUint32(body[29:], 0)
+	body[33] = 1
+	pkt := make([]byte, 2+len(body))
+	binary.LittleEndian.PutUint16(pkt, protocol.HeaderCHMakeChar)
+	copy(pkt[2:], body)
+	if _, err := conn.Write(pkt); err != nil {
+		t.Fatal(err)
+	}
+	if opcode, _ := readPacket(t, conn); opcode != protocol.HeaderHCAcceptMakeChar {
+		t.Fatalf("opcode = 0x%04X, want HC_ACCEPT_MAKECHAR", opcode)
+	}
+
+	inv.mu.Lock()
+	defer inv.mu.Unlock()
+	if len(inv.rows) != 3 {
+		t.Fatalf("seeded %d rows, want 3", len(inv.rows))
+	}
+	for i, want := range kit {
+		got := inv.rows[i]
+		if got.NameID != want.ItemID || got.Amount != want.Amount || got.Equip != want.Equip || got.Identify != 1 {
+			t.Fatalf("row %d = %+v, want %+v identified", i, got, want)
+		}
+	}
 }

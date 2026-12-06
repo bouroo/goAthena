@@ -32,6 +32,17 @@ services:
       GOATHENA_ROLE: all
       GOATHENA_MAP_CACHE: "third_party/rathenaThailand/db/pre-re/map_cache.dat"
       GOATHENA_MAP_DATA_DIR: "third_party/rathenaThailand/db/pre-re"
+      # The fork's pre-renewal start kit plus a Red Potion stack, so the e2e can
+      # use one on a fresh account without a manual SQL insert. config.yaml
+      # keeps the fork's own pair as the default; this override is the demo
+      # stack's.
+      GOATHENA_CHAR_START_ITEMS: "1201,1,2:2301,1,16:501,10,0"
+      # The demo stack starts a new character on the fork's Poring field, so a
+      # fresh account has a fight (and so the potion leg's damage) without a
+      # SQL step. config.yaml keeps the town default for a real deployment.
+      GOATHENA_CHAR_START_MAP: "prt_fild08"
+      GOATHENA_CHAR_START_X: "200"
+      GOATHENA_CHAR_START_Y: "200"
     volumes:
       # The rAthena data tree, read-only: db/pre-re/map_cache.dat for walk
       # validation, db/pre-re/mob_db.yml for spawn stats and

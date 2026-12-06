@@ -1072,3 +1072,174 @@ func TestCZRestartDecodes(t *testing.T) {
 		t.Fatalf("CZ_RESTART length = %d, want 3", got)
 	}
 }
+
+// TestM7OpcodesAgainstTheFork pins the M7 opcodes and their sizes against the
+// fork's own registration: CZ_USE_ITEM 0x0439 (clif_packetdb.hpp:1151, 8
+// bytes), CZ_REQ_WEAR_EQUIP 0x0998 (packets.hpp:1503, 8), CZ_REQ_TAKEOFF_EQUIP
+// 0x00AB (clif_packetdb.hpp:59, 4) and the three acks + ZC_STATUS, whose
+// sizes were read with sizeof from the packed structs.
+func TestM7OpcodesAgainstTheFork(t *testing.T) {
+	inbound := []struct {
+		op   uint16
+		want int
+		why  string
+	}{
+		{HeaderCZUseItem, 8, "CZ_USE_ITEM, clif_packetdb.hpp:1151"},
+		{HeaderCZReqWearEquip, 8, "CZ_REQ_WEAR_EQUIP_V5, packets.hpp:1503"},
+		{HeaderCZReqTakeoffEquip, 4, "CZ_REQ_TAKEOFF_EQUIP, clif_packetdb.hpp:59"},
+	}
+	for _, c := range inbound {
+		if got := mapInboundLengths[c.op]; got != c.want {
+			t.Fatalf("%s: 0x%04X length = %d, want %d", c.why, c.op, got, c.want)
+		}
+	}
+	outbound := []struct {
+		op   uint16
+		want int
+		why  string
+	}{
+		{HeaderZCUseItemAck, 15, "ZC_USE_ITEM_ACK2, packets_struct.hpp:2577"},
+		{HeaderZCReqWearEquipAck, 11, "ZC_REQ_WEAR_EQUIP_ACK, packets_struct.hpp:1269"},
+		{HeaderZCReqTakeoffEquipAck, 9, "ZC_REQ_TAKEOFF_EQUIP_ACK, packets.hpp:1007"},
+		{HeaderZCStatus, StatusSize, "ZC_STATUS, packets.hpp:909"},
+	}
+	for _, c := range outbound {
+		if got := outgoingLengths[c.op]; got != c.want {
+			t.Fatalf("%s: 0x%04X length = %d, want %d", c.why, c.op, got, c.want)
+		}
+	}
+}
+
+// TestZCStatusLayout pins the 44-byte ZC_STATUS field by field: point@2, the
+// six (value, need) byte pairs at 4, the fourteen int16 from 16, ASPD at 40.
+func TestZCStatusLayout(t *testing.T) {
+	pkt, err := ZCStatus{
+		Point:  7,
+		Stats:  [6]uint8{9, 8, 7, 6, 5, 4},
+		Need:   [6]uint8{1, 2, 3, 4, 5, 6},
+		Attack: 11, Refining: 12, MaxMatk: 13, MinMatk: 14,
+		ItemDef: 15, PlusDef: 16, MDef: 17, PlusMDef: 18,
+		Hit: 19, Flee: 20, PlusFlee: 21, Crit: 22, ASPD: 482, PlusASPD: 0,
+	}.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if len(pkt) != StatusSize {
+		t.Fatalf("len = %d, want %d", len(pkt), StatusSize)
+	}
+	if got := binary.LittleEndian.Uint16(pkt[0:]); got != HeaderZCStatus {
+		t.Fatalf("opcode = 0x%04X", got)
+	}
+	if got := binary.LittleEndian.Uint16(pkt[2:]); got != 7 {
+		t.Fatalf("point = %d, want 7", got)
+	}
+	for i := range 6 {
+		if got := pkt[4+2*i]; got != uint8(9-i) {
+			t.Errorf("stat %d = %d, want %d", i, got, 9-i)
+		}
+		if got := pkt[5+2*i]; got != uint8(i+1) {
+			t.Errorf("need %d = %d, want %d", i, got, i+1)
+		}
+	}
+	for i, want := range []int16{11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 482, 0} {
+		off := 16 + 2*i
+		if got := int16(binary.LittleEndian.Uint16(pkt[off:])); got != want { //nolint:gosec // round-trip
+			t.Errorf("derived[%d] at %d = %d, want %d", i, off, got, want)
+		}
+	}
+}
+
+// TestM7AckLayouts pins the three acks: the use-item ack writes the client
+// index at 2, the item and AID as uint32 and the amount before the result; the
+// equip ack writes a uint32 wear location at 4; the unequip ack's flag is 0 on
+// success because clif_unequipitemack inverts it (clif.cpp:4343).
+//
+//nolint:gocyclo // one assertion per wire field
+func TestM7AckLayouts(t *testing.T) {
+	use, err := ZCUseItemAck{Index: 3, ItemID: 501, AID: 2000000, Amount: 9, Result: 1}.Encode()
+	if err != nil {
+		t.Fatalf("ZCUseItemAck: %v", err)
+	}
+	if len(use) != 15 {
+		t.Fatalf("ZC_USE_ITEM_ACK = %d bytes, want 15", len(use))
+	}
+	if got := binary.LittleEndian.Uint16(use[2:]); got != 3 {
+		t.Errorf("use index = %d, want 3", got)
+	}
+	if got := binary.LittleEndian.Uint32(use[4:]); got != 501 {
+		t.Errorf("use itemId = %d, want 501", got)
+	}
+	if got := binary.LittleEndian.Uint32(use[8:]); got != 2000000 {
+		t.Errorf("use AID = %d, want 2000000", got)
+	}
+	if got := binary.LittleEndian.Uint16(use[12:]); got != 9 {
+		t.Errorf("use amount = %d, want 9", got)
+	}
+	if use[14] != 1 {
+		t.Errorf("use result = %d, want 1", use[14])
+	}
+
+	wear, err := ZCReqWearEquipAck{Index: 4, Location: 0x10, Sprite: 0, Result: EquipAckOK}.Encode()
+	if err != nil {
+		t.Fatalf("ZCReqWearEquipAck: %v", err)
+	}
+	if len(wear) != 11 {
+		t.Fatalf("ZC_REQ_WEAR_EQUIP_ACK = %d bytes, want 11", len(wear))
+	}
+	if got := binary.LittleEndian.Uint16(wear[2:]); got != 4 {
+		t.Errorf("equip index = %d, want 4", got)
+	}
+	if got := binary.LittleEndian.Uint32(wear[4:]); got != 0x10 {
+		t.Errorf("equip wearLocation = 0x%X, want 0x10 (uint32 at offset 4)", got)
+	}
+	if wear[10] != EquipAckOK {
+		t.Errorf("equip result = %d, want %d", wear[10], EquipAckOK)
+	}
+
+	takeoff, err := ZCReqTakeoffEquipAck{Index: 4, Location: 0x10}.Encode()
+	if err != nil {
+		t.Fatalf("ZCReqTakeoffEquipAck: %v", err)
+	}
+	if len(takeoff) != 9 {
+		t.Fatalf("ZC_REQ_TAKEOFF_EQUIP_ACK = %d bytes, want 9", len(takeoff))
+	}
+	if takeoff[8] != 0 {
+		t.Errorf("unequip flag = %d, want 0 for success (inverted at clif.cpp:4343)", takeoff[8])
+	}
+	failed, err := ZCReqTakeoffEquipAck{Index: 4, Failed: true}.Encode()
+	if err != nil {
+		t.Fatalf("ZCReqTakeoffEquipAck: %v", err)
+	}
+	if failed[8] != 1 {
+		t.Errorf("refused unequip flag = %d, want 1", failed[8])
+	}
+}
+
+// TestM7InboundDecoders round-trips the three client packets.
+func TestM7InboundDecoders(t *testing.T) {
+	use := make([]byte, 6)
+	binary.LittleEndian.PutUint16(use, 5)
+	binary.LittleEndian.PutUint32(use[2:], 2000000)
+	got, err := DecodeCZUseItem(use)
+	if err != nil || got.Index != 5 {
+		t.Fatalf("DecodeCZUseItem = %+v (err %v), want index 5", got, err)
+	}
+	if _, err := DecodeCZUseItem(use[:4]); err == nil {
+		t.Fatal("want an error for a 4-byte CZ_USE_ITEM body")
+	}
+
+	wear := make([]byte, 6)
+	binary.LittleEndian.PutUint16(wear, 4)
+	binary.LittleEndian.PutUint32(wear[2:], 0x10)
+	gotWear, err := DecodeCZReqWearEquip(wear)
+	if err != nil || gotWear.Index != 4 || gotWear.Position != 0x10 {
+		t.Fatalf("DecodeCZReqWearEquip = %+v (err %v), want index 4 position 0x10", gotWear, err)
+	}
+
+	takeoff := make([]byte, 2)
+	binary.LittleEndian.PutUint16(takeoff, 4)
+	gotOff, err := DecodeCZReqTakeoffEquip(takeoff)
+	if err != nil || gotOff.Index != 4 {
+		t.Fatalf("DecodeCZReqTakeoffEquip = %+v (err %v), want index 4", gotOff, err)
+	}
+}

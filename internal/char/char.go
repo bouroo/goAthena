@@ -43,6 +43,15 @@ type StartPoint struct {
 // defaultStartPoint is char_athena.conf's start_point_pre.
 var defaultStartPoint = StartPoint{Map: "new_1-1", X: 53, Y: 111}
 
+// StartItem is one starting-inventory row: conf/char_athena.conf's
+// `start_items: <id>,<amount>,<position>` triple. Position is the EQP_* mask
+// the row is created equipped with, 0 for a loose item.
+type StartItem struct {
+	ItemID uint32
+	Amount uint16
+	Equip  uint32
+}
+
 // Characters is the character repository the role needs.
 type Characters interface {
 	ListByAccount(ctx context.Context, accountID uint32) ([]persistence.Character, error)
@@ -56,6 +65,13 @@ type Characters interface {
 // Accounts reads the account row a deletion key is checked against.
 type Accounts interface {
 	ByID(ctx context.Context, accountID uint32) (persistence.Account, error)
+}
+
+// Inventory seeds a new character's starting items, which rAthena's char
+// server inserts right after the character row (src/char/char.cpp:1518).
+// persistence.Items satisfies it.
+type Inventory interface {
+	InsertInventory(ctx context.Context, charID uint32, it persistence.Item) (uint32, error)
 }
 
 // The delete-key modes, from the fork's char.hpp. rAthena's char_del_option
@@ -85,6 +101,13 @@ type Server struct {
 	// Start is where a new character is created. An empty map means
 	// defaultStartPoint.
 	Start StartPoint
+	// StartItems are the rows a new character's inventory begins with:
+	// char_athena.conf's start_items, an item id, a count and the EQP_* mask
+	// it is created equipped with. Nil writes nothing.
+	StartItems []StartItem
+	// Inventory writes them. Nil skips the seed, which keeps a test that
+	// does not care about the kit from needing a repository.
+	Inventory Inventory
 	// Context bounds the work done for one client.
 	Context context.Context
 	// Log receives the server's own events.
@@ -354,6 +377,9 @@ func (s *Server) handleMake(sess *gonet.Session, st *state, f protocol.Frame) er
 		return err
 	}
 	ch.CharID = charID
+	if err := s.seedStartItems(ctx, charID); err != nil {
+		return err
+	}
 
 	pkt, err := protocol.HCAcceptMakeChar{Character: characterInfo(ch)}.Encode()
 	if err != nil {
@@ -361,6 +387,23 @@ func (s *Server) handleMake(sess *gonet.Session, st *state, f protocol.Frame) er
 	}
 	s.log().Info("character created", "account", st.accountID, "char", charID, "name", mk.Name)
 	return sess.Send(pkt)
+}
+
+// seedStartItems inserts the configured kit, the way char_make_new_char does
+// right after the character row (src/char/char.cpp:1518): one inventory row per
+// triple, identified, with the equip mask the config names.
+func (s *Server) seedStartItems(ctx context.Context, charID uint32) error {
+	if s.Inventory == nil {
+		return nil
+	}
+	for _, it := range s.StartItems {
+		if _, err := s.Inventory.InsertInventory(ctx, charID, persistence.Item{
+			NameID: it.ItemID, Amount: it.Amount, Equip: it.Equip, Identify: 1,
+		}); err != nil {
+			return fmt.Errorf("char: seed start item %d: %w", it.ItemID, err)
+		}
+	}
+	return nil
 }
 
 // handleDelete schedules a character for deletion. The client proves the

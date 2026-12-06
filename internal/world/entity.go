@@ -90,8 +90,15 @@ type entity struct {
 	taken  bool
 
 	// stats is the combat matrix. Its values are what the pre-renewal
-	// formulas read, filled from the character row or mob_db.yml once.
+	// formulas read, filled from the character row or mob_db.yml and
+	// recomputed when an equipped item changes.
 	stats stats
+	// inv is a player's inventory rows, in the slot order the client uses.
+	// The shard keeps them so an equip or a use updates the matrix without a
+	// database read; every change is written through the repository first.
+	inv []persistence.Item
+	// loadout is the equipped subset folded into status contributions.
+	loadout loadout
 	// char is the stored character row of a player. The shard keeps it so a
 	// save merges live HP and experience into the same row, and so the map
 	// role never re-reads it mid-session.
@@ -101,6 +108,7 @@ type entity struct {
 	fighting bool
 	// hp is current HP; dead marks HP that reached 0 and has been reported.
 	hp   int32
+	sp   int32
 	dead bool
 	// atkDelay is status_data.amotion: the attack animation length, which
 	// gates the next attack; atkReady is when the next one may start (the
@@ -142,6 +150,9 @@ type stats struct {
 	// dmotion is status_data.dmotion: how long the flinch lasts, which the
 	// damage packet carries as dmgSpeed (clif_damage, battle.cpp:5401).
 	dmotion int32
+	// amotion is the attack animation length; attackDelayOf floors it and
+	// the ZC_STATUS block reports it as ASPD.
+	amotion int32
 	// player selects the player branch of the vitality-defence roll
 	// (battle.cpp:4805 vs :4827) and the player half of status_calc_misc.
 	player bool

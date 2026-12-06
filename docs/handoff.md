@@ -24,7 +24,7 @@
 | **M4** | Map role core: `:5121`, `CZ_ENTER` → `ZC_ACCEPT_ENTER`, init burst, movement | ✅ | `internal/world`; `go test ./internal/world`; `go run ./cmd/e2e -map 127.0.0.1:5121 …` enters the character's stored map, sends the status burst and the stand entry, and walks |
 | **M5** | World: entities, AOI, 50 Hz tick, spawns, drops, pickup | ✅ | `internal/world`; `go test -race ./internal/world` (AOI edge, deterministic tick, spawn parse with file:line rejections, two real TCP clients seeing and walking each other, drop + pickup); e2e prints the mob in the area burst |
 | **M6** | Combat: pre-renewal melee, damage, death/respawn, exp | ✅ | `internal/world/combat.go` + `attack.go`, `combat_test.go` + `fight_test.go`; `go test -race ./...`; e2e fights a Poring and prints the damage, the drop and the exp: `combat: you->mob hit …`, `combat: Poring died at swing …`, `combat: drop item 909 x1`, `combat: base exp total 2`. A level-1 Novice walks in with DEX 1 and batk 1, so a swing is 2 and the 40 HP lasts about five of a Poring's 7..9 (a mob has no `batk`); the seeded level-20 row kills in one swing for 50. |
-| **M7** | Inventory + equipment: containers, itemdb effects, zeny | 📋 | not started |
+| **M7** | Inventory + equipment: containers, itemdb effects, zeny | ✅ | `internal/world/equip.go`; `internal/protocol` gained `CZ_USE_ITEM` 0x0439, `CZ_REQ_WEAR_EQUIP_V5` 0x0998, `CZ_REQ_TAKEOFF_EQUIP` 0x00AB and their three acks, plus `ZC_STATUS` 0x00BD; `go test -race ./...`; e2e prints `unequip: Knife index 2 flag 0 (0 = ok)`, the bare-hand status `atk 2..2 … aspd 498`, `equip: Knife index 2 location 0x2 result 0 (0 = ok)`, the armed status `atk 19..19 … aspd 647`, `inventory: atk 2 -> 19 with the Knife` and `heal: use item 501 amount 9 result 1` / `heal: HP 34 -> 40 (+6)`. The start kit is `char.start_items` (`1201,1,2:2301,1,16`), seeded by the char role on creation. |
 | **M8** | NPC script subset: compiler, dialog packets, kafra, warps | 📋 | not started |
 | **M9** | Shard redirect + zone directory, cross-shard handoff | 🟡 partial | `internal/zone` resolves map → endpoint and the char role uses it; nothing moves a client *between* shards |
 | **M10** | Hardening + cloud: OTel spans, loadgen, k8s manifests, security pass | 📋 | Prometheus `/metrics` and the OTel setup exist; the rest is not started |
@@ -126,11 +126,39 @@ go run ./cmd/e2e -map 127.0.0.1:5121 …
 
 `prt_fild08` is 400x400 with 140 mobs, so a single 29x29 view usually holds
 nothing; `area: 0 units in view` is the normal answer there, and the e2e
-prints the count for that reason. M6's e2e sweeps the field in 20-cell legs
-until a mob is in view, walks beside it, and fights; a level-1 Novice dies to a
-Poring (40 HP against its 7..9, because VIT 1 gives no vitality defence and a
-mob has no `batk`), so the fight step also exercises death and `CZ_RESTART`. To
-watch the kill land on the first swing, give the test character a mid-game row:
+prints the count for that reason. The e2e then sweeps a time-bounded spiral of
+sample cells until a Poring is in view, walks beside it, and fights. A level-1
+Novice in the start kit swings for 19 against the Poring's 50 HP (three hits)
+while the Poring answers for 6..9, and that answer is the damage the potion leg
+then heals.
+
+M7's expected tail on the compose stack (`compose.yml` starts the character on
+`prt_fild08` at 200,200 with the start kit plus a Red Potion stack):
+
+```
+status: atk 19..19 def 2 hit 2 flee 2 cri 1 aspd 647
+area: mob Poring (#...) at ...,...
+combat: you->mob hit 19 (sum 19)
+combat: mob->you hit 6 (sum 19)
+combat: your HP 34
+combat: Poring died at swing 4 (57 damage dealt)
+combat: drop item 909 x1
+unequip: Knife index 2 flag 0 (0 = ok, clif.cpp:4343 inverts it)
+status: atk 2..2 def 2 hit 2 flee 2 cri 1 aspd 498
+equip: Knife index 2 location 0x2 result 0 (0 = ok)
+status: atk 19..19 def 2 hit 2 flee 2 cri 1 aspd 647
+inventory: atk 2 -> 19 with the Knife
+heal: use item 501 amount 9 result 1
+heal: HP 34 -> 40 (+6)
+```
+
+Every run needs a fresh account (the e2e creates `E2EHero` only on an empty
+account) and a restarted shard (mob HP lives in the shard, not the database).
+See the reset recipe in the M7 notes: delete the account's `inventory` rows and
+`char` row, delete the `login` row, re-insert it, then
+`docker compose restart goathena`.
+
+To watch the kill land on the first swing, give the test character a mid-game row:
 
 ```sh
 docker compose exec -T mariadb mariadb -ugoathena -pgoathena ragnarok -e \
@@ -304,8 +332,11 @@ channel variant) fields.
   exp (`clif.cpp:3744`); `ZC_LONGPAR_CHANGE` truncates it. The struct has no
   length field at `PACKETVER_MAIN_NUM >= 20170906`, so the opcode is a fixed
   12 bytes in `lengths_out.go`. `SP_BASEEXP`/`SP_JOBEXP` carry the stored
-  totals; `SP_NEXTBASEEXP`/`SP_NEXTJOBEXP` need `job_exp.yml`, which no role
-  loads yet, so they are M7's.
+  totals. **M7 corrected this**: `SP_NEXTBASEEXP`/`SP_NEXTJOBEXP` now ride
+  `ZC_LONGLONGPAR_CHANGE` too, from `job_exp.yml` via `data.ExpTable`
+  (`BaseToNextLevel`/`JobToNextLevel`, `pc.cpp`'s `pc_nextbaseexp`). The tables
+  are keyed by level and every claiming row is read, because Novice's JobExp
+  lives in a later row than its BaseExp (`db/pre-re/job_exp.yml:564` vs `:88`).
 - **The six attributes and the weight pair ride `ZC_COUPLESTATUS` (0x0141)**,
   14 bytes: opcode, `statusType` u32, `defaultStatus` i32, `plusStatus` i32
   (`PACKET_ZC_COUPLESTATUS`, `src/map/packets_struct.hpp:390`). Without it the
@@ -313,18 +344,21 @@ channel variant) fields.
   sees the `ZC_PAR_CHANGE` bare values. The map role sends one per attribute
   (`SP_STR` 13 .. `SP_LUK` 18) with the stored value as `defaultStatus` and 0
   as `plusStatus`, then `SP_WEIGHT` (24) and `SP_MAXWEIGHT` (25).
-  `SP_WEIGHT` is the inventory sum (`status.cpp:3665`); `SP_MAXWEIGHT` is **0**
-  until M7 loads `job_stats.yml` — the fork computes it as the job's
-  `MaxWeight` base plus `STR × 300` (`src/map/status.cpp:3663`), and only the
-  second half exists here.
-- **`ZC_STATUS` (0x00BD) is deferred to M7.** `clif_initialstatus`
+  `SP_WEIGHT` is the inventory sum (`status.cpp:3665`); `SP_MAXWEIGHT` is the
+  job's `MaxWeight` base plus `STR × 300` (`src/map/status.cpp:3663`), with
+  `job_stats.yml`'s 20000 default when a row omits it (`pc.cpp:13962`).
+  **M7 corrected this**: the base used to be 0.
+- **`ZC_STATUS` (0x00BD) is sent as of M7**, before the couple-status burst,
+  and the burst stays: `clif_initialstatus` sends one and then the per-stat
+  updates, so both are on the wire. `clif_initialstatus`
   (`src/map/clif.cpp:4125`) sends it first, with the six stats, the standard
   cost of one point each, atk/matk/def/mdef, HIT/FLEE/CRIT and ASPD. Every one
   of those beyond the stored stats is a derived formula (`pc_need_status_point`,
   `pc_leftside_atk`, …) that needs the stat tables, so v1 sends the
-  `ZC_COUPLESTATUS` burst instead and leaves the panel's derived column at
-  zero until M7. The plan's M4 line asks for the full init burst; this is the
-  recorded gap.
+  `ZC_COUPLESTATUS` burst instead. **M7 closed this**: the map role also sends
+  the 44-byte `ZC_STATUS` with the derived column filled from the pre-renewal
+  `pc_leftside_*`/`pc_rightside_*` macros (`src/map/pc.hpp:1260-1280`), so the
+  burst is now `1 + 8 + 9 + 1 + 4` packets.
 - **The char role sends `last_map`, not `save_map`** (`src/char/char_clif.cpp:907`
   sends `last_point`), because the map role places the character on
   `last_point` too (`pc_authok`). Sending the save point while the map server
@@ -527,15 +561,20 @@ channel variant) fields.
 - **The weapon roll is `rnd(atkmin, atkmax) + batk`** (`src/map/battle.cpp:2515`,
   `:2625`). With no equipment a player's `atkmin = atkmax = DEX` (`:2569`) and
   `batk = STR + (STR/10)² + DEX/5 + LUK/5` (`src/map/status.cpp:2479`, the
-  `BL_PC` arm of `status_base_atk`'s pre-re switch). M7's equipment fills the
-  weapon half.
+  `BL_PC` arm of `status_base_atk`'s pre-re switch). **M7 fills the weapon half**
+  with the equipped row's `Attack`: `atkMin = atkMax = DEX + weapon.Attack`,
+  which is this tree's own choice — the fork's pre-re PC branch
+  (`battle.cpp:2545-2557`) leaves atkmin at DEX and atkmax at the weapon's
+  attack with no STR term.
 - **Attack speed is `amotion`, and a player's is the fist's 500 ms minus
   `aspd_base*(4*AGI+DEX)/1000`** (`src/map/status.cpp:2404`, the `#ifndef
   RENEWAL_ASPD` branch; the fist base comes from `job_aspd.yml`). A mob's is
   `max(AttackDelay, AttackMotion)` (`src/map/mob.cpp:5441`, `:5617`), so a
   Poring's cadence is its 1872 ms AttackDelay, not its 672 ms motion. The
   shard gates the next attack on that value (`ud->attackabletime`,
-  `src/map/unit.cpp:3005`).
+  `src/map/unit.cpp:3005`). **M7 wires the player's real value**: the equipped
+  weapon's `job_aspd.yml` base replaces the fist's 500 (`baseASPD`), and
+  `ZC_STATUS`'s ASPD field is `2000 - amotion`.
 - **Damage and death ride the existing packets.** `ZC_NOTIFY_ACT` 0x08C8
   carries the hit (type 0 damage, 10 critical, damage 0 for a miss), and
   `clif_damage` sends it with AREA, so both clients in the square see it. A
@@ -549,8 +588,10 @@ channel variant) fields.
   `apply_rate2(base_exp, 1, 1)` = `base_exp`. It arrives on
   `ZC_LONGLONGPAR_CHANGE` (`SP_BASEEXP` 1 / `SP_JOBEXP` 2). Party split,
   `SC_RICHMANKIM`, the first-attacker bonus and `RENEWAL_EXP`'s level penalty
-  are not applied. **No level-up**: it needs `job_exp.yml`'s curve and
-  `job_stats.yml`'s HP, neither of which the map role loads — M7's.
+  are not applied. **No level-up**: `job_exp.yml`'s next-level curve is loaded
+  and sent as `SP_NEXTBASEEXP`/`SP_NEXTJOBEXP`, but crossing it does not raise
+  the level yet — that is `pc_gainexp`'s reset block and a `job_stats.yml` HP
+  re-read, which M8 takes with the script compiler.
 - **A dead player stays dead until `CZ_RESTART` (0x00B2) type 0.**
   `clif_parse_Restart` (`src/map/clif.cpp:11859`) calls `pc_respawn`
   (`src/map/pc.cpp:9722`), which stands the character, restores its HP and
@@ -628,14 +669,14 @@ no birthdate at all. The tests cover both modes
 
 | Item | Priority | Notes |
 |---|---|---|
-| Inventory + equipment (M7) | High | Next in plan order. M6 leaves three hooks for it: a player's weapon ATK and DEF are 0 in `playerStats`, the size-fix table and `job_stats.yml`'s max weight are unread, and `ZC_STATUS` (0x00BD) still wants the derived HIT/FLEE/CRIT/ASPD column. |
+| Inventory + equipment leftovers (M7 closed) | Medium | Done: equip/unequip, `CZ_USE_ITEM` with `itemheal`, real weapon ATK, armour DEF1, `job_stats.yml` max weight, `job_exp.yml` next-level values and the full `ZC_STATUS`. Open: no full-list packets (`ZC_ITEMLIST_NORMAL`/`ZC_EQUIPMENT`), so inventory and equipment state lives server-side only; `Item.Script` implements `itemheal` alone (`data.ParseHeal`) — every other usable effect waits for M8's script compiler and is marked `ponytail:` in `internal/data/data.go`; no zeny (`SP_ZENY`) movement; no weight limit on pickup (`pc_additem`'s `MAX_WEIGHT` refusal). |
 | Combat leftovers | Medium | Deliberately not ported (see §4 "Combat"): chase, the element table, size modifiers, card/race/refine bonuses, the mobbed agi/vit penalties, party exp split, level-up, the death penalty, and a cross-map respawn (needs M9). |
-| Level-up on exp gain | Medium | `grantExp` adds to `BaseExp`/`JobExp` and saves, but never levels: that needs `job_exp.yml`'s next-level curve and `job_stats.yml`'s HP/SP, neither loaded by the map role. |
+| Level-up on exp gain | Medium | `grantExp` adds to `BaseExp`/`JobExp` and saves, and `job_exp.yml`'s curve is loaded (`SP_NEXTBASEEXP`/`SP_NEXTJOBEXP` are on the wire), but crossing the threshold does not raise the level: that needs `pc_gainexp`'s reset block and `job_stats.yml`'s HP/SP re-read. |
 | NPC script subset (M8) | Medium | The plan's v1 script subset is deliberately strict: `mes/next/select/input/close/warp`. The fork's `script.cpp` is ~29k LOC; the v1 subset must not grow into it. |
 | Cross-shard redirect (M9) | Medium | `internal/zone` resolves map → endpoint and the char role uses it. The client-facing redirect and the session re-handoff are not wired. |
 | `CA_LOGIN_PCBANG` / `CA_LOGIN_CHANNEL` | Medium | Both are in the opcode table (`0x0277`, `0x02B0`) but the login role does not handle them. Their bodies are the `CA_LOGIN` shape plus `ip[16]`/`mac[13]` (and `is_gravity` for the channel variant), so the clear-text path can be extended to cover them. |
 | The delete trio | Medium | rAthena's char-delete is a three-packet exchange (`0x0827` → `0x0829` → `0x082B`) *and* a single-shot `CH_DELETE_CHAR` (`0x01FB`). The char role implements only the single-shot path; the trio is not handled. |
-| Character start items | Medium | rAthena inserts the job's start items into `inventory` on creation (`src/char/char.cpp:1518`). `internal/char` creates the row without them, so a new character starts empty-handed. |
+| Character start items | ✅ | `char.start_items` (`1201,1,2:2301,1,16`, the fork's `char_athena.conf:125` pair) is seeded by `internal/char` on creation (`src/char/char.cpp:1518`), with the equip mask applied so the weapon is worn on entry. |
 | `HC_ACK_CHARINFO_PER_PAGE` (`0x099D`) | Medium | The paged character list (`CH_CHARLIST_REQ` → `0x099D`) is not implemented; the char role answers with the full `HC_ACCEPT_ENTER` list only. |
 | `char_del_option` is not configurable | Low | The char role honours `Server.DeleteOption`, but nothing sets it from the configuration; the fork's `char_athena.conf` value (2, the birthdate) is the default. |
 | `HC_NOTIFY_ACCESSIBLE_MAPNAME` | Low | rAthena lets the player pick a map when the character's own map has no server (`src/char/char_clif.cpp:1093`). The char role refuses instead. |

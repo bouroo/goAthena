@@ -226,6 +226,40 @@ func enterMap(conn net.Conn, mapAddr string, aid, loginID1 uint32, sex uint8, ch
 	return enterWalk(mapAddr, aid, charID, loginID1, sex, name)
 }
 
+// initialStatus is the ZC_STATUS the enter burst carries, kept so the equip
+// step can prove the attack value moved.
+var initialStatus statusView
+
+// statusView is the part of ZC_STATUS the e2e reads: the six stored stats and
+// the derived block (src/map/packets.hpp:909-939).
+type statusView struct {
+	attack   int16
+	refining int16
+	itemDef  int16
+	plusDef  int16
+	hit      int16
+	flee     int16
+	crit     int16
+	aspd     int16
+}
+
+// decodeStatus reads a ZC_STATUS body: point@0, six (value, need) pairs at 2,
+// fourteen int16 from 14.
+func decodeStatus(body []byte) statusView {
+	derived := func(i int) int16 {
+		return int16(binary.LittleEndian.Uint16(body[14+2*i:])) //nolint:gosec // signed by design
+	}
+	return statusView{
+		attack: derived(0), refining: derived(1), itemDef: derived(4), plusDef: derived(5),
+		hit: derived(8), flee: derived(9), crit: derived(11), aspd: derived(12),
+	}
+}
+
+func (s statusView) String() string {
+	return fmt.Sprintf("status: atk %d..%d def %d hit %d flee %d cri %d aspd %d",
+		s.attack, s.attack+s.refining, s.itemDef+s.plusDef, s.hit, s.flee, s.crit, s.aspd)
+}
+
 // enterWalk enters the map, reads the accept reply, the status burst and the
 // stand entry, then walks one cell east.
 //
@@ -263,18 +297,22 @@ func enterWalk(mapAddr string, aid, charID, authCode uint32, sex uint8, name str
 	dir := body[6] & 0x0f
 	fmt.Printf("map enter: %s at %d,%d dir %d\n", name, x, y, dir)
 
-	// sendStatus's burst: 8 ZC_COUPLESTATUS, 9 ZC_PAR_CHANGE, 1
-	// ZC_LONGPAR_CHANGE and 2 ZC_LONGLONGPAR_CHANGE.
-	const burst = 8 + 9 + 1 + 2
-	for range burst {
-		opcode, body, err = readMapPacket(conn) //nolint:staticcheck // the last body is read, not used
+	// sendStatus's burst: 1 ZC_STATUS, 8 ZC_COUPLESTATUS, 9 ZC_PAR_CHANGE, 1
+	// ZC_LONGPAR_CHANGE and 4 ZC_LONGLONGPAR_CHANGE.
+	const burst = 1 + 8 + 9 + 1 + 4
+	for i := range burst {
+		opcode, body, err = readMapPacket(conn)
 		if err != nil {
 			return fmt.Errorf("map packet: %w", err)
 		}
-		if opcode != 0x0141 && opcode != 0x00B0 && opcode != 0x00B1 && opcode != 0x0ACB {
-			return fmt.Errorf("status burst: unexpected opcode 0x%04X", opcode)
+		switch opcode {
+		case 0x00BD:
+			initialStatus = decodeStatus(body)
+			fmt.Printf("%s\n", initialStatus)
+		case 0x0141, 0x00B0, 0x00B1, 0x0ACB:
+		default:
+			return fmt.Errorf("status burst: packet %d has unexpected opcode 0x%04X", i, opcode)
 		}
-		_ = body
 	}
 	fmt.Printf("status burst: %d packets\n", burst)
 
@@ -309,14 +347,133 @@ func enterWalk(mapAddr string, aid, charID, authCode uint32, sex uint8, name str
 	}
 	if mob.id == 0 {
 		fmt.Println("combat: no mob found within the search radius, skipping the attack step")
-		return nil
+		return inventLeg(conn, 0)
 	}
 	// A bare hand reaches one cell and v1 does not path toward a target
 	// (a mob chases, a player rather walks). Stand beside it first.
 	if _, mob, err = chase(conn, cell2{x: x, y: y}, mob); err != nil {
 		return err
 	}
-	return attackLoop(conn, aid, mob)
+	hp, err := attackLoop(conn, aid, mob)
+	if err != nil {
+		return err
+	}
+	return inventLeg(conn, hp)
+}
+
+// inventLeg is M7's evidence path. The kit is char.start_items, whose rows the
+// char role writes on creation with the configured equip mask already set, so
+// the character enters wearing the start Knife (conf/char_athena.conf:125's
+// `1201,1,2` auto-equips it, and src/char/char.cpp:1518 inserts the row as-is).
+// The leg therefore takes the weapon off first, which is the only way to see
+// the bare-hand value on a fresh character, then equips it again and compares
+// the two status windows.
+//
+// Slot order is config order: the Knife is server slot 0 (client index 2) and
+// the Red Potion stack the demo stack adds is slot 2 (client index 4).
+//
+//nolint:gocyclo // a linear script: unequip, equip, read two status windows
+func inventLeg(conn net.Conn, hp int32) error {
+	// CZ_REQ_TAKEOFF_EQUIP is 4 bytes: opcode, index u16.
+	takeoff := make([]byte, 2)
+	binary.LittleEndian.PutUint16(takeoff, 2) // client index of the Knife
+	if err := writeFrame(conn, 0x00AB, takeoff); err != nil {
+		return fmt.Errorf("unequip: %w", err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return err
+	}
+	var bare statusView
+	for {
+		opcode, body, err := readMapPacket(conn)
+		if err != nil {
+			return fmt.Errorf("unequip reply: %w (no start kit? see char.start_items)", err)
+		}
+		switch opcode {
+		case 0x099A:
+			flag := body[6]
+			fmt.Printf("unequip: Knife index %d flag %d (0 = ok, clif.cpp:4343 inverts it)\n",
+				binary.LittleEndian.Uint16(body), flag)
+			if flag != 0 {
+				return fmt.Errorf("unequip refused with flag %d", flag)
+			}
+		case 0x00BD:
+			bare = decodeStatus(body)
+			fmt.Printf("%s\n", bare)
+			goto equipKnife
+		}
+	}
+equipKnife:
+	// CZ_REQ_WEAR_EQUIP_V5: opcode, index u16, position u32.
+	wear := make([]byte, 6)
+	binary.LittleEndian.PutUint16(wear, 2)     // client index of the Knife
+	binary.LittleEndian.PutUint32(wear[2:], 2) // EQP_HAND_R
+	if err := writeFrame(conn, 0x0998, wear); err != nil {
+		return fmt.Errorf("equip: %w", err)
+	}
+	for {
+		opcode, body, err := readMapPacket(conn)
+		if err != nil {
+			return fmt.Errorf("equip reply: %w", err)
+		}
+		switch opcode {
+		case 0x0999:
+			result := body[8]
+			loc := binary.LittleEndian.Uint32(body[2:])
+			fmt.Printf("equip: Knife index %d location 0x%X result %d (0 = ok)\n",
+				binary.LittleEndian.Uint16(body), loc, result)
+			if result != 0 {
+				return fmt.Errorf("equip refused with result %d", result)
+			}
+		case 0x00BD:
+			view := decodeStatus(body)
+			fmt.Printf("%s\n", view)
+			if view.attack <= bare.attack {
+				return fmt.Errorf("equip did not raise atk: %d bare, %d armed", bare.attack, view.attack)
+			}
+			fmt.Printf("inventory: atk %d -> %d with the Knife\n", bare.attack, view.attack)
+			if hp <= 0 {
+				fmt.Println("heal: no damage taken this run, skipping the potion")
+				return nil
+			}
+			return usePotion(conn, hp)
+		}
+	}
+}
+
+// usePotion is CZ_USE_ITEM at the potion's client slot, then the heal's status
+// updates: ZC_USE_ITEM_ACK, the new SP_HP, and the weight.
+func usePotion(conn net.Conn, hp int32) error {
+	use := make([]byte, 6)
+	binary.LittleEndian.PutUint16(use, 4) // client index of the seeded Red Potion
+	if err := writeFrame(conn, 0x0439, use); err != nil {
+		return fmt.Errorf("use item: %w", err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return err
+	}
+	for {
+		opcode, body, err := readMapPacket(conn)
+		if err != nil {
+			return fmt.Errorf("use item reply: %w", err)
+		}
+		switch opcode {
+		case 0x01C8:
+			fmt.Printf("heal: use item %d amount %d result %d\n",
+				binary.LittleEndian.Uint32(body[2:]),
+				binary.LittleEndian.Uint16(body[10:]), body[12])
+		case 0x00B0:
+			variable := binary.LittleEndian.Uint16(body)
+			value := int32(binary.LittleEndian.Uint32(body[2:])) //nolint:gosec // signed by design
+			switch variable {
+			case 5:
+				fmt.Printf("heal: HP %d -> %d (%+d)\n", hp, value, value-hp)
+				return nil
+			case 7, 24, 25:
+				fmt.Printf("heal: status %d = %d\n", variable, value)
+			}
+		}
+	}
 }
 
 // nearestMob picks the closest mob an area burst announced, so the walk is as
@@ -325,7 +482,7 @@ func nearestMob(units []unit, x, y uint16) (unit, bool) {
 	best := unit{}
 	bestD := int(^uint(0) >> 1)
 	for _, u := range units {
-		if u.kind != "mob" {
+		if !fightable(u) {
 			continue
 		}
 		d := maxAxis(int(u.x)-int(x), int(u.y)-int(y))
@@ -334,6 +491,14 @@ func nearestMob(units []unit, x, y uint16) (unit, bool) {
 		}
 	}
 	return best, bestD != int(^uint(0)>>1)
+}
+
+// fightable reports whether a mob is one a level-1 Novice can kill: a Poring
+// has 50 HP against the start Knife's 19 a swing, so it dies in three, while a
+// Pupa's 427 HP outlasts the character's 40. The demo therefore fights the
+// weakest mob the field spawns.
+func fightable(u unit) bool {
+	return u.kind == "mob" && u.name == "Poring"
 }
 
 // cell2 is one map position.
@@ -402,50 +567,88 @@ func reportArea(conn net.Conn) (units []unit) {
 	}
 }
 
-// seekMob sweeps the map in a serpentine of short legs until a mob enters view.
+// seekMob sweeps the map until a mob enters view: a time-bounded spiral of
+// sample cells around the entry point, each approached in legs the shard
+// accepts.
+//
 // A field map spreads its mobs over 400x400, so a spawn-free view is normal
-// there: with the fork's 140 mobs on prt_fild08 a 29x29 view holds one about
-// half the time. The sweep starts at the character's own cell and is bounded to
-// the map's edges.
+// there. With the fork's 140 mobs on prt_fild08 a 29x29 view holds one about
+// half the time, so a handful of samples almost always finds one. Legs are
+// capped at maxLeg (well inside the shard's 32-cell plan limit) and the whole
+// sweep at seekBudget, so a mobless map costs seconds, not minutes.
+//
+//nolint:gocyclo // a nested sweep; the branches are the ring geometry
 func seekMob(conn net.Conn, x, y uint16) (unit, error) {
-	const leg = 20
-	startX, startY := int(x), int(y)
-	for row := 0; row < 12; row++ {
-		ty := startY + row*leg
-		if row%2 == 1 {
-			ty = startY - row*leg
+	const (
+		step    = 14
+		west    = 6
+		east    = 394
+		north   = 6
+		south   = 394
+		maxLeg  = 16
+		maxRing = 8
+	)
+	deadline := time.Now().Add(seekBudget)
+	start := cell2{x: x, y: y}
+	pos := start
+	ring := func(dx, dy int) cell2 {
+		tx := min(max(int(start.x)+dx*step, west), east)
+		ty := min(max(int(start.y)+dy*step, north), south)
+		return cell2{x: uint16(tx), y: uint16(ty)} //nolint:gosec // clamped above
+	}
+	for r := 1; r <= maxRing && time.Now().Before(deadline); r++ {
+		var targets []cell2
+		for d := -r; d <= r; d++ {
+			targets = append(targets, ring(d, -r), ring(d, r))
+			if d > -r && d < r {
+				targets = append(targets, ring(-r, d), ring(r, d))
+			}
 		}
-		if ty < 5 || ty > 395 {
-			continue
-		}
-		for col := 0; col < 12; col++ {
-			tx := startX + col*leg
-			if row%2 == 1 {
-				tx = startX - col*leg
+		for _, target := range targets {
+			if !time.Now().Before(deadline) {
+				break
 			}
-			if tx < 5 {
-				tx = 5
-			}
-			if tx > 395 {
-				tx = 395
-			}
-			if tx == startX && ty == startY {
-				continue
-			}
-			dest, mob, err := walkAndWatch(conn, uint16(tx), uint16(ty)) //nolint:gosec // clamped above
-			if err != nil {
-				return unit{}, err
-			}
-			if mob.id != 0 {
-				return mob, nil
-			}
-			if dest.x == 0 {
-				fmt.Printf("seek: %d,%d refused\n", tx, ty)
-				continue
+			// At most two legs per sample: one to get within reach of it,
+			// one to finish.
+			for leg := 0; leg < 2; leg++ {
+				tx, ty := approach(pos, target, maxLeg)
+				if tx == pos.x && ty == pos.y {
+					break
+				}
+				dest, mob, err := walkAndWatch(conn, tx, ty)
+				if err != nil {
+					return unit{}, err
+				}
+				if mob.id != 0 {
+					return mob, nil
+				}
+				if dest.x == 0 || (dest.x == pos.x && dest.y == pos.y) {
+					break
+				}
+				pos = dest
+				if pos.x == target.x && pos.y == target.y {
+					break
+				}
 			}
 		}
 	}
 	return unit{}, nil
+}
+
+// seekBudget bounds the mob hunt, so a map with nothing to fight falls through
+// to the item leg in seconds.
+const seekBudget = 90 * time.Second
+
+// approach is the cell one leg from pos toward target: the target when it is
+// within maxLeg cells, else maxLeg cells along the same line.
+func approach(pos, target cell2, maxLeg int) (uint16, uint16) {
+	dx, dy := int(target.x)-int(pos.x), int(target.y)-int(pos.y)
+	span := maxAxis(dx, dy)
+	if span <= maxLeg {
+		return target.x, target.y
+	}
+	return uint16(int(pos.x) + dx*maxLeg/span), //nolint:gosec // within the map
+		uint16(int(pos.y) + dy*maxLeg/span) //nolint:gosec // same
 }
 
 // chase walks toward a mob until one of the four cells beside it is in reach.
@@ -514,8 +717,11 @@ func walkAndWatch(conn net.Conn, x, y uint16) (cell2, unit, error) {
 		return cell2{}, unit{}, fmt.Errorf("seek walk: %w", err)
 	}
 	prev := readTimeout
-	readTimeout = 600 * time.Millisecond
+	// A refused request answers nothing, so the silence window is the whole
+	// cost of a blocked leg: 300 ms keeps a long sweep affordable.
+	readTimeout = 300 * time.Millisecond
 	defer func() { readTimeout = prev }()
+	defer func() { _ = conn.SetReadDeadline(time.Now().Add(prev)) }()
 
 	var (
 		dest cell2
@@ -542,15 +748,22 @@ func walkAndWatch(conn net.Conn, x, y uint16) (cell2, unit, error) {
 			cells := maxAxis(int(tx)-int(fx), int(ty)-int(fy))
 			readTimeout = time.Duration(cells*160+700) * time.Millisecond
 		case 0x09FF:
-			if len(body) >= 104 && body[0] == 5 && mob.id == 0 {
-				mob = mobFrom(body)
-				if dest.x != 0 {
-					return dest, mob, nil
+			if len(body) >= 104 && mob.id == 0 {
+				if u := mobFrom(body); fightable(u) {
+					fmt.Printf("area: mob %s (#%d) at %d,%d\n", u.name, u.id, u.x, u.y)
+					mob = u
+					if dest.x != 0 {
+						return dest, mob, nil
+					}
 				}
 			}
 		}
 	}
 }
+
+// playerMaxHP is a level-1 Novice's HP, the value job_stats.yml gives Novice
+// (db/pre-re/job_stats.yml, the BaseHP row) and the character row starts with.
+const playerMaxHP int32 = 40
 
 // mobFrom decodes a mob's stand entry.
 func mobFrom(body []byte) unit {
@@ -577,38 +790,52 @@ func maxAxis(dx, dy int) int {
 }
 
 // attackLoop is the M6 evidence path: swing until the mob dies, printing every
-// damage packet, both sides' HP, the experience the server granted and the items
-// it dropped.
+// damage packet, the experience the server granted and the items it dropped. It
+// also returns the player's HP at the first swing that hurt it, which is the
+// potion leg's "below max HP" precondition.
 //
-// A v1 character is a level-1 Novice: 40 HP, one point per stat, no equipment,
-// so it deals 2 a hit (DEX 1 plus batk 1) on an 80% hit rate and needs 25 hits
-// for a Poring's 50 HP, while the Poring's 7..9 (Attack..Attack2 with NO batk)
-// ends the 40 HP in five. The mob's HP persists across the player's death, so
-// the loop dies, sends CZ_RESTART, and goes back in — which is also the live
-// proof of the death and respawn path.
+// A v1 character enters with the start kit equipped: the Knife makes it 19 a
+// swing against a Poring's 50 HP, so the fight is three hits. The Poring answers
+// at its own 672ms cadence for 6..9, which is the damage the potion then heals.
 //
 //nolint:gocyclo // one case per packet the fight produces
-func attackLoop(conn net.Conn, aid uint32, mob unit) error {
+func attackLoop(conn net.Conn, aid uint32, mob unit) (int32, error) {
 	fmt.Printf("combat: target %s (#%d) at %d,%d\n", mob.name, mob.id, mob.x, mob.y)
 	defer func() { _ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond)) }()
 
 	dead := false
 	deaths := 0
 	var totalDamage int32
-	for swing := 1; swing <= 200 && !dead; swing++ {
+	// hurt is the first HP the server reported below full while the character
+	// was alive: the potion leg heals from there. A death clears it, since the
+	// respawn restores full HP.
+	var hurt int32
+	hpNow := int32(0)
+	for swing := 1; swing <= 60 && !dead; swing++ {
+		// Attack() drops a request that arrives before atkReady (amotion 647
+		// for the start Knife) without answering, so pace the loop past that
+		// gate: the drain below spends 900ms and this padding covers the rest
+		// of the round trip.
+		if swing > 1 {
+			time.Sleep(120 * time.Millisecond)
+		}
 		// CZ_REQUEST_ACT is 7 bytes on the wire: opcode, targetID u32,
 		// action u8. The body after the opcode is 5 bytes.
 		req := make([]byte, 5)
 		binary.LittleEndian.PutUint32(req, mob.id)
 		req[4] = 0 // DMG_NORMAL
 		if err := writeFrame(conn, 0x088E, req); err != nil {
-			return fmt.Errorf("attack request: %w", err)
+			return 0, fmt.Errorf("attack request: %w", err)
 		}
-		if err := conn.SetReadDeadline(time.Now().Add(1500 * time.Millisecond)); err != nil {
-			return err
+		// Drain this swing's packets with one absolute deadline. It must not
+		// be re-armed per packet: the mob's retaliation chain never goes
+		// quiet, so a refreshing window would never expire. 900ms covers the
+		// Poring's 672ms answer plus the round trip.
+		if err := conn.SetReadDeadline(time.Now().Add(900 * time.Millisecond)); err != nil {
+			return 0, err
 		}
-		// Drain this swing's packets: the damage on the mob, the mob's
-		// answer, the vanish, the drop, the experience.
+		prevTimeout := readTimeout
+		readTimeout = 0
 		playerDead := false
 		for {
 			opcode, body, err := readMapPacket(conn)
@@ -617,7 +844,6 @@ func attackLoop(conn net.Conn, aid uint32, mob unit) error {
 			}
 			switch opcode {
 			case 0x08C8: // ZC_NOTIFY_ACT
-				src := binary.LittleEndian.Uint32(body)
 				dst := binary.LittleEndian.Uint32(body[4:])
 				damage := int32(binary.LittleEndian.Uint32(body[20:])) //nolint:gosec // signed damage
 				kind := "hit"
@@ -635,13 +861,13 @@ func attackLoop(conn net.Conn, aid uint32, mob unit) error {
 					totalDamage += damage
 				}
 				fmt.Printf("combat: %s %s %d (sum %d)\n", who, kind, damage, totalDamage)
-				_ = src
 			case 0x0080: // ZC_NOTIFY_VANISH
-				if binary.LittleEndian.Uint32(body) == mob.id {
+				switch binary.LittleEndian.Uint32(body) {
+				case mob.id:
 					dead = true
 					fmt.Printf("combat: %s died at swing %d (%d damage dealt)\n",
 						mob.name, swing, totalDamage)
-				} else if binary.LittleEndian.Uint32(body) == aid {
+				case aid:
 					playerDead = true
 				}
 			case 0x0ACB: // experience
@@ -661,14 +887,18 @@ func attackLoop(conn net.Conn, aid uint32, mob unit) error {
 					binary.LittleEndian.Uint16(body[11:]))
 			case 0x00B0: // your own HP
 				if binary.LittleEndian.Uint16(body) == 5 {
-					fmt.Printf("combat: your HP %d\n",
-						int32(binary.LittleEndian.Uint32(body[2:]))) //nolint:gosec // signed by design
+					hpNow = int32(binary.LittleEndian.Uint32(body[2:])) //nolint:gosec // signed by design
+					fmt.Printf("combat: your HP %d\n", hpNow)
+					if hpNow > 0 && hpNow < playerMaxHP {
+						hurt = hpNow
+					}
 				}
 			}
 			if dead {
 				break
 			}
 		}
+		readTimeout = prevTimeout
 		if dead {
 			break
 		}
@@ -676,24 +906,26 @@ func attackLoop(conn net.Conn, aid uint32, mob unit) error {
 			deaths++
 			fmt.Printf("combat: you died (death %d); sending CZ_RESTART\n", deaths)
 			if err := restart(conn); err != nil {
-				return err
+				return 0, err
 			}
-			continue
+			hurt = 0
 		}
-		time.Sleep(600 * time.Millisecond)
 	}
 	if !dead {
-		return fmt.Errorf("combat: %s survived 200 swings in %d lives", mob.name, deaths+1)
+		return 0, fmt.Errorf("combat: %s survived 60 swings in %d lives", mob.name, deaths+1)
 	}
 	fmt.Printf("combat: killed %s in %d lives\n", mob.name, deaths+1)
 	// Let the drop and the experience land.
 	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-		return err
+		return 0, err
 	}
+	prevTimeout := readTimeout
+	readTimeout = 0
+	defer func() { readTimeout = prevTimeout }()
 	for {
 		opcode, body, err := readMapPacket(conn)
 		if err != nil {
-			return nil
+			return hurt, nil
 		}
 		switch opcode {
 		case 0x0ADD:
@@ -703,6 +935,13 @@ func attackLoop(conn net.Conn, aid uint32, mob unit) error {
 			if binary.LittleEndian.Uint16(body) == 1 {
 				fmt.Printf("combat: base exp total %d\n",
 					int64(binary.LittleEndian.Uint64(body[2:]))) //nolint:gosec // signed by design
+			}
+		case 0x00B0:
+			if binary.LittleEndian.Uint16(body) == 5 {
+				hpNow = int32(binary.LittleEndian.Uint32(body[2:])) //nolint:gosec // signed by design
+				if hpNow > 0 && hpNow < playerMaxHP {
+					hurt = hpNow
+				}
 			}
 		}
 	}
@@ -824,9 +1063,15 @@ func readCharPacket(conn net.Conn) (uint16, []byte, error) {
 // exchange, and a short one to notice that a burst has ended.
 var readTimeout = 5 * time.Second
 
+// readFull reads a fixed field and arms the next read with readTimeout. A
+// non-positive readTimeout means the caller owns the deadline: a drain loop
+// that re-armed per packet would never end while the peer keeps sending, and a
+// mob's retaliation chain is exactly that.
 func readFull(conn net.Conn, buf []byte) error {
-	if err := conn.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
-		return err
+	if readTimeout > 0 {
+		if err := conn.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
+			return err
+		}
 	}
 	if _, err := io.ReadFull(conn, buf); err != nil {
 		if errors.Is(err, io.EOF) {
@@ -865,6 +1110,9 @@ func readMapPacket(conn net.Conn) (uint16, []byte, error) {
 		// ZC_ITEM_ENTRY and ZC_ITEM_DISAPPEAR, so a third client's drop does
 		// not abort this one.
 		0x009D: 17, 0x00A1: 4,
+		// M7: ZC_STATUS, ZC_USE_ITEM_ACK2, ZC_REQ_WEAR_EQUIP_ACK and
+		// ZC_REQ_TAKEOFF_EQUIP_ACK.
+		0x00BD: 42, 0x01C8: 13, 0x0999: 9, 0x099A: 7,
 	}
 	if n, ok := fixed[opcode]; ok {
 		body := make([]byte, n)

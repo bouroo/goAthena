@@ -56,6 +56,11 @@ char:
   start_map: "prontera"
   start_x: 156
   start_y: 191
+  # char_athena.conf's start_items_pre (`<id>,<amount>,<equip>` triples
+  # separated by ':'; the equip field is the EQP_* mask the row is created
+  # equipped with). The fork's pre-renewal default: the Knife at EQP_WEAPON and
+  # the Cotton Shirt at EQP_ARMOR.
+  start_items: "1201,1,2:2301,1,16"
 
 map:
   # The maps this shard serves. The shard registers each one in the zone

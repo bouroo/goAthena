@@ -209,12 +209,19 @@ func buildGameServers(
 	}
 
 	if cfg.Role == config.RoleAll || cfg.Role == config.RoleChar {
+		start := char.StartPoint{Map: cfg.Char.StartMap, X: cfg.Char.StartX, Y: cfg.Char.StartY}
+		startItems, err := config.ParseStartItems(cfg.Char.StartItems)
+		if err != nil {
+			return nil, err
+		}
 		charSrv := &char.Server{
 			Characters: persistence.Characters{DB: db},
 			Accounts:   persistence.Accounts{DB: db},
 			Sessions:   shared.sessions,
 			Zones:      shared.zones,
-			Start:      char.StartPoint{Map: cfg.Char.StartMap, X: cfg.Char.StartX, Y: cfg.Char.StartY},
+			Start:      start,
+			StartItems: startItemRows(startItems),
+			Inventory:  persistence.Items{DB: db},
 			Log:        log,
 		}
 		servers = append(servers, &gonet.Server{
@@ -292,7 +299,7 @@ func newMapServer(
 	if err != nil {
 		return nil, err
 	}
-	mobs, items := loadGameData(cfg.Map.DataDir, log)
+	mobs, items, jobs, exp := loadGameData(cfg.Map.DataDir, log)
 
 	advertiseMap(ctx, cfg, shared.zones, log)
 	return &world.Server{
@@ -306,6 +313,8 @@ func newMapServer(
 		DropAmount: cfg.Map.DropAmount,
 		Mobs:       mobs,
 		Items:      items,
+		Jobs:       jobs,
+		Exp:        exp,
 		Inventory:  persistence.Items{DB: db},
 		Context:    ctx,
 		Log:        log,
@@ -356,18 +365,31 @@ func sortedKeys(set map[string]bool) []string {
 	return out
 }
 
-// loadGameData reads the mob and item databases. A missing or unreadable tree
-// is a warning, not a stop: the shard still spawns and drops, with the packet
-// defaults and an ETC drop type.
-func loadGameData(dir string, log *slog.Logger) (*data.Mobs, *data.Items) {
+// startItemRows converts the config's triples into the char role's rows.
+func startItemRows(items []config.StartItem) []char.StartItem {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]char.StartItem, len(items))
+	for i, it := range items {
+		out[i] = char.StartItem{ItemID: it.ItemID, Amount: it.Amount, Equip: it.Equip}
+	}
+	return out
+}
+
+// loadGameData reads the mob, item, job and experience databases. A missing or
+// unreadable tree is a warning, not a stop: the shard still spawns and drops,
+// with the packet defaults, an ETC drop type, a bare hand's 500 ms and no next
+// level requirement.
+func loadGameData(dir string, log *slog.Logger) (*data.Mobs, *data.Items, *data.JobStats, *data.ExpTable) {
 	if dir == "" {
-		log.Warn("map.data_dir is empty: mob stats and item types use their defaults")
-		return nil, nil
+		log.Warn("map.data_dir is empty: mob stats, item types and job tables use their defaults")
+		return nil, nil, nil, nil
 	}
 	root, err := data.Open(dir)
 	if err != nil {
-		log.Warn("map data dir unusable: mob and item defaults apply", "dir", dir, "err", err)
-		return nil, nil
+		log.Warn("map data dir unusable: defaults apply", "dir", dir, "err", err)
+		return nil, nil, nil, nil
 	}
 	// Items first: a mob's drop table names its drops, so the mob load needs
 	// the item index to resolve them.
@@ -381,7 +403,17 @@ func loadGameData(dir string, log *slog.Logger) (*data.Mobs, *data.Items) {
 		log.Warn("mob database unusable", "dir", dir, "err", err)
 		mobs = nil
 	}
-	return mobs, items
+	jobs, err := root.LoadJobs()
+	if err != nil {
+		log.Warn("job database unusable", "dir", dir, "err", err)
+		jobs = nil
+	}
+	exp, err := root.LoadExp()
+	if err != nil {
+		log.Warn("experience table unusable", "dir", dir, "err", err)
+		exp = nil
+	}
+	return mobs, items, jobs, exp
 }
 
 // advertiseMap claims every configured map at this shard's listener address,

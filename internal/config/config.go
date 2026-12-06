@@ -139,6 +139,53 @@ type Char struct {
 	StartMap string `yaml:"start_map" env:"CHAR_START_MAP"`
 	StartX   uint16 `yaml:"start_x" env:"CHAR_START_X"`
 	StartY   uint16 `yaml:"start_y" env:"CHAR_START_Y"`
+	// StartItems is char_athena.conf's start_items: "<id>,<amount>,<equip>"
+	// triples separated by ':'. The equip field is the EQP_* mask the item is
+	// created equipped with, 0 for a loose item.
+	StartItems string `yaml:"start_items" env:"CHAR_START_ITEMS"`
+}
+
+// ParseStartItems reads char_athena.conf's `start_items` format
+// (`1201,1,2:2301,1,16`) into item rows. The position is the EQP_* bitmask the
+// row is created equipped with; rAthena inserts it into the inventory as-is
+// (src/char/char.cpp:1518). An amount of zero or a bare id is refused: the
+// fork's parser requires all three fields.
+func ParseStartItems(spec string) ([]StartItem, error) {
+	if strings.TrimSpace(spec) == "" {
+		return nil, nil
+	}
+	var out []StartItem
+	for _, triple := range strings.Split(spec, ":") {
+		triple = strings.TrimSpace(triple)
+		if triple == "" {
+			continue
+		}
+		parts := strings.Split(triple, ",")
+		if len(parts) != 3 {
+			return nil, fmt.Errorf("char.start_items: %q is not <id>,<amount>,<equip>", triple)
+		}
+		id, err := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 32)
+		if err != nil || id == 0 {
+			return nil, fmt.Errorf("char.start_items: %q has no item id", triple)
+		}
+		amount, err := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 16)
+		if err != nil || amount == 0 {
+			return nil, fmt.Errorf("char.start_items: %q has no amount", triple)
+		}
+		equip, err := strconv.ParseUint(strings.TrimSpace(parts[2]), 10, 32)
+		if err != nil {
+			return nil, fmt.Errorf("char.start_items: %q has no equip position", triple)
+		}
+		out = append(out, StartItem{ItemID: uint32(id), Amount: uint16(amount), Equip: uint32(equip)})
+	}
+	return out, nil
+}
+
+// StartItem is one starting-inventory row.
+type StartItem struct {
+	ItemID uint32
+	Amount uint16
+	Equip  uint32
 }
 
 // Log configures the slog handler.
@@ -186,7 +233,15 @@ func Default() Config {
 			IPBan:      true,
 			SessionTTL: 5 * time.Minute,
 		},
-		Char:   Char{StartMap: DefaultStartMap, StartX: DefaultStartX, StartY: DefaultStartY},
+		Char: Char{
+			StartMap: DefaultStartMap,
+			StartX:   DefaultStartX,
+			StartY:   DefaultStartY,
+			// char_athena.conf's start_items_pre: the Knife at EQP_WEAPON and
+			// the Cotton Shirt at EQP_ARMOR (conf/char_athena.conf:125),
+			// which the fork's default build uses nothing else of.
+			StartItems: "1201,1,2:2301,1,16",
+		},
 		Listen: Listen{Login: ":6900", Char: ":6121", Map: ":5121"},
 	}
 }
@@ -336,6 +391,9 @@ func (c Config) validateChar() []error {
 	if c.Char.StartX == 0 || c.Char.StartY == 0 {
 		errs = append(errs, errors.New("char.start_x and char.start_y: must be set"))
 	}
+	if _, err := ParseStartItems(c.Char.StartItems); err != nil {
+		errs = append(errs, err)
+	}
 	return errs
 }
 
@@ -418,6 +476,14 @@ func setLeaf(fv reflect.Value, raw, name string) error {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 		fv.SetInt(n)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		// The game data ids and coordinates are unsigned, so their env
+		// overrides parse the same decimal text into a uint.
+		n, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		fv.SetUint(n)
 	default:
 		return fmt.Errorf("%s: unsupported kind %s", name, fv.Kind())
 	}

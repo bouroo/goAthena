@@ -117,6 +117,51 @@ func (f *fakeInventory) Inventory(_ context.Context, _ uint32) ([]persistence.It
 	return append([]persistence.Item(nil), f.rows...), f.err
 }
 
+func (f *fakeInventory) UpdateInventoryAmount(_ context.Context, id uint32, amount uint16) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return f.err
+	}
+	for i := range f.rows {
+		if f.rows[i].ID == id {
+			f.rows[i].Amount = amount
+			return nil
+		}
+	}
+	return fmt.Errorf("no inventory row %d", id)
+}
+
+func (f *fakeInventory) UpdateInventoryEquip(_ context.Context, id uint32, equip uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return f.err
+	}
+	for i := range f.rows {
+		if f.rows[i].ID == id {
+			f.rows[i].Equip = equip
+			return nil
+		}
+	}
+	return fmt.Errorf("no inventory row %d", id)
+}
+
+func (f *fakeInventory) DeleteInventory(_ context.Context, id uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return f.err
+	}
+	for i := range f.rows {
+		if f.rows[i].ID == id {
+			f.rows = append(f.rows[:i], f.rows[i+1:]...)
+			return nil
+		}
+	}
+	return fmt.Errorf("no inventory row %d", id)
+}
+
 func (f *fakeInventory) last() (persistence.Item, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -150,14 +195,6 @@ func testGrid(t *testing.T) *mapcache.Map {
 func newServer(t *testing.T) (*gonet.Server, *fakeCharacters) {
 	t.Helper()
 	return newServerWithSpawns(t)
-}
-
-// newServerWithItems is newServerWithSpawns with an inventory and the item
-// database, for the status burst's weight values.
-func newServerWithItems(t *testing.T, inv Inventory, items *data.Items) (*gonet.Server, *fakeCharacters) {
-	t.Helper()
-	srv, chrs, _ := newServerGameData(t, inv, items)
-	return srv, chrs
 }
 
 // dataItems loads the fork's pre-re item database, or skips.
@@ -195,7 +232,16 @@ func newServerGameData(t *testing.T, inv Inventory, items *data.Items, spawns ..
 }
 
 // newServerCombat is newServerGameData with the mob database a fight needs.
+// The optional setup runs before the listener serves, so it may fill any field
+// of the handler that the event loop will read.
 func newServerCombat(t *testing.T, inv Inventory, items *data.Items, mobs *data.Mobs, spawns ...SpawnPoint) (*gonet.Server, *fakeCharacters, *Shard) {
+	t.Helper()
+	return newServerSetup(t, inv, items, mobs, nil, spawns...)
+}
+
+// newServerSetup is newServerCombat with a hook that runs on the handler before
+// the listener starts.
+func newServerSetup(t *testing.T, inv Inventory, items *data.Items, mobs *data.Mobs, setup func(*Server), spawns ...SpawnPoint) (*gonet.Server, *fakeCharacters, *Shard) {
 	t.Helper()
 
 	chrs := newFakeCharacters()
@@ -250,11 +296,15 @@ func newServerCombat(t *testing.T, inv Inventory, items *data.Items, mobs *data.
 		Grids:       srv.Grids,
 		Spawns:      spawns,
 		Mobs:        mobs,
+		Items:       items,
 		Log:         slog.New(slog.DiscardHandler),
 		ManualTicks: true,
 	})
 	t.Cleanup(cancelShard)
 
+	if setup != nil {
+		setup(srv)
+	}
 	gs := &gonet.Server{
 		Addr:        "127.0.0.1:0",
 		Name:        "map",
@@ -355,6 +405,22 @@ func readPacket(t *testing.T, conn net.Conn) (uint16, []byte) {
 		rest := make([]byte, 12)
 		readFull(t, conn, rest)
 		return opcode, rest
+	case protocol.HeaderZCStatus:
+		rest := make([]byte, protocol.StatusSize-2)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderZCUseItemAck:
+		rest := make([]byte, 13)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderZCReqWearEquipAck:
+		rest := make([]byte, 9)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderZCReqTakeoffEquipAck:
+		rest := make([]byte, 7)
+		readFull(t, conn, rest)
+		return opcode, rest
 	case protocol.HeaderZCNotifyMoveEntry:
 		lenBuf := make([]byte, 2)
 		readFull(t, conn, lenBuf)
@@ -408,9 +474,10 @@ func czEnter(accountID, charID, authCode uint32, sex uint8) []byte {
 }
 
 // statusBurstSize is how many packets follow ZC_ACCEPT_ENTER, in sendStatus's
-// order: 8 ZC_COUPLESTATUS (STR..LUK, weight, max weight), 9 ZC_PAR_CHANGE,
-// 1 ZC_LONGPAR_CHANGE (zeny) and 2 ZC_LONGLONGPAR_CHANGE (exp).
-const statusBurstSize = 8 + 9 + 1 + 2
+// order: 1 ZC_STATUS, 8 ZC_COUPLESTATUS (STR..LUK, weight, max weight), 9
+// ZC_PAR_CHANGE, 1 ZC_LONGPAR_CHANGE (zeny) and 4 ZC_LONGLONGPAR_CHANGE (the
+// two exp totals and the two next-level requirements).
+const statusBurstSize = 1 + 8 + 9 + 1 + 4
 
 // enter sends CZ_ENTER, reads the accept reply and the status burst, then sends
 // CZ_LOAD_END_ACK and reads the stand entry the fork sends from
@@ -425,8 +492,11 @@ func enter(t *testing.T, conn net.Conn) (accept, stand []byte, par map[uint16]in
 	}
 
 	par = make(map[uint16]int32)
-	// Eight ZC_COUPLESTATUS first (STR..LUK, weight, max weight), then the ten
-	// par changes and the two 64-bit exp values.
+	// ZC_STATUS first, then eight ZC_COUPLESTATUS (STR..LUK, weight, max
+	// weight), the nine par changes and the four 64-bit experience values.
+	if opcode, body := readPacket(t, conn); opcode != protocol.HeaderZCStatus || len(body)+2 != protocol.StatusSize {
+		t.Fatalf("status burst: opcode = 0x%04X (%d bytes), want ZC_STATUS %d bytes", opcode, len(body)+2, protocol.StatusSize)
+	}
 	for range 8 {
 		opcode, body := readPacket(t, conn)
 		if opcode != protocol.HeaderZCCoupleStatus {
@@ -436,8 +506,9 @@ func enter(t *testing.T, conn net.Conn) (accept, stand []byte, par map[uint16]in
 		// the key the par changes use.
 		par[binary.LittleEndian.Uint16(body)] = int32(binary.LittleEndian.Uint32(body[4:])) //nolint:gosec // values round-trip
 	}
-	// The ten par changes and the two 64-bit exp values.
-	for range 12 {
+	// The nine par changes, the zeny long-par change and the four 64-bit
+	// experience values.
+	for range 14 {
 		opcode, body := readPacket(t, conn)
 		switch opcode {
 		case protocol.HeaderZCParChange, protocol.HeaderZCLongParChange:
@@ -638,12 +709,14 @@ func TestMapStatusBurstSendsExperience(t *testing.T) {
 // job_stats.yml is loaded (docs/handoff.md §4).
 func TestMapStatusBurstWeightsTheInventory(t *testing.T) {
 	items := dataItems(t)
+	jobs := dataJobs(t)
 	inv := &fakeInventory{rows: []persistence.Item{
 		{NameID: 501, Amount: 2},  // Red Potion, weight 70 each
 		{NameID: 909, Amount: 10}, // Jellopy, weight 10 each
 		{NameID: 999999},          // not in the database: skipped
 	}}
-	gs, _ := newServerWithItems(t, inv, items)
+	gs, chrs, _ := newServerSetup(t, inv, items, nil, func(s *Server) { s.Jobs = jobs })
+	_ = chrs
 	conn := dial(t, gs)
 	write(t, conn, protocol.HeaderCZEnter, czEnter(testAccountID, testCharID, testAuthCode, 1))
 
@@ -659,8 +732,10 @@ func TestMapStatusBurstWeightsTheInventory(t *testing.T) {
 	if got := couple[protocol.SPWeight]; got != 2*70+10*10 {
 		t.Fatalf("SP_WEIGHT = %d, want %d", got, 2*70+10*10)
 	}
-	if got := couple[protocol.SPMaxWeight]; got != 0 {
-		t.Fatalf("SP_MAXWEIGHT = %d, want 0 until job_stats.yml is loaded", got)
+	// Novice's job_stats.yml row takes the file's 20000 default (job_stats.yml:
+	// 88-89) plus STR 9 * 300 (status.cpp:3663).
+	if got := couple[protocol.SPMaxWeight]; got != 20000+9*300 {
+		t.Fatalf("SP_MAXWEIGHT = %d, want %d", got, 20000+9*300)
 	}
 }
 
@@ -1114,6 +1189,11 @@ func TestMapPickupOverTCP(t *testing.T) {
 	item, ok := inv.last()
 	if !ok || item.NameID != 909 || item.Amount != 1 {
 		t.Fatalf("inventory row = %+v (present %v)", item, ok)
+	}
+	// pc_additem's tail: the new SP_WEIGHT.
+	opcode, weight := readPacket(t, conn)
+	if opcode != protocol.HeaderZCParChange || binary.LittleEndian.Uint16(weight) != protocol.SPWeight {
+		t.Fatalf("after the pickup ack: opcode 0x%04X var %d, want SP_WEIGHT", opcode, binary.LittleEndian.Uint16(weight))
 	}
 
 	// A second pickup of the same id is refused with result 6 and writes

@@ -2,6 +2,7 @@ package world
 
 import (
 	"github.com/bouroo/goAthena/internal/data"
+	"github.com/bouroo/goAthena/internal/persistence"
 	"github.com/bouroo/goAthena/internal/protocol"
 )
 
@@ -82,7 +83,7 @@ func (s *Shard) dropItemOnFloor(e *entity, itemID uint32, amount uint16) {
 //
 // The refusal result is 6, the value clif_parse_TakeItem answers with when
 // pc_takeitem fails (src/map/clif.cpp:12054, clif_additem(sd,0,0,6)).
-func (s *Shard) Pickup(charID, itemAID uint32, insert func(itemID uint32, amount uint16) (uint32, error)) {
+func (s *Shard) Pickup(charID, itemAID uint32, insert func(itemID uint32, amount uint16) (persistence.Item, error)) {
 	s.Post(func() {
 		e, ok := s.ents[itemAID]
 		if !ok || e.kind != kindItem || e.taken {
@@ -99,7 +100,7 @@ func (s *Shard) Pickup(charID, itemAID uint32, insert func(itemID uint32, amount
 			return
 		}
 		e.taken = true
-		index, err := insert(e.itemID, e.amount)
+		row, err := insert(e.itemID, e.amount)
 		if err != nil {
 			e.taken = false
 			s.logger().Error("world: pickup insert", "item", e.itemID, "err", err)
@@ -122,7 +123,13 @@ func (s *Shard) Pickup(charID, itemAID uint32, insert func(itemID uint32, amount
 			}
 		}
 		s.despawn(e, 0)
+		// The row joins the shard's copy of the inventory at the end, which
+		// is the slot the insert assigned.
+		index := len(player.inv)
+		player.inv = append(player.inv, row)
 		s.sendPickupAck(charID, uint16(index), itemID, amount, pickupOK) //nolint:gosec // inventory is 100 slots
+		// pc_additem's tail: clif_additem, then clif_updatestatus(SP_WEIGHT).
+		s.sendParChange(player, protocol.SPWeight, s.weightOf(player.inv))
 	})
 }
 

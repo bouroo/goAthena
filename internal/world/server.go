@@ -23,6 +23,8 @@ func (s *Server) shardConfig() ShardConfig {
 		DropAmount: s.DropAmount,
 		Mobs:       s.Mobs,
 		Items:      s.Items,
+		Jobs:       s.Jobs,
+		Exp:        s.Exp,
 		Log:        s.Log,
 		Persist:    s.persistShard,
 	}

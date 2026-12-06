@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -49,8 +52,10 @@ type Root struct {
 }
 
 // Open validates that dir looks like an rAthena db tree and returns a Root.
+// job_stats.yml is required: it holds the per-job weight the status window
+// shows, and a tree without it would silently report 0.
 func Open(dir string) (Root, error) {
-	for _, want := range []string{"item_db_usable.yml", "mob_db.yml"} {
+	for _, want := range []string{"item_db_usable.yml", "mob_db.yml", "job_stats.yml"} {
 		if _, err := os.Stat(filepath.Join(dir, want)); err != nil {
 			return Root{}, fmt.Errorf("%w: %s/%s", ErrNoDatabase, dir, want)
 		}
@@ -72,21 +77,71 @@ const (
 
 // Item is one item_db row, reduced to what v1 uses.
 type Item struct {
-	ID            uint32   `yaml:"Id"`
-	AegisName     string   `yaml:"AegisName"`
-	Name          string   `yaml:"Name"`
-	Type          ItemType `yaml:"Type"`
-	SubType       string   `yaml:"SubType"`
-	Buy           int      `yaml:"Buy"`
-	Sell          int      `yaml:"Sell"`
-	Weight        int      `yaml:"Weight"`
-	Attack        int      `yaml:"Attack"`
-	Defense       int      `yaml:"Defense"`
-	Slots         int      `yaml:"Slots"`
-	EquipLevelMin int      `yaml:"EquipLevelMin"`
-	Script        string   `yaml:"Script"`
-	OnEquipScript string   `yaml:"OnEquipScript"`
+	ID            uint32          `yaml:"Id"`
+	AegisName     string          `yaml:"AegisName"`
+	Name          string          `yaml:"Name"`
+	Type          ItemType        `yaml:"Type"`
+	SubType       string          `yaml:"SubType"`
+	Buy           int             `yaml:"Buy"`
+	Sell          int             `yaml:"Sell"`
+	Weight        int             `yaml:"Weight"`
+	Attack        int             `yaml:"Attack"`
+	Defense       int             `yaml:"Defense"`
+	Slots         int             `yaml:"Slots"`
+	Range         int             `yaml:"Range"`
+	EquipLevelMin int             `yaml:"EquipLevelMin"`
+	WeaponLevel   uint8           `yaml:"WeaponLevel"`
+	View          uint16          `yaml:"View"`
+	Locations     map[string]bool `yaml:"Locations"`
+	Script        string          `yaml:"Script"`
+	OnEquipScript string          `yaml:"OnEquipScript"`
 }
+
+// The equip-slot bits a Locations entry may name, from the equip_pos enum
+// (src/common/mmo.hpp:336-362) and the aliases itemdb.cpp's loader accepts
+// through script_get_constant (src/map/script_constants.hpp:927-935).
+var equipSlots = map[string]uint32{
+	"Head_Top":               0x000100,
+	"Head_Mid":               0x000200,
+	"Head_Low":               0x000001,
+	"Armor":                  0x000010,
+	"Right_Hand":             0x000002,
+	"Left_Hand":              0x000020,
+	"Both_Hand":              0x000002 | 0x000020,
+	"Garment":                0x000004,
+	"Shoes":                  0x000040,
+	"Right_Accessory":        0x000008,
+	"Left_Accessory":         0x000080,
+	"Both_Accessory":         0x000008 | 0x000080,
+	"Costume_Head_Top":       0x000400,
+	"Costume_Head_Mid":       0x000800,
+	"Costume_Head_Low":       0x001000,
+	"Costume_Garment":        0x002000,
+	"Ammo":                   0x008000,
+	"Shadow_Armor":           0x010000,
+	"Shadow_Weapon":          0x020000,
+	"Shadow_Shield":          0x040000,
+	"Shadow_Shoes":           0x080000,
+	"Shadow_Right_Accessory": 0x100000,
+	"Shadow_Left_Accessory":  0x200000,
+}
+
+// EquipMask is the Locations map as the EQP_* bitmask an equip request is
+// validated against: `item->equip` in itemdb.cpp's Locations loop, which ORs
+// every entry that is true.
+func (i Item) EquipMask() uint32 {
+	var mask uint32
+	for name, on := range i.Locations {
+		if on {
+			mask |= equipSlots[name]
+		}
+	}
+	return mask
+}
+
+// WeaponType is the BaseASPD key of a weapon's SubType ("Dagger", "1hSword",
+// ...): job_aspd.yml names the W_* enum values the same way.
+func (i Item) WeaponType() string { return i.SubType }
 
 // Items is the merged item database. rAthena splits it across usable/equip/etc
 // files; the merge is by Id, last file wins, matching the fork's load order.
@@ -125,6 +180,177 @@ func (r Root) LoadItems() (*Items, error) {
 		return nil, errors.New("data: item database is empty")
 	}
 	return out, nil
+}
+
+// JobRow is one job_stats.yml row: the job set it claims plus the fields v1
+// reads. Defaults are the loader's own (src/map/pc.cpp:13962-13990).
+type JobRow struct {
+	Jobs       map[string]bool `yaml:"Jobs"`
+	MaxWeight  int             `yaml:"MaxWeight"`
+	HpFactor   int             `yaml:"HpFactor"`
+	SpIncrease int             `yaml:"SpIncrease"`
+	BaseASPD   map[string]int  `yaml:"BaseASPD"`
+}
+
+// JobStats answers the per-job numbers the status formulas read: the base
+// maximum weight (job_stats.yml) and the base attack delay per weapon type
+// (job_aspd.yml, which db/job_stats.yml imports as a second file).
+type JobStats struct {
+	rows []JobRow
+}
+
+// LoadJobs reads job_stats.yml, then merges job_aspd.yml over it by job token.
+// job_aspd.yml is optional: without it every job keeps the fist's 500 ms.
+func (r Root) LoadJobs() (*JobStats, error) {
+	rows, err := readDatabase[JobRow](filepath.Join(r.Dir, "job_stats.yml"))
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, errors.New("data: job stats table is empty")
+	}
+	aspdPath := filepath.Join(r.Dir, "job_aspd.yml")
+	if _, err := os.Stat(aspdPath); err == nil {
+		aspd, err := readDatabase[JobRow](aspdPath)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, aspd...)
+	}
+	return &JobStats{rows: rows}, nil
+}
+
+// MaxWeight is JobDatabase::get_maxWeight: the base weight of the first row
+// that claims job, 20000 when the row leaves it out (pc.cpp:13962). Zero
+// reports a job no row claims.
+func (j *JobStats) MaxWeight(job string) int {
+	for _, row := range j.rows {
+		if !row.Jobs[job] {
+			continue
+		}
+		if row.MaxWeight == 0 {
+			return 20000
+		}
+		return row.MaxWeight
+	}
+	return 0
+}
+
+// BaseASPD is the job's attack delay for a weapon type, 500 ms for a fist when
+// the row does not name one (job_aspd.yml's Novice Fist).
+func (j *JobStats) BaseASPD(job, weapon string) int {
+	for _, row := range j.rows {
+		if !row.Jobs[job] || len(row.BaseASPD) == 0 {
+			continue
+		}
+		if v, ok := row.BaseASPD[weapon]; ok {
+			return v
+		}
+		if v, ok := row.BaseASPD["Fist"]; ok {
+			return v
+		}
+	}
+	return 500
+}
+
+// healScript matches the item script v1 executes: `itemheal <args>;`. The
+// arguments are split by healArgs, since rand(a,b) carries its own comma.
+// Anything else is an item the server cannot use (pc_useitem -> run_script
+// returns without healing), which the caller answers with result 0.
+var healScript = regexp.MustCompile(`^\s*itemheal\s+(.+?)\s*;\s*$`)
+
+// Heal is the outcome of an itemheal script line. HP and SP are the script's
+// arguments before pc_itemheal's bonus: an integer or rand(a,b).
+type Heal struct {
+	HP, SP healAmount
+}
+
+// healAmount is one itemheal argument.
+type healAmount struct {
+	Min, Max int
+}
+
+// Roll draws one value from the argument's range, on the caller's PRNG so the
+// shard's sequence stays deterministic.
+func (a healAmount) Roll(rnd func(lo, hi int) int) int { return rnd(a.Min, a.Max) }
+
+// ParseHeal reads the script as `itemheal <hp>,<sp>`, where each argument is an
+// integer or rand(a,b). ok is false for every other script: the v1 ceiling,
+// see the package note. ponytail: only itemheal; a real script compiler (M8)
+// replaces this.
+func ParseHeal(script string) (Heal, bool) {
+	m := healScript.FindStringSubmatch(script)
+	if m == nil {
+		return Heal{}, false
+	}
+	args := healArgs(m[1])
+	if len(args) != 2 {
+		return Heal{}, false
+	}
+	hp, ok := parseHealAmount(args[0])
+	if !ok {
+		return Heal{}, false
+	}
+	sp, ok := parseHealAmount(args[1])
+	if !ok {
+		return Heal{}, false
+	}
+	return Heal{HP: hp, SP: sp}, true
+}
+
+// healArgs splits a script call's arguments at the commas outside parentheses.
+func healArgs(s string) []string {
+	var (
+		out   []string
+		depth int
+		start int
+	)
+	for i, c := range s {
+		switch c {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				out = append(out, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return append(out, s[start:])
+}
+
+// parseHealAmount reads `N` or `rand(a,b)`.
+func parseHealAmount(s string) (healAmount, bool) {
+	s = strings.TrimSpace(s)
+	if rest, found := strings.CutPrefix(s, "rand("); found {
+		rest, found = strings.CutSuffix(rest, ")")
+		if !found {
+			return healAmount{}, false
+		}
+		lo, hi, found := strings.Cut(rest, ",")
+		if !found {
+			return healAmount{}, false
+		}
+		a, err := strconv.Atoi(strings.TrimSpace(lo))
+		if err != nil {
+			return healAmount{}, false
+		}
+		b, err := strconv.Atoi(strings.TrimSpace(hi))
+		if err != nil {
+			return healAmount{}, false
+		}
+		if a > b {
+			a, b = b, a
+		}
+		return healAmount{Min: a, Max: b}, true
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return healAmount{}, false
+	}
+	return healAmount{Min: n, Max: n}, true
 }
 
 // ByAegisName resolves an AegisName to an item id, which is the lookup a mob's
@@ -312,20 +538,27 @@ func (r Root) LoadExp() (*ExpTable, error) {
 	return &ExpTable{rows: rows}, nil
 }
 
-// BaseToNextLevel returns the base experience needed to leave baseLevel, for
-// the first job group that claims job. Levels below 1 or past the table return
-// 0, which callers treat as "no further level".
+// BaseToNextLevel returns the base experience needed to leave baseLevel. The
+// job's curve is spread over every row that claims it — a later row overrides
+// an earlier one's steps, which is how job_exp.yml adds a job's own JobExp
+// after the shared table (job_exp.yml:88 and :564 both claim Novice) — so the
+// last row carrying a BaseExp table answers. Levels below 1 or past the table
+// return 0, which callers treat as "no further level".
 func (e *ExpTable) BaseToNextLevel(job string, baseLevel int) uint64 {
 	if baseLevel < 1 {
 		return 0
 	}
+	var out uint64
 	for _, row := range e.rows {
 		if len(row.Jobs) > 0 && !row.Jobs[job] {
 			continue
 		}
-		return stepExp(row.BaseExp, baseLevel)
+		if len(row.BaseExp) == 0 {
+			continue
+		}
+		out = stepExp(row.BaseExp, baseLevel)
 	}
-	return 0
+	return out
 }
 
 // stepExp finds the requirement to leave level, tolerating a table that is not
@@ -339,18 +572,24 @@ func stepExp(steps []ExpStep, level int) uint64 {
 	return 0
 }
 
-// JobToNextLevel is BaseToNextLevel for job experience.
+// JobToNextLevel is BaseToNextLevel for job experience. The pre-renewal table
+// keeps JobExp in a later row than BaseExp for the same job (job_exp.yml:568 for
+// Novice), so a job's own step list wins over an earlier row's absence.
 func (e *ExpTable) JobToNextLevel(job string, jobLevel int) uint64 {
 	if jobLevel < 1 {
 		return 0
 	}
+	var out uint64
 	for _, row := range e.rows {
 		if len(row.Jobs) > 0 && !row.Jobs[job] {
 			continue
 		}
-		return stepExp(row.JobExp, jobLevel)
+		if len(row.JobExp) == 0 {
+			continue
+		}
+		out = stepExp(row.JobExp, jobLevel)
 	}
-	return 0
+	return out
 }
 
 // JobName normalises a job id to the token job_exp.yml and the client use.

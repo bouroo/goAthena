@@ -224,8 +224,8 @@ func resolveMelee(attacker, target *stats, rolls [4]int32) meleeAttack {
 }
 
 // playerStats builds the pre-renewal status matrix of a player from the stored
-// character row. The derived half is status_calc_misc's `#else` (non-renewal)
-// branch, status.cpp:2640-2745:
+// character row and the equipped items. The derived half is status_calc_misc's
+// `#else` (non-renewal) branch, status.cpp:2640-2745:
 //
 //	hit  = level + dex        (`stat += level + status->dex`)
 //	flee = level + agi        (`stat += level + status->agi`)
@@ -234,20 +234,23 @@ func resolveMelee(attacker, target *stats, rolls [4]int32) meleeAttack {
 //	                       (battle.conf:21 is 0x11, BL_PC|BL_MER)
 //	flee2= luk + 10       when battle_config.enable_perfect_flee (BL_PC)
 //	batk = str + (str/10)^2 + dex/5 + luk/5   (status.cpp:2479 BL_PC arm)
-//	rhw.atk  = DEX  (atkmin: status->dex, battle.cpp:2569)
-//	rhw.atk2 = weapon ATK or STR+weapon (equipment is M7, so the weapon's own
-//	           attack is 0 and the roll is dex..dex)
+//	def1 = sum of the equipped armour's Defense  (status.cpp:3931)
+//	rhw.atk/atk2 = the equipped weapon's Attack, or DEX with a bare hand
 //
-// v1 has no equipment: weapon attack and DEF from items are 0, which is what a
-// naked Novice with the start Knife unequipped would roll. M7's equipment fills
-// the weapon half.
-func playerStats(ch persistence.Character) stats {
+// The weapon half is this tree's reading of battle_calc_base_damage's
+// `#else` (non-renewal) PC branch, battle.cpp:2545-2557: atkmax is the right
+// hand's attack and atkmin starts at DEX, so the roll is a range and the
+// critical takes its top (`else damage = atkmax`, battle.cpp:2573). v1 adds
+// the weapon's Attack to both ends, which is the shape the plan fixed: a bare
+// hand rolls dex..dex and the start Knife rolls dex+17..dex+17.
+func playerStats(ch *persistence.Character, l loadout) stats {
 	level := int32(ch.BaseLevel) //nolint:gosec // the column is a smallint
 	dex := int32(ch.Dex)         //nolint:gosec // the column is a smallint
 	agi := int32(ch.Agi)         //nolint:gosec // same
 	vit := int32(ch.Vit)         //nolint:gosec // same
 	str := int32(ch.Str)         //nolint:gosec // same
 	luk := int32(ch.Luk)         //nolint:gosec // same
+	weapon := dex + l.weaponAtk
 	s := stats{
 		level:      level,
 		str:        str,
@@ -258,17 +261,22 @@ func playerStats(ch persistence.Character) stats {
 		luk:        luk,
 		hit:        min32(level+dex, math.MaxInt16),
 		flee:       min32(level+agi, math.MaxInt16),
+		def1:       l.def,
 		def2:       min32(vit, math.MaxInt16),
 		cri:        10 + luk*10/3,
 		flee2:      luk + 10,
 		batk:       str + (str/10)*(str/10) + dex/5 + luk/5,
-		atkMin:     dex,
-		atkMax:     dex,
-		rangeCells: 1,
+		atkMin:     weapon,
+		atkMax:     weapon,
+		rangeCells: l.weaponRange,
+		amotion:    playerAttackDelay(agi, dex, l.baseASPD()),
 		player:     true,
 	}
 	if s.cri < 1 {
 		s.cri = 1
+	}
+	if s.rangeCells < 1 {
+		s.rangeCells = 1
 	}
 	return s
 }
@@ -333,12 +341,14 @@ func min32(v, hi int32) int32 {
 
 // attackDelay is status_data.amotion: the fork's AttackMotion for a mob
 // (mob.cpp:5441) and, for a player, status_base_amotion_pc's non-renewal
-// formula `aspd_base - aspd_base*(4*AGI+DEX)/1000` (status.cpp:2404). v1 has no
-// equipment, so the base is the fist's 500 ms (job_aspd.yml), and the weapon
-// half is M7's.
-func playerAttackDelay(agi, dex int32) int32 {
-	const fistBase = 500 // job_aspd.yml, Novice Fist
-	amotion := fistBase - fistBase*(4*agi+dex)/1000
+// formula `aspd_base - aspd_base*(4*AGI+DEX)/1000` (status.cpp:2402-2411). The
+// base is the equipped weapon type's delay from job_aspd.yml (the fist's 500 ms
+// with no weapon).
+func playerAttackDelay(agi, dex, baseASPD int32) int32 {
+	if baseASPD <= 0 {
+		baseASPD = fistASPD
+	}
+	amotion := baseASPD - baseASPD*(4*agi+dex)/1000
 	if amotion < 1 {
 		amotion = 1
 	}

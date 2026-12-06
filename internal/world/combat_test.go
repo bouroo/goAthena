@@ -33,7 +33,7 @@ var testStats = persistence.Character{
 // The renewal constants (hit +175, flee +100) are deliberately absent; they
 // only exist in the branch this tree does not implement.
 func TestPlayerStatsPreRenewal(t *testing.T) {
-	s := playerStats(testStats)
+	s := playerStats(&testStats, loadout{weaponRange: 1})
 	cases := []struct {
 		name      string
 		got, want int32
@@ -99,7 +99,7 @@ func TestMobStatsPreRenewal(t *testing.T) {
 // `hitrate = 80` (battle.cpp:3236 `#else`) plus HIT-FLEE, capped to
 // min_hitrate 5 / max_hitrate 100 (battle.cpp:3312, battle.conf:78-79).
 func TestHitChancePreRenewal(t *testing.T) {
-	player := playerStats(testStats)                                           // hit 17, flee 20
+	player := playerStats(&testStats, loadout{weaponRange: 1})                 // hit 17, flee 20
 	poring := mobStats(data.Mob{Level: 1, Attack: 7, Dex: 6, Luk: 30, Agi: 1}) // hit 7, flee 2
 	cases := []struct {
 		name           string
@@ -261,7 +261,7 @@ func TestWeaponDamagePreRenewal(t *testing.T) {
 //
 //nolint:gocyclo // one assertion per branch of resolveMelee
 func TestResolveMeleeBranches(t *testing.T) {
-	player := playerStats(testStats) // hit 17, cri 23, atk 5..5, batk 10
+	player := playerStats(&testStats, loadout{weaponRange: 1}) // hit 17, cri 23, atk 5..5, batk 10
 	poring := mobStats(data.Mob{Level: 1, Attack: 7, Attack2: 10, Dex: 6, Luk: 30, Agi: 1, Vit: 1})
 
 	// Lucky dodge first (battle.cpp:5427): flee2 is 0 for a mob, so force it.
@@ -315,7 +315,7 @@ func TestResolveMeleeBranches(t *testing.T) {
 // AttackMotion with adelay = max(adelay, amotion) (mob.cpp:5441, :5617).
 func TestAttackDelayPreRenewal(t *testing.T) {
 	// AGI 8, DEX 5: 500 - 500*37/1000 = 500 - 18 = 482.
-	if got := playerAttackDelay(8, 5); got != 482 {
+	if got := playerAttackDelay(8, 5, 500); got != 482 {
 		t.Fatalf("player amotion = %d, want 482", got)
 	}
 	// Poring: AttackDelay 1872, AttackMotion 672 -> adelay stays 1872.

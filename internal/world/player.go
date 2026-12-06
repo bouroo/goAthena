@@ -15,9 +15,13 @@ type Player struct {
 	Map    string
 	Sess   *net.Session
 	Char   persistence.Character
-	X, Y   uint16
-	Dir    uint8
-	Speed  uint16
+	// Inventory is the character's stored rows, in slot order: the equip mask
+	// on each one decides what the status matrix gets, and an item use or
+	// equip updates them through the map role's repository.
+	Inventory []persistence.Item
+	X, Y      uint16
+	Dir       uint8
+	Speed     uint16
 	// Entry is the ZC_NOTIFY_STANDENTRY11 that makes the character appear. A
 	// nil Entry is built from Char.
 	Entry []byte
@@ -59,14 +63,17 @@ func (s *Shard) AddPlayer(p Player) {
 		}
 		e.look = appearanceOf(p.Char, 0)
 		e.char = p.Char
-		e.stats = playerStats(p.Char)
+		e.inv = p.Inventory
+		e.loadout = loadoutOf(e.inv, s.items)
+		e.loadout.aspdBase = s.baseASPD(e.char.Class, e.loadout.weaponType)
+		e.stats = playerStats(&e.char, e.loadout)
 		e.stats.player = true
 		e.stats.dmotion = 0
 		e.hp = int32(p.Char.HP) //nolint:gosec // the schema is uint32
 		if e.hp < 1 {
 			e.hp = int32(p.Char.MaxHP) //nolint:gosec // same
 		}
-		e.atkDelay = playerAttackDelay(e.stats.agi, e.stats.dex)
+		e.atkDelay = playerAttackDelay(e.stats.agi, e.stats.dex, e.loadout.baseASPD())
 		e.look.speed = p.Speed
 		if e.look.speed == 0 {
 			e.look.speed = protocol.DefaultWalkSpeed
@@ -144,7 +151,7 @@ func (s *Shard) Walk(id uint32, tx, ty uint16) (moved bool) {
 // planPath is the v1 path: single steps toward the destination, each checked
 // against the grid. rAthena runs a bounded A* (path_search); in the open a
 // straight line is what a client click produces, and a blocked cell ends the
-// plan early instead of failing the whole request.
+// plan at the last reachable step instead of refusing the whole request.
 func (s *Shard) planPath(e *entity, tx, ty uint16) []cell {
 	// A blocked destination is a request path_search refuses outright
 	// (unit_walktoxy returns 0 and the client hears nothing).
@@ -157,20 +164,14 @@ func (s *Shard) planPath(e *entity, tx, ty uint16) []cell {
 		if x == int(tx) && y == int(ty) {
 			return path
 		}
-		nx, ny := x+sign(int(tx)-x), y+sign(int(ty)-y)
-		switch {
-		case s.walkable(e.m.name, nx, ny):
-		case s.walkable(e.m.name, nx, y):
-			// A diagonal whose corner is a wall is walked along one axis,
-			// which is what path_search's fallback produces.
-			ny = y
-		case s.walkable(e.m.name, x, ny):
-			nx = x
-		default:
-			return nil
+		next, ok := s.stepToward(e.m.name, x, y, int(tx), int(ty))
+		if !ok {
+			// A wall on every candidate ends the plan here, at the last
+			// cell the client can reach.
+			return path
 		}
-		path = append(path, cell{x: uint16(nx), y: uint16(ny)}) //nolint:gosec // clamped by the grid
-		x, y = nx, ny
+		path = append(path, next)
+		x, y = int(next.x), int(next.y)
 	}
 	// Past MAX_WALKPATH the fork refuses the walk instead of shortening it
 	// (unit_walktoxy: `wpd.path_len > battle_config.max_walk_path`).
@@ -178,6 +179,21 @@ func (s *Shard) planPath(e *entity, tx, ty uint16) []cell {
 		return nil
 	}
 	return path
+}
+
+// stepToward is one cell of a plan: the diagonal when both axes still need a
+// step, the straight step otherwise, and the remaining axis when the diagonal
+// is a wall. ok is false when every candidate is blocked.
+func (s *Shard) stepToward(mapName string, x, y, tx, ty int) (cell, bool) {
+	dx, dy := sign(tx-x), sign(ty-y)
+	candidates := [][2]int{{x + dx, y + dy}, {x + dx, y}, {x, y + dy}}
+	for _, c := range candidates {
+		if (c[0] == x && c[1] == y) || !s.walkable(mapName, c[0], c[1]) {
+			continue
+		}
+		return cell{x: uint16(c[0]), y: uint16(c[1])}, true //nolint:gosec // clamped by the grid
+	}
+	return cell{}, false
 }
 
 // walkStartPackets sends the two packets a walk start produces: the walking

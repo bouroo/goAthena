@@ -203,3 +203,51 @@ func clearEnv(t *testing.T) {
 		_ = os.Unsetenv(EnvPrefix + "_" + name)
 	}
 }
+
+// TestApplyEnvReadsUnsignedFields covers the uint16 overrides the character
+// start point uses: GOATHENA_CHAR_START_X=200 must parse, not report an
+// unsupported kind (which failed the container boot).
+func TestApplyEnvReadsUnsignedFields(t *testing.T) {
+	cfg := Default()
+	err := applyEnv(&cfg, func(name string) (string, bool) {
+		switch name {
+		case EnvPrefix + "_CHAR_START_X":
+			return "200", true
+		case EnvPrefix + "_CHAR_START_Y":
+			return "201", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatalf("applyEnv: %v", err)
+	}
+	if cfg.Char.StartX != 200 || cfg.Char.StartY != 201 {
+		t.Fatalf("start point = %d,%d, want 200,201", cfg.Char.StartX, cfg.Char.StartY)
+	}
+}
+
+// TestParseStartItems pins char_athena.conf's start_items format
+// (`<id>,<amount>,<equip>`, colon-separated).
+func TestParseStartItems(t *testing.T) {
+	got, err := ParseStartItems("1201,1,2:2301,1,16")
+	if err != nil {
+		t.Fatalf("ParseStartItems: %v", err)
+	}
+	want := []StartItem{{ItemID: 1201, Amount: 1, Equip: 2}, {ItemID: 2301, Amount: 1, Equip: 16}}
+	if len(got) != len(want) {
+		t.Fatalf("parsed %d rows, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("row %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	if rows, err := ParseStartItems(""); err != nil || rows != nil {
+		t.Fatalf("empty spec = %+v (err %v), want nil", rows, err)
+	}
+	for _, bad := range []string{"1201", "1201,0,0", "0,1,0", "1201,1", "a,1,2"} {
+		if _, err := ParseStartItems(bad); err == nil {
+			t.Errorf("ParseStartItems(%q) succeeded, want an error", bad)
+		}
+	}
+}

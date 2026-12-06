@@ -99,3 +99,23 @@ func (i Items) UpdateAmount(ctx context.Context, table string, id uint32, amount
 	}
 	return nil
 }
+
+// UpdateInventoryEquip rewrites one inventory row's equip mask, the EQP_* bits
+// an equipped item occupies.
+func (i Items) UpdateInventoryEquip(ctx context.Context, id uint32, equip uint32) error {
+	if _, err := i.DB.ExecContext(ctx, "UPDATE inventory SET equip = ? WHERE id = ?", equip, id); err != nil {
+		return fmt.Errorf("persistence: set inventory item %d equip: %w", id, err)
+	}
+	return nil
+}
+
+// UpdateInventoryAmount rewrites one inventory stack's quantity.
+func (i Items) UpdateInventoryAmount(ctx context.Context, id uint32, amount uint16) error {
+	return i.UpdateAmount(ctx, "inventory", id, amount)
+}
+
+// DeleteInventory removes one inventory row, which is what pc_delitem does
+// when a stack reaches zero.
+func (i Items) DeleteInventory(ctx context.Context, id uint32) error {
+	return i.Delete(ctx, "inventory", id)
+}

@@ -80,6 +80,18 @@ const (
 	// while the character is dead.
 	HeaderCZRestart uint16 = 0x00B2
 
+	// HeaderCZUseItem is CZ_USE_ITEM at this PACKETVER (0x0439, 8 bytes, the
+	// inventory index at offset 2: clif_packetdb.hpp:1151,
+	// `parseable_packet(0x0439,8,clif_parse_UseItem,2,4)`). 0x00A7, the
+	// classic value, is registered earlier and overwritten by this block.
+	HeaderCZUseItem uint16 = 0x0439
+	// HeaderCZReqWearEquip is CZ_REQ_WEAR_EQUIP_V5 (0x0998, 8 bytes:
+	// int16 opcode, uint16 index, uint32 position; packets.hpp:1503-1510).
+	HeaderCZReqWearEquip uint16 = 0x0998
+	// HeaderCZReqTakeoffEquip is CZ_REQ_TAKEOFF_EQUIP (0x00AB, 4 bytes:
+	// int16 opcode, uint16 index; clif_packetdb.hpp:59).
+	HeaderCZReqTakeoffEquip uint16 = 0x00AB
+
 	// HeaderCZItemPickup asks for the floor item with this object id. The
 	// opcode is the fork's last registration for clif_parse_TakeItem at
 	// PACKETVER 20250604 (src/map/clif_packetdb.hpp:1631); 0x009F, the classic
@@ -135,4 +147,21 @@ const (
 	// HeaderZCItemPickupAck is ZC_ITEM_PICKUP_ACK (0xB41 at
 	// PACKETVER_MAIN_NUM >= 20200916, src/map/packets_struct.hpp:583).
 	HeaderZCItemPickupAck uint16 = 0x0B41
+	// HeaderZCUseItemAck is ZC_USE_ITEM_ACK2 (0x01C8, useItemAckType at
+	// PACKETVER >= 3, packets_struct.hpp:312): int16 opcode, int16 index,
+	// uint32 itemId, uint32 AID, int16 amount, uint8 result = 15 bytes.
+	HeaderZCUseItemAck uint16 = 0x01C8
+	// HeaderZCReqWearEquipAck is ZC_REQ_WEAR_EQUIP_ACK at
+	// PACKETVER_MAIN_NUM >= 20121205 (0x0999, packets_struct.hpp:1269-1276):
+	// int16 opcode, uint16 index, uint32 wearLocation, uint16
+	// wItemSpriteNumber, uint8 result = 11 bytes.
+	HeaderZCReqWearEquipAck uint16 = 0x0999
+	// HeaderZCReqTakeoffEquipAck is ZC_REQ_TAKEOFF_EQUIP_ACK at
+	// PACKETVER >= 20130000 (0x099A, packets.hpp:1007-1013): uint16 opcode,
+	// uint16 index, uint32 wearLocation, uint8 flag = 9 bytes. clif.cpp:4343
+	// inverts the flag, so 0 means success on the wire.
+	HeaderZCReqTakeoffEquipAck uint16 = 0x099A
+	// HeaderZCStatus is ZC_STATUS (0x00BD, 44 bytes; packets.hpp:909-939):
+	// the status window's stat, attack, defence, HIT/FLEE/CRIT and ASPD block.
+	HeaderZCStatus uint16 = 0x00BD
 )

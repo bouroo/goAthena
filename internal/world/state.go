@@ -40,7 +40,10 @@ type Shard struct {
 	grids map[string]*mapcache.Map
 	mobs  *data.Mobs
 	items *data.Items
-	log   *slog.Logger
+	jobs  *data.JobStats
+	// exp answers SP_NEXTBASEEXP/SP_NEXTJOBEXP. Nil leaves both at 0.
+	exp *data.ExpTable
+	log *slog.Logger
 
 	respawnMS  int64
 	dropItem   uint32
@@ -77,7 +80,12 @@ type ShardConfig struct {
 	// valid: every mob then gets the packet defaults and a drop is IT_ETC.
 	Mobs  *data.Mobs
 	Items *data.Items
-	Log   *slog.Logger
+	// Jobs supplies the per-job weight and attack delay. Nil means the
+	// fist's 500 ms and a 0 max weight.
+	Jobs *data.JobStats
+	// Exp answers the next level's requirement. Nil leaves both at 0.
+	Exp *data.ExpTable
+	Log *slog.Logger
 	// ManualTicks keeps run's ticker off, so a test drives Advance itself.
 	ManualTicks bool
 	// Debug enables the owner-goroutine assertion.
@@ -112,6 +120,8 @@ func newShard(cfg ShardConfig) *Shard {
 		grids:      cfg.Grids,
 		mobs:       cfg.Mobs,
 		items:      cfg.Items,
+		jobs:       cfg.Jobs,
+		exp:        cfg.Exp,
 		log:        cfg.Log,
 		respawnMS:  cfg.RespawnMS,
 		dropItem:   cfg.DropItem,

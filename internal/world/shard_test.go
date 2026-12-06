@@ -12,6 +12,7 @@ import (
 	"github.com/bouroo/goAthena/internal/data"
 	"github.com/bouroo/goAthena/internal/mapcache"
 	gonet "github.com/bouroo/goAthena/internal/net"
+	"github.com/bouroo/goAthena/internal/persistence"
 )
 
 // flatGrid is an open 60x60 map: big enough for a 14-cell AOI edge and for a
@@ -502,9 +503,9 @@ func TestDeathDropsAndPickup(t *testing.T) {
 
 	var gotItem uint32
 	var gotAmount uint16
-	s.Pickup(150000, award, func(itemID uint32, amount uint16) (uint32, error) {
+	s.Pickup(150000, award, func(itemID uint32, amount uint16) (persistence.Item, error) {
 		gotItem, gotAmount = itemID, amount
-		return 7, nil
+		return persistence.Item{ID: 7, NameID: itemID, Amount: amount}, nil
 	})
 	// Pickup is posted, so wait for the shard to drain it.
 	s.Call(func() {})
@@ -517,9 +518,9 @@ func TestDeathDropsAndPickup(t *testing.T) {
 
 	// A second pickup of the same (now gone) id is refused, not silently
 	// dropped: the client needs an answer or it can no longer pick up.
-	s.Pickup(150000, award, func(itemID uint32, _ uint16) (uint32, error) {
+	s.Pickup(150000, award, func(itemID uint32, _ uint16) (persistence.Item, error) {
 		t.Fatalf("refused pickup wrote item %d", itemID)
-		return 0, nil
+		return persistence.Item{}, nil
 	})
 	s.Call(func() {})
 }
@@ -547,9 +548,9 @@ func TestPickupRefusesADistantItem(t *testing.T) {
 		drop = id
 	}
 	inserted := false
-	s.Pickup(150000, drop, func(_ uint32, _ uint16) (uint32, error) {
+	s.Pickup(150000, drop, func(_ uint32, _ uint16) (persistence.Item, error) {
 		inserted = true
-		return 1, nil
+		return persistence.Item{ID: 1}, nil
 	})
 	s.Call(func() {})
 	if inserted {

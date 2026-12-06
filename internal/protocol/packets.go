@@ -1197,3 +1197,173 @@ func putCString(b []byte, s string) {
 		b[len(b)-1] = 0
 	}
 }
+
+// CZUseItem is CZ_USE_ITEM at this PACKETVER (0x0439, 8 bytes): the inventory
+// index at offset 2 and the account id at 4, which the fork folds into
+// `n = RFIFOW(...)-2` (clif_parse_UseItem, src/map/clif.cpp:12094).
+type CZUseItem struct{ Index uint16 }
+
+// DecodeCZUseItem parses the 6-byte body.
+func DecodeCZUseItem(body []byte) (CZUseItem, error) {
+	if len(body) != 6 {
+		return CZUseItem{}, errors.New("protocol: CZ_USE_ITEM body must be 6 bytes")
+	}
+	return CZUseItem{Index: binary.LittleEndian.Uint16(body)}, nil
+}
+
+// CZReqWearEquip is CZ_REQ_WEAR_EQUIP_V5 (0x0998): int16 opcode, uint16 index,
+// uint32 position (PACKET_CZ_REQ_WEAR_EQUIP, src/map/packets.hpp:1503-1510).
+// Index is the client-side slot; the server slot is index-2
+// (clif_parse_EquipItem's server_index).
+type CZReqWearEquip struct {
+	Index    uint16
+	Position uint32
+}
+
+// DecodeCZReqWearEquip parses the 6-byte body.
+func DecodeCZReqWearEquip(body []byte) (CZReqWearEquip, error) {
+	if len(body) != 6 {
+		return CZReqWearEquip{}, errors.New("protocol: CZ_REQ_WEAR_EQUIP body must be 6 bytes")
+	}
+	return CZReqWearEquip{
+		Index:    binary.LittleEndian.Uint16(body),
+		Position: binary.LittleEndian.Uint32(body[2:]),
+	}, nil
+}
+
+// CZReqTakeoffEquip is CZ_REQ_TAKEOFF_EQUIP (0x00AB): int16 opcode, uint16
+// index at offset 2 (clif_packetdb.hpp:59). Index is the client-side slot.
+type CZReqTakeoffEquip struct{ Index uint16 }
+
+// DecodeCZReqTakeoffEquip parses the 2-byte body.
+func DecodeCZReqTakeoffEquip(body []byte) (CZReqTakeoffEquip, error) {
+	if len(body) != 2 {
+		return CZReqTakeoffEquip{}, errors.New("protocol: CZ_REQ_TAKEOFF_EQUIP body must be 2 bytes")
+	}
+	return CZReqTakeoffEquip{Index: binary.LittleEndian.Uint16(body)}, nil
+}
+
+// ZCUseItemAck is ZC_USE_ITEM_ACK2 (0x01C8, 15 bytes) from
+// PACKET_ZC_USE_ITEM_ACK (src/map/packets_struct.hpp:2577-2589): int16 index,
+// uint32 itemId, uint32 AID, int16 amount, uint8 result. clif_useitemack writes
+// `index + 2` (client_index) at offset 2.
+type ZCUseItemAck struct {
+	Index  uint16
+	ItemID uint32
+	AID    uint32
+	Amount uint16
+	Result uint8
+}
+
+// Encode writes the packet including its 2-byte opcode.
+func (p ZCUseItemAck) Encode() ([]byte, error) {
+	body := make([]byte, 13)
+	binary.LittleEndian.PutUint16(body[0:], p.Index)
+	binary.LittleEndian.PutUint32(body[2:], p.ItemID)
+	binary.LittleEndian.PutUint32(body[6:], p.AID)
+	binary.LittleEndian.PutUint16(body[10:], p.Amount)
+	body[12] = p.Result
+	return EncodeFrame(HeaderZCUseItemAck, body)
+}
+
+// The ZC_REQ_WEAR_EQUIP_ACK result values for this PACKETVER
+// (clif_equipitemack_flag, src/map/clif.hpp:525-532): the flag is not inverted,
+// 0 is success.
+const (
+	EquipAckOK       uint8 = 0
+	EquipAckLowLevel uint8 = 1
+	EquipAckFail     uint8 = 2
+)
+
+// ZCReqWearEquipAck is ZC_REQ_WEAR_EQUIP_ACK (0x0999, 11 bytes) at
+// PACKETVER_MAIN_NUM >= 20121205 (src/map/packets_struct.hpp:1269-1276): int16
+// index, uint32 wearLocation, uint16 wItemSpriteNumber, uint8 result.
+// clif_equipitemack writes the client index and the item's view sprite only
+// when the slot is EQP_VISIBLE.
+type ZCReqWearEquipAck struct {
+	Index    uint16
+	Location uint32
+	Sprite   uint16
+	Result   uint8
+}
+
+// Encode writes the packet including its 2-byte opcode.
+func (p ZCReqWearEquipAck) Encode() ([]byte, error) {
+	body := make([]byte, 9)
+	binary.LittleEndian.PutUint16(body[0:], p.Index)
+	binary.LittleEndian.PutUint32(body[2:], p.Location)
+	binary.LittleEndian.PutUint16(body[6:], p.Sprite)
+	body[8] = p.Result
+	return EncodeFrame(HeaderZCReqWearEquipAck, body)
+}
+
+// ZCReqTakeoffEquipAck is ZC_REQ_TAKEOFF_EQUIP_ACK (0x099A, 9 bytes) at
+// PACKETVER >= 20130000 (src/map/packets.hpp:1007-1013): uint16 opcode, uint16
+// index, uint32 wearLocation, uint8 flag. clif_unequipitemack inverts success
+// at clif.cpp:4343 for PACKETVER >= 20110824, so the wire flag is !ok — 0 when
+// the item came off.
+type ZCReqTakeoffEquipAck struct {
+	Index    uint16
+	Location uint32
+	Failed   bool
+}
+
+// Encode writes the packet including its 2-byte opcode.
+func (p ZCReqTakeoffEquipAck) Encode() ([]byte, error) {
+	body := make([]byte, 7)
+	binary.LittleEndian.PutUint16(body[0:], p.Index)
+	binary.LittleEndian.PutUint32(body[2:], p.Location)
+	if p.Failed {
+		body[6] = 1
+	}
+	return EncodeFrame(HeaderZCReqTakeoffEquipAck, body)
+}
+
+// ZCStatus is ZC_STATUS (0x00BD, 44 bytes), clif_initialstatus's stat window
+// block (src/map/packets.hpp:909-939; sender src/map/clif.cpp:4120-4165):
+// point u16, then for STR/AGI/VIT/INT/DEX/LUK a stored value and the status
+// points the next one costs, then fourteen int16 — attPower, refiningPower,
+// max/min matk, itemdef/plusdef, mdef/plusmdef, hit, flee, plusflee, crit,
+// aspd, plusaspd.
+type ZCStatus struct {
+	Point uint16
+	// Stats are the six stored values; Need is pc_need_status_point of one.
+	Stats [6]uint8
+	Need  [6]uint8
+	// The derived block, in wire order.
+	Attack   int16
+	Refining int16
+	MaxMatk  int16
+	MinMatk  int16
+	ItemDef  int16
+	PlusDef  int16
+	MDef     int16
+	PlusMDef int16
+	Hit      int16
+	Flee     int16
+	PlusFlee int16
+	Crit     int16
+	ASPD     int16
+	PlusASPD int16
+}
+
+// StatusSize is sizeof(PACKET_ZC_STATUS) at PACKETVER 20250604.
+const StatusSize = 44
+
+// Encode writes the packet including its 2-byte opcode.
+func (p ZCStatus) Encode() ([]byte, error) {
+	body := make([]byte, StatusSize-2)
+	binary.LittleEndian.PutUint16(body[0:], p.Point)
+	for i := range 6 {
+		body[2+2*i] = p.Stats[i]
+		body[3+2*i] = p.Need[i]
+	}
+	derived := []int16{
+		p.Attack, p.Refining, p.MaxMatk, p.MinMatk, p.ItemDef, p.PlusDef,
+		p.MDef, p.PlusMDef, p.Hit, p.Flee, p.PlusFlee, p.Crit, p.ASPD, p.PlusASPD,
+	}
+	for i, v := range derived {
+		binary.LittleEndian.PutUint16(body[14+2*i:], uint16(v)) //nolint:gosec // two's complement by design
+	}
+	return EncodeFrame(HeaderZCStatus, body)
+}

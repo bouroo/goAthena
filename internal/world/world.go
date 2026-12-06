@@ -69,8 +69,14 @@ type Server struct {
 	DropAmount uint16
 	// Mobs and Items are the game data the entity packets and the drop answer
 	// read. Nil is valid; see ShardConfig.
-	Mobs  *data.Mobs
+	Mobs *data.Mobs
+	// Jobs is job_stats.yml plus job_aspd.yml: the per-job max weight and the
+	// base attack delay per weapon type.
+	Jobs  *data.JobStats
 	Items *data.Items
+	// Exp answers the next level's requirement for SP_NEXTBASEEXP and
+	// SP_NEXTJOBEXP. Nil leaves both at 0.
+	Exp *data.ExpTable
 	// Inventory is the repository a pickup persists the item through.
 	Inventory Inventory
 	// Spawn is where a character without a stored position starts. A zero
@@ -86,11 +92,15 @@ type Server struct {
 }
 
 // Inventory is the item repository the role needs: the pickup path writes a
-// row through it, and the status burst sums the same rows for SP_WEIGHT.
-// persistence.Items satisfies both methods.
+// row through it, the status burst sums the same rows for SP_WEIGHT, and an
+// equip, an unequip and an item use rewrite one row. persistence.Items
+// satisfies every method.
 type Inventory interface {
 	InsertInventory(ctx context.Context, charID uint32, it persistence.Item) (uint32, error)
 	Inventory(ctx context.Context, charID uint32) ([]persistence.Item, error)
+	UpdateInventoryAmount(ctx context.Context, id uint32, amount uint16) error
+	UpdateInventoryEquip(ctx context.Context, id uint32, equip uint32) error
+	DeleteInventory(ctx context.Context, id uint32) error
 }
 
 // Spawn is a map position.
@@ -112,6 +122,9 @@ type state struct {
 	headDir   uint16
 	sitting   bool
 	spawned   bool
+	// inv is the character's inventory rows, read once for the status burst
+	// and handed to the shard with the player.
+	inv []persistence.Item
 	// shard is the world this connection is registered in, nil before entry.
 	shard *Shard
 }
@@ -131,27 +144,39 @@ func (s *Server) Handle(sess *gonet.Session, f protocol.Frame) error {
 		return nil
 	}
 
-	switch f.Opcode {
-	case protocol.HeaderCZEnter:
-		return s.handleEnter(sess, st, f)
-	case protocol.HeaderCZLoadEndAck:
-		return s.handleLoadEnd(sess, st)
-	case protocol.HeaderCZRequestWalk:
-		return s.handleWalk(sess, st, f)
-	case protocol.HeaderCZChangeDir:
-		return s.handleChangeDir(sess, st, f)
-	case protocol.HeaderCZActionRequest:
-		return s.handleAction(sess, st, f)
-	case protocol.HeaderCZItemPickup:
-		return s.handlePickup(sess, st, f)
-	case protocol.HeaderCZTickSend:
-		return s.handleTick(sess, st)
-	case protocol.HeaderCZRestart:
-		return s.handleRestart(sess, st, f)
-	case protocol.HeaderPing:
-		return nil
-	default:
-		return fmt.Errorf("world: unexpected opcode 0x%04X", f.Opcode)
+	if h, ok := s.handlers()[f.Opcode]; ok {
+		return h(sess, st, f)
+	}
+	return fmt.Errorf("world: unexpected opcode 0x%04X", f.Opcode)
+}
+
+// frameHandler serves one client packet.
+type frameHandler func(*gonet.Session, *state, protocol.Frame) error
+
+// handlers is the client-to-server dispatch table: one entry per opcode the
+// map role answers, and every entry is a plain method call.
+func (s *Server) handlers() map[uint16]frameHandler {
+	return map[uint16]frameHandler{
+		protocol.HeaderCZEnter: func(sess *gonet.Session, st *state, f protocol.Frame) error {
+			return s.handleEnter(sess, st, f)
+		},
+		protocol.HeaderCZLoadEndAck: func(sess *gonet.Session, st *state, _ protocol.Frame) error {
+			return s.handleLoadEnd(sess, st)
+		},
+		protocol.HeaderCZRequestWalk:     s.handleWalk,
+		protocol.HeaderCZChangeDir:       s.handleChangeDir,
+		protocol.HeaderCZActionRequest:   s.handleAction,
+		protocol.HeaderCZItemPickup:      s.handlePickup,
+		protocol.HeaderCZUseItem:         s.handleUseItem,
+		protocol.HeaderCZReqWearEquip:    s.handleEquip,
+		protocol.HeaderCZReqTakeoffEquip: s.handleUnequip,
+		protocol.HeaderCZTickSend: func(sess *gonet.Session, st *state, _ protocol.Frame) error {
+			return s.handleTick(sess, st)
+		},
+		protocol.HeaderCZRestart: s.handleRestart,
+		protocol.HeaderPing: func(*gonet.Session, *state, protocol.Frame) error {
+			return nil
+		},
 	}
 }
 
@@ -262,7 +287,7 @@ func (s *Server) handleLoadEnd(sess *gonet.Session, st *state) error {
 	}
 	shard.AddPlayer(Player{
 		ID: st.accountID, CharID: st.charID, Name: st.char.Name,
-		Map: st.mapName, Sess: sess, Char: st.char,
+		Map: st.mapName, Sess: sess, Char: st.char, Inventory: st.inv,
 		X: st.x, Y: st.y, Dir: st.dir, Speed: protocol.DefaultWalkSpeed,
 		Entry: entry,
 	})
@@ -301,14 +326,76 @@ func (s *Server) authenticate(ctx context.Context, enter protocol.CZEnter) (pers
 	return ch, 0, nil
 }
 
-// sendStatus is the initial status burst. The values are the ones v1 loads: no
-// item or skill derived stat exists yet, so this is what clif_updatestatus
-// would send from the stored row. Experience rides ZC_LONGLONGPAR_CHANGE
-// (0x0ACB): the 32-bit par change would truncate it.
+// sendStatus is the initial status burst, in clif_initialstatus's order
+// (src/map/clif.cpp:4120-4185): ZC_STATUS first, then one status value per
+// packet. The values are the computed matrix, not the stored row, so the
+// window shows the equipment's contribution.
+//
+// ZC_STATUS is the block the client draws the stat-up buttons and the derived
+// attack/defence column from; the six "need" bytes are pc_need_status_point's
+// cost of one point, and the derived half is pc_leftside_*/pc_rightside_*'s
+// non-renewal macros (src/map/pc.hpp:1260-1280).
 func (s *Server) sendStatus(sess *gonet.Session, st *state) error {
-	ctx := s.context()
 	ch := &st.char
-	speed := protocol.DefaultWalkSpeed
+	rows, err := s.inventory(s.context(), st.charID)
+	if err != nil {
+		s.log().Warn("map: inventory read for the status burst", "char", st.charID, "err", err)
+		rows = nil
+	}
+	st.inv = rows
+	load := loadoutOf(rows, s.Items)
+	load.aspdBase = s.baseASPD(ch.Class, load.weaponType)
+
+	if err := sess.Send(mustEncode(statusPacket(*ch, playerStats(ch, load)))); err != nil {
+		return err
+	}
+	if err := s.sendAttributes(sess, ch, rows); err != nil {
+		return err
+	}
+	if err := s.sendVitals(sess, ch); err != nil {
+		return err
+	}
+	return s.sendExperience(sess, ch)
+}
+
+// sendAttributes is the ZC_COUPLESTATUS block: the six stored attributes and
+// the two weight values, each as a base plus a bonus. plusStatus stays 0
+// because v1 has no buffs; max weight is the job's base plus STR*300
+// (src/map/status.cpp:3663).
+func (s *Server) sendAttributes(sess *gonet.Session, ch *persistence.Character, rows []persistence.Item) error {
+	var weight int32
+	if s.Items != nil {
+		for _, row := range rows {
+			if item, ok := s.Items.Get(row.NameID); ok {
+				weight += int32(item.Weight) * int32(row.Amount) //nolint:gosec // both bounded
+			}
+		}
+	}
+	for _, c := range []protocol.ZCCoupleStatus{
+		{Type: uint32(protocol.SPStr), Base: int32(ch.Str)},
+		{Type: uint32(protocol.SPAgi), Base: int32(ch.Agi)},
+		{Type: uint32(protocol.SPVit), Base: int32(ch.Vit)},
+		{Type: uint32(protocol.SPInt), Base: int32(ch.Int)},
+		{Type: uint32(protocol.SPDex), Base: int32(ch.Dex)},
+		{Type: uint32(protocol.SPLuk), Base: int32(ch.Luk)},
+		{Type: uint32(protocol.SPWeight), Base: weight},
+		{Type: uint32(protocol.SPMaxWeight), Base: s.maxWeight(data.JobName(ch.Class), int32(ch.Str))},
+	} {
+		pkt, err := c.Encode()
+		if err != nil {
+			return err
+		}
+		if err := sess.Send(pkt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// sendVitals is the ZC_PAR_CHANGE block plus Zeny's ZC_LONGPAR_CHANGE:
+// clif_updatestatus routes SP_ZENY there because a par change count is signed
+// 32-bit and the client reads the wire value as a 32-bit amount either way.
+func (s *Server) sendVitals(sess *gonet.Session, ch *persistence.Character) error {
 	// The legacy schema bounds the vitals to smallint/uint32 ranges a client
 	// reads as int32.
 	hp := int32(ch.HP)       //nolint:gosec // see above
@@ -320,37 +407,8 @@ func (s *Server) sendStatus(sess *gonet.Session, st *state) error {
 		}
 		hp = maxHP / 2
 	}
-	// The six attributes and the two weight values ride ZC_COUPLESTATUS: the
-	// status window shows each as a stored base plus a bonus, so a client that
-	// only ever sees ZC_PAR_CHANGE draws an empty STR..LUK panel
-	// (clif_initialstatus -> clif_updatestatus, src/map/clif.cpp:4125).
-	// plusStatus is 0: no equipment or buffs exist yet.
-	weight, maxWeight := s.weights(ctx, st.charID)
-	for _, c := range []protocol.ZCCoupleStatus{
-		{Type: uint32(protocol.SPStr), Base: int32(ch.Str)},
-		{Type: uint32(protocol.SPAgi), Base: int32(ch.Agi)},
-		{Type: uint32(protocol.SPVit), Base: int32(ch.Vit)},
-		{Type: uint32(protocol.SPInt), Base: int32(ch.Int)},
-		{Type: uint32(protocol.SPDex), Base: int32(ch.Dex)},
-		{Type: uint32(protocol.SPLuk), Base: int32(ch.Luk)},
-		// Weight is the inventory sum; max weight is the job's base plus
-		// STR*300 (src/map/status.cpp:3663). The job base needs job_stats.yml,
-		// which nothing loads yet, so max weight is 0 and the panel reads
-		// "0/0": see docs/handoff.md §4.
-		{Type: uint32(protocol.SPWeight), Base: weight},
-		{Type: uint32(protocol.SPMaxWeight), Base: maxWeight},
-	} {
-		pkt, err := c.Encode()
-		if err != nil {
-			return err
-		}
-		if err := sess.Send(pkt); err != nil {
-			return err
-		}
-	}
-
-	par := []protocol.ZCParChange{
-		{Var: protocol.SPSpeed, Value: int32(speed)},
+	for _, p := range []protocol.ZCParChange{
+		{Var: protocol.SPSpeed, Value: int32(protocol.DefaultWalkSpeed)},
 		{Var: protocol.SPMaxHP, Value: maxHP},
 		{Var: protocol.SPHP, Value: hp},
 		{Var: protocol.SPMaxSP, Value: int32(ch.MaxSP)}, //nolint:gosec // see above
@@ -359,8 +417,7 @@ func (s *Server) sendStatus(sess *gonet.Session, st *state) error {
 		{Var: protocol.SPJobLevel, Value: int32(ch.JobLevel)},
 		{Var: protocol.SPStatusPoint, Value: int32(ch.StatusPoint)}, //nolint:gosec // see above
 		{Var: protocol.SPSkillPoint, Value: int32(ch.SkillPoint)},   //nolint:gosec // see above
-	}
-	for _, p := range par {
+	} {
 		pkt, err := p.Encode()
 		if err != nil {
 			return err
@@ -369,25 +426,29 @@ func (s *Server) sendStatus(sess *gonet.Session, st *state) error {
 			return err
 		}
 	}
-	// Zeny goes through ZC_LONGPAR_CHANGE: clif_updatestatus routes SP_ZENY
-	// there because a par change count is signed 32-bit and the wire value is
-	// read as a 32-bit amount by the client either way.
 	zeny, err := protocol.ZCLongParChange{Var: protocol.SPZeny, Value: int32(ch.Zeny)}.Encode() //nolint:gosec // zeny is bounded by the schema
 	if err != nil {
 		return err
 	}
-	if err := sess.Send(zeny); err != nil {
-		return err
-	}
+	return sess.Send(zeny)
+}
 
-	// Experience is 64-bit and rides ZC_LONGLONGPAR_CHANGE. The two NEXT*
-	// values need job_exp.yml, which nothing loads into this role yet (there
-	// is no data-directory setting and third_party/ is out of the image
-	// build context), so only the stored totals go out; M7 adds the table and
-	// the two requirement packets with it.
+// sendExperience is the ZC_LONGLONGPAR_CHANGE block: the two stored totals and
+// the two requirements job_exp.yml answers for SP_NEXTBASEEXP/SP_NEXTJOBEXP.
+// pc_nextbaseexp/pc_nextjobexp return 0 past the table, which is what an absent
+// table reports too.
+func (s *Server) sendExperience(sess *gonet.Session, ch *persistence.Character) error {
+	var nextBase, nextJob uint64
+	if s.Exp != nil {
+		job := data.JobName(ch.Class)
+		nextBase = s.Exp.BaseToNextLevel(job, int(ch.BaseLevel))
+		nextJob = s.Exp.JobToNextLevel(job, int(ch.JobLevel))
+	}
 	for _, p := range []protocol.ZCLongLongParChange{
-		{Var: protocol.SPBaseExp, Value: int64(min(ch.BaseExp, math.MaxInt64))}, //nolint:gosec // clamped above
-		{Var: protocol.SPJobExp, Value: int64(min(ch.JobExp, math.MaxInt64))},   //nolint:gosec // clamped above
+		{Var: protocol.SPBaseExp, Value: int64(min(ch.BaseExp, math.MaxInt64))},   //nolint:gosec // clamped above
+		{Var: protocol.SPJobExp, Value: int64(min(ch.JobExp, math.MaxInt64))},     //nolint:gosec // clamped above
+		{Var: protocol.SPNextBaseExp, Value: int64(min(nextBase, math.MaxInt64))}, //nolint:gosec // clamped above
+		{Var: protocol.SPNextJobExp, Value: int64(min(nextJob, math.MaxInt64))},   //nolint:gosec // clamped above
 	} {
 		pkt, err := p.Encode()
 		if err != nil {
@@ -398,6 +459,43 @@ func (s *Server) sendStatus(sess *gonet.Session, st *state) error {
 		}
 	}
 	return nil
+}
+
+// mustEncode is for a packet whose layout is fixed by the protocol package, so
+// encoding cannot fail; a failure would be a programming error the tests catch.
+func mustEncode(pkt interface{ Encode() ([]byte, error) }) []byte {
+	raw, err := pkt.Encode()
+	if err != nil {
+		panic(err)
+	}
+	return raw
+}
+
+// maxWeight is status_calc_weight's `job_db.get_maxWeight(...) + str*300`
+// (src/map/status.cpp:3663). A job the table does not claim reports 0, which is
+// what JobDatabase::get_maxWeight returns for an unknown job (pc.cpp:8749).
+func (s *Server) maxWeight(job string, str int32) int32 {
+	var base int
+	if s.Jobs != nil {
+		base = s.Jobs.MaxWeight(job)
+	}
+	return int32(base) + str*300 //nolint:gosec // the YAML weight is bounded
+}
+
+// baseASPD is the job's attack delay for a weapon type, from job_aspd.yml.
+func (s *Server) baseASPD(class uint16, weapon string) int32 {
+	if s.Jobs == nil {
+		return fistASPD
+	}
+	return int32(s.Jobs.BaseASPD(data.JobName(class), weapon)) //nolint:gosec // a YAML delay
+}
+
+// inventory reads a character's rows, treating a nil repository as empty.
+func (s *Server) inventory(ctx context.Context, charID uint32) ([]persistence.Item, error) {
+	if s.Inventory == nil {
+		return nil, nil
+	}
+	return s.Inventory.Inventory(ctx, charID)
 }
 
 // standEntry is the ZC_NOTIFY_STANDENTRY11 that makes the character appear.
@@ -549,13 +647,14 @@ func (s *Server) handlePickup(_ *gonet.Session, st *state, f protocol.Frame) err
 		return err
 	}
 	charID := st.charID
-	st.shard.Pickup(charID, pickup.ID, func(itemID uint32, amount uint16) (uint32, error) {
+	st.shard.Pickup(charID, pickup.ID, func(itemID uint32, amount uint16) (persistence.Item, error) {
 		if s.Inventory == nil {
-			return 0, errors.New("world: no inventory repository configured")
+			return persistence.Item{}, errors.New("world: no inventory repository configured")
 		}
-		return s.Inventory.InsertInventory(s.context(), charID, persistence.Item{
-			NameID: itemID, Amount: amount, Identify: 1,
-		})
+		row := persistence.Item{NameID: itemID, Amount: amount, Identify: 1}
+		id, err := s.Inventory.InsertInventory(s.context(), charID, row)
+		row.ID = id
+		return row, err
 	})
 	return nil
 }
@@ -655,27 +754,70 @@ func (s *Server) save(ctx context.Context, st *state) error {
 	return nil
 }
 
-// weights is the inventory load and the maximum weight the status window
-// shows. Weight is the sum of the stored stacks' itemdb weights, the loop
-// status.cpp:3665 runs at auth. Max weight needs the job's base weight
-// (job_stats.yml, not loaded here) plus STR*300, so it stays 0 until M7.
-func (s *Server) weights(ctx context.Context, charID uint32) (weight, maxWeight int32) {
-	if s.Inventory == nil || s.Items == nil {
-		return 0, 0
+// serverIndex is clif.cpp's server_index: the client's inventory slot minus the
+// two the client reserves at the front.
+func serverIndex(client uint16) int { return int(client) - 2 }
+
+// handleUseItem is CZ_USE_ITEM: the shard owns the inventory, the heal and the
+// row write. The repository call travels as a closure, because the shard must
+// not hold a database handle.
+func (s *Server) handleUseItem(_ *gonet.Session, st *state, f protocol.Frame) error {
+	if !st.authed || st.shard == nil {
+		return nil
 	}
-	rows, err := s.Inventory.Inventory(ctx, charID)
+	use, err := protocol.DecodeCZUseItem(f.Body)
 	if err != nil {
-		s.log().Warn("map: inventory read for weight", "char", charID, "err", err)
-		return 0, 0
+		return err
 	}
-	for _, row := range rows {
-		item, ok := s.Items.Get(row.NameID)
-		if !ok {
-			continue
+	ctx := s.context()
+	st.shard.UseItem(st.accountID, serverIndex(use.Index), func(row persistence.Item, amount uint16, remove bool) error {
+		if s.Inventory == nil {
+			return errors.New("world: no inventory repository configured")
 		}
-		weight += int32(item.Weight) * int32(row.Amount) //nolint:gosec // both bounded by the schema
+		if remove {
+			return s.Inventory.DeleteInventory(ctx, row.ID)
+		}
+		return s.Inventory.UpdateInventoryAmount(ctx, row.ID, amount)
+	})
+	return nil
+}
+
+// handleEquip is CZ_REQ_WEAR_EQUIP.
+func (s *Server) handleEquip(_ *gonet.Session, st *state, f protocol.Frame) error {
+	if !st.authed || st.shard == nil {
+		return nil
 	}
-	return weight, 0
+	req, err := protocol.DecodeCZReqWearEquip(f.Body)
+	if err != nil {
+		return err
+	}
+	ctx := s.context()
+	st.shard.Equip(st.accountID, serverIndex(req.Index), req.Position, func(row persistence.Item, equip uint32) error {
+		if s.Inventory == nil {
+			return errors.New("world: no inventory repository configured")
+		}
+		return s.Inventory.UpdateInventoryEquip(ctx, row.ID, equip)
+	})
+	return nil
+}
+
+// handleUnequip is CZ_REQ_TAKEOFF_EQUIP.
+func (s *Server) handleUnequip(_ *gonet.Session, st *state, f protocol.Frame) error {
+	if !st.authed || st.shard == nil {
+		return nil
+	}
+	req, err := protocol.DecodeCZReqTakeoffEquip(f.Body)
+	if err != nil {
+		return err
+	}
+	ctx := s.context()
+	st.shard.Unequip(st.accountID, serverIndex(req.Index), func(row persistence.Item, equip uint32) error {
+		if s.Inventory == nil {
+			return errors.New("world: no inventory repository configured")
+		}
+		return s.Inventory.UpdateInventoryEquip(ctx, row.ID, equip)
+	})
+	return nil
 }
 
 // refuse answers a CZ_ENTER the fork rejects: 0x006A with the error code at
