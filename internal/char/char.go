@@ -55,6 +55,13 @@ type Accounts interface {
 	ByID(ctx context.Context, accountID uint32) (persistence.Account, error)
 }
 
+// The delete-key modes, from the fork's char.hpp. rAthena's char_del_option
+// picks one of them; char_athena.conf sets 2.
+const (
+	deleteByEmail     uint8 = 1
+	deleteByBirthdate uint8 = 2
+)
+
 // Server serves the char role.
 type Server struct {
 	// Characters reads and writes the legacy character tables.
@@ -68,6 +75,10 @@ type Server struct {
 	// CharSlots is the number of slots an account may use. Zero means
 	// MinChars.
 	CharSlots uint8
+	// DeleteOption is the delete-key mode: deleteByEmail or
+	// deleteByBirthdate. Zero means deleteByBirthdate, which is what the
+	// fork's char_athena.conf selects.
+	DeleteOption uint8
 	// Context bounds the work done for one client.
 	Context context.Context
 	// Log receives the server's own events.
@@ -359,7 +370,7 @@ func (s *Server) handleDelete(sess *gonet.Session, st *state, f protocol.Frame) 
 	if err != nil {
 		return err
 	}
-	if !deleteKeyMatches(del.Key, acc) {
+	if !deleteKeyMatches(s.deleteOption(), del.Key, acc) {
 		return s.refuseDelete(sess, refuseDeleteWrongKey)
 	}
 
@@ -413,6 +424,15 @@ func (s *Server) refuseDelete(sess *gonet.Session, code uint8) error {
 	return sess.Send(pkt)
 }
 
+// deleteOption is the mode the server is configured with. Zero means the
+// birthdate, which is the fork's default at this PACKETVER.
+func (s *Server) deleteOption() uint8 {
+	if s.DeleteOption == deleteByEmail {
+		return deleteByEmail
+	}
+	return deleteByBirthdate
+}
+
 // charSlots is the number of slots an account may use. The account row
 // decides, capped to the slots the client supports; a row without a value
 // gets the default.
@@ -451,24 +471,34 @@ func validName(name string) bool {
 	return true
 }
 
-// deleteKeyMatches checks the key the client sent with the account's e-mail
-// address or birthdate. Clients send the birthdate in a few shapes, so all
-// of them are accepted.
-func deleteKeyMatches(key string, acc persistence.Account) bool {
+// deleteKeyMatches checks the key the client sent against the account's
+// e-mail address or birthdate, the way rAthena's chclif_delchar_check does.
+//
+// rAthena picks one of the two by the server's char_del_option: 1 is the
+// e-mail, 2 is the birthdate. The birthdate key is the stored YYYY-MM-DD
+// with the century cut off, dashes kept: YY-MM-DD.
+func deleteKeyMatches(option uint8, key string, acc persistence.Account) bool {
 	if key == "" {
 		return false
 	}
-	if acc.Email != "" && strings.EqualFold(key, acc.Email) {
-		return true
+	switch option {
+	case deleteByEmail:
+		return acc.Email != "" && strings.EqualFold(key, acc.Email)
+	case deleteByBirthdate:
+		if !acc.Birthdate.Valid {
+			// An account without a birthdate cannot be deleted by one.
+			return false
+		}
+		stored := acc.Birthdate.Time.Format("2006-01-02")
+		if len(stored) < 10 {
+			return false
+		}
+		// rAthena compares against birthdate+2: the YYMMDD tail of the
+		// stored YYYY-MM-DD, keeping the dashes.
+		return key == stored[2:]
+	default:
+		return false
 	}
-	birthdate := acc.Birthdate.Time.Format("2006-01-02")
-	if birthdate != "" && key == birthdate {
-		return true
-	}
-	if len(birthdate) == 10 && key == birthdate[2:] {
-		return true
-	}
-	return false
 }
 
 // sexLetter maps the sex number the client sends to the letter the table

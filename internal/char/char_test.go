@@ -2,6 +2,7 @@ package char
 
 import (
 	"context"
+	"database/sql"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -127,6 +128,7 @@ func newServer(t *testing.T) (*gonet.Server, *fakeCharacters) {
 		Accounts: &fakeAccounts{acc: persistence.Account{
 			AccountID: testAccountID, UserID: "hero", Sex: "M", Email: "hero@example.com",
 			CharacterSlots: 15,
+			Birthdate:      sql.NullTime{Time: time.Date(2000, 3, 17, 0, 0, 0, 0, time.UTC), Valid: true},
 		}},
 		Sessions: store,
 		Zones: zone.New(map[string]zone.Endpoint{
@@ -421,26 +423,39 @@ func TestCharMakeRefusesTakenName(t *testing.T) {
 	}
 }
 
-func TestCharDeleteAcceptsAccountEmail(t *testing.T) {
-	gs, _ := newServer(t)
-	conn := dial(t, gs)
-
-	connect(t, conn)
-	echo := make([]byte, 4)
-	readFull(t, conn, echo)
-	for range 4 {
-		readPacket(t, conn)
-	}
-
+// sendDelete sends the CH_DELETE_CHAR packet with the given key.
+func sendDelete(t *testing.T, conn net.Conn, key string) {
+	t.Helper()
 	body := make([]byte, 54)
 	binary.LittleEndian.PutUint32(body[0:], 150000)
-	copy(body[4:], "hero@example.com")
+	copy(body[4:], key)
 	pkt := make([]byte, 2+len(body))
 	binary.LittleEndian.PutUint16(pkt, protocol.HeaderCHDeleteChar)
 	copy(pkt[2:], body)
 	if _, err := conn.Write(pkt); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// connectAndDrain connects and reads the whole character list.
+func connectAndDrain(t *testing.T, conn net.Conn) {
+	t.Helper()
+	connect(t, conn)
+	echo := make([]byte, 4)
+	readFull(t, conn, echo)
+	for range 4 {
+		readPacket(t, conn)
+	}
+}
+
+// The fork's char_athena.conf sets char_del_option 2, the birthdate. The
+// client sends the YYMMDD tail of the stored date.
+func TestCharDeleteAcceptsBirthdate(t *testing.T) {
+	gs, _ := newServer(t)
+	conn := dial(t, gs)
+
+	connectAndDrain(t, conn)
+	sendDelete(t, conn, "00-03-17")
 
 	opcode, _ := readPacket(t, conn)
 	if opcode != protocol.HeaderHCAcceptDelete {
@@ -448,26 +463,44 @@ func TestCharDeleteAcceptsAccountEmail(t *testing.T) {
 	}
 }
 
+// The e-mail mode is selected by the server's char_del_option.
+func TestCharDeleteAcceptsAccountEmailInEmailMode(t *testing.T) {
+	gs, _ := newServer(t)
+	gs.Handler.(*Server).DeleteOption = deleteByEmail
+	conn := dial(t, gs)
+
+	connectAndDrain(t, conn)
+	sendDelete(t, conn, "hero@example.com")
+
+	opcode, _ := readPacket(t, conn)
+	if opcode != protocol.HeaderHCAcceptDelete {
+		t.Fatalf("opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCAcceptDelete)
+	}
+}
+
+// In the birthdate mode the e-mail is not the key.
+func TestCharDeleteRefusesEmailInBirthdateMode(t *testing.T) {
+	gs, _ := newServer(t)
+	conn := dial(t, gs)
+
+	connectAndDrain(t, conn)
+	sendDelete(t, conn, "hero@example.com")
+
+	opcode, resp := readPacket(t, conn)
+	if opcode != protocol.HeaderHCRefuseDelete {
+		t.Fatalf("opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCRefuseDelete)
+	}
+	if resp[0] != refuseDeleteWrongKey {
+		t.Fatalf("error = %d, want %d", resp[0], refuseDeleteWrongKey)
+	}
+}
+
 func TestCharDeleteRefusesWrongKey(t *testing.T) {
 	gs, _ := newServer(t)
 	conn := dial(t, gs)
 
-	connect(t, conn)
-	echo := make([]byte, 4)
-	readFull(t, conn, echo)
-	for range 4 {
-		readPacket(t, conn)
-	}
-
-	body := make([]byte, 54)
-	binary.LittleEndian.PutUint32(body[0:], 150000)
-	copy(body[4:], "someone@example.com")
-	pkt := make([]byte, 2+len(body))
-	binary.LittleEndian.PutUint16(pkt, protocol.HeaderCHDeleteChar)
-	copy(pkt[2:], body)
-	if _, err := conn.Write(pkt); err != nil {
-		t.Fatal(err)
-	}
+	connectAndDrain(t, conn)
+	sendDelete(t, conn, "99-13-31")
 
 	opcode, resp := readPacket(t, conn)
 	if opcode != protocol.HeaderHCRefuseDelete {
