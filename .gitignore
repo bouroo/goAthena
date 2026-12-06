@@ -25,6 +25,7 @@ coverage.*
 
 # Dependency directories
 vendor/
+third_party/
 .kilo/node_modules
 
 # IDE
