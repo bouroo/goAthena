@@ -507,6 +507,18 @@ func DecodeCZChangeDir(body []byte) (CZChangeDir, error) {
 	return CZChangeDir{HeadDir: uint16(body[0]), Dir: body[2]}, nil
 }
 
+// CZItemPickup asks for the floor item with this object id (CZ_ITEM_PICKUP,
+// 0x0933 at this PACKETVER: 6 bytes, the id at offset 2).
+type CZItemPickup struct{ ID uint32 }
+
+// DecodeCZItemPickup parses the 4-byte body.
+func DecodeCZItemPickup(body []byte) (CZItemPickup, error) {
+	if len(body) != 4 {
+		return CZItemPickup{}, errors.New("protocol: CZ_ITEM_PICKUP body must be 4 bytes")
+	}
+	return CZItemPickup{ID: binary.LittleEndian.Uint32(body)}, nil
+}
+
 // CZActionRequest is a basic attack or skill request.
 type CZActionRequest struct {
 	TargetID uint32
@@ -699,10 +711,12 @@ func (p ZCNotifyTime) Encode() ([]byte, error) {
 	return out, nil
 }
 
-// The ZC_NOTIFY_ACT type values clif_sitting and clif_standing use.
+// The ZC_NOTIFY_ACT type values M5 sends: clif_takeitem, clif_sitting and
+// clif_standing (src/map/clif.hpp:691 enum e_damage_type).
 const (
-	ActSitDown uint8 = 2
-	ActStandUp uint8 = 3
+	ActPickupItem uint8 = 1
+	ActSitDown    uint8 = 2
+	ActStandUp    uint8 = 3
 )
 
 // ZCNotifyAct is the 34-byte PACKET_ZC_NOTIFY_ACT. The sit/stand notification
@@ -738,13 +752,16 @@ func (p ZCNotifyAct) Encode() ([]byte, error) {
 }
 
 // ZCStandEntry is ZC_NOTIFY_STANDENTRY11 (packet_idle_unit). Offsets below are
-// from the packed struct at PACKETVER 20250604: AID@5 GID@9 speed@13
-// bodyState@15 healthState@17 effectState@19 job@23 head@25 weapon@27 shield@31
-// accessory@35 accessory2@37 accessory3@39 headpalette@41 bodypalette@43
-// headDir@45 robe@47 GUID@49 GEmblemVer@53 honor@55 virtue@57 isPKModeON@61
-// sex@62 PosDir@63 xSize@66 ySize@67 state@68 clevel@69 font@71 maxHP@73 HP@77
-// isBoss@81 body@82 name@84, sizeof 108.
+// from the packed struct at PACKETVER 20250604: objecttype@4 (first body byte;
+// 0x0 PC_TYPE, 0x5 NPC_MOB_TYPE from clif_bl_type, src/map/clif.cpp:345) AID@5
+// GID@9 speed@13 bodyState@15 healthState@17 effectState@19 job@23 head@25
+// weapon@27 shield@31 accessory@35 accessory2@37 accessory3@39 headpalette@41
+// bodypalette@43 headDir@45 robe@47 GUID@49 GEmblemVer@53 honor@55 virtue@57
+// isPKModeON@61 sex@62 PosDir@63 xSize@66 ySize@67 state@68 clevel@69 font@71
+// maxHP@73 HP@77 isBoss@81 body@82 name@84, sizeof 108.
 type ZCStandEntry struct {
+	// ObjectType is clif_bl_type's byte: 0 for a player, 5 for a mob.
+	ObjectType  uint8
 	ID          uint32 // AID, the entity id
 	GID         uint32 // char id for a player
 	Speed       uint16
@@ -789,7 +806,7 @@ const StandEntrySize = 108
 // Encode writes the packet including its 2-byte opcode and the length prefix.
 func (p ZCStandEntry) Encode() ([]byte, error) {
 	body := make([]byte, StandEntrySize-4)
-	body[0] = 0 // objecttype: PC_TYPE
+	body[0] = p.ObjectType
 	binary.LittleEndian.PutUint32(body[1:], p.ID)
 	binary.LittleEndian.PutUint32(body[5:], p.GID)
 	binary.LittleEndian.PutUint16(body[9:], p.Speed)
@@ -825,6 +842,205 @@ func (p ZCStandEntry) Encode() ([]byte, error) {
 	binary.LittleEndian.PutUint16(body[78:], p.Body)
 	putCString(body[80:80+NameLength], p.Name)
 	return EncodeFrame(HeaderZCNotifyStandEntry, body)
+}
+
+// ZCMoveEntry is ZC_NOTIFY_MOVEENTRY11 (packet_unit_walking), the walking form
+// of the unit entry: clif_set_unit_walking sends it instead of the idle entry
+// when the actor is mid-path. Offsets are from the packed struct at PACKETVER
+// 20250604, measured with offsetof: opcode@0, packetLength@2, objecttype@4,
+// AID@5 GID@9 speed@13 bodyState@15 healthState@17 effectState@19 job@23 head@25
+// weapon@27 shield@31 accessory@35 moveStartTime@37 accessory2@41 accessory3@43
+// headpalette@45 bodypalette@47 headDir@49 robe@51 GUID@53 GEmblemVer@57
+// honor@59 virtue@61 isPKModeON@65 sex@66 MoveData@67 xSize@73 ySize@74
+// clevel@75 font@77 maxHP@79 HP@83 isBoss@87 body@88 name@90, sizeof 114.
+type ZCMoveEntry struct {
+	ObjectType    uint8
+	ID            uint32
+	GID           uint32
+	Speed         uint16
+	BodyState     uint16
+	HealthState   uint16
+	EffectState   int32
+	Job           uint16
+	Head          uint16
+	Weapon        uint32
+	Shield        uint32
+	Accessory     uint16
+	MoveStartTime uint32
+	Accessory2    uint16
+	Accessory3    uint16
+	HeadPalette   uint16
+	BodyPalette   uint16
+	HeadDir       uint16
+	Robe          uint16
+	GuildID       uint32
+	GEmblemVer    uint16
+	Honor         uint16
+	Virtue        int32
+	IsPKModeOn    uint8
+	Sex           uint8
+	// FromX/FromY and ToX/ToY are the two ends of the step, packed by
+	// WBUFPOS2 (PackMoveData); the client interpolates between them.
+	FromX, FromY uint16
+	ToX, ToY     uint16
+	XSize        uint8
+	YSize        uint8
+	Level        uint16
+	Font         uint16
+	MaxHP        int32
+	HP           int32
+	IsBoss       uint8
+	Body         uint16
+	Name         string
+}
+
+// MoveEntrySize is sizeof(packet_unit_walking) at PACKETVER 20250604.
+const MoveEntrySize = 114
+
+// Encode writes the packet including its 2-byte opcode and the length prefix.
+func (p ZCMoveEntry) Encode() ([]byte, error) {
+	body := make([]byte, MoveEntrySize-4)
+	body[0] = p.ObjectType
+	binary.LittleEndian.PutUint32(body[1:], p.ID)
+	binary.LittleEndian.PutUint32(body[5:], p.GID)
+	binary.LittleEndian.PutUint16(body[9:], p.Speed)
+	binary.LittleEndian.PutUint16(body[11:], p.BodyState)
+	binary.LittleEndian.PutUint16(body[13:], p.HealthState)
+	binary.LittleEndian.PutUint32(body[15:], uint32(p.EffectState)) //nolint:gosec // two's complement by design
+	binary.LittleEndian.PutUint16(body[19:], p.Job)
+	binary.LittleEndian.PutUint16(body[21:], p.Head)
+	binary.LittleEndian.PutUint32(body[23:], p.Weapon)
+	binary.LittleEndian.PutUint32(body[27:], p.Shield)
+	binary.LittleEndian.PutUint16(body[31:], p.Accessory)
+	binary.LittleEndian.PutUint32(body[33:], p.MoveStartTime)
+	binary.LittleEndian.PutUint16(body[37:], p.Accessory2)
+	binary.LittleEndian.PutUint16(body[39:], p.Accessory3)
+	binary.LittleEndian.PutUint16(body[41:], p.HeadPalette)
+	binary.LittleEndian.PutUint16(body[43:], p.BodyPalette)
+	binary.LittleEndian.PutUint16(body[45:], p.HeadDir)
+	binary.LittleEndian.PutUint16(body[47:], p.Robe)
+	binary.LittleEndian.PutUint32(body[49:], p.GuildID)
+	binary.LittleEndian.PutUint16(body[53:], p.GEmblemVer)
+	binary.LittleEndian.PutUint16(body[55:], p.Honor)
+	binary.LittleEndian.PutUint32(body[57:], uint32(p.Virtue)) //nolint:gosec // two's complement by design
+	body[61] = p.IsPKModeOn
+	body[62] = p.Sex
+	PackMoveData(body[63:69], p.FromX, p.FromY, p.ToX, p.ToY, 8, 8)
+	body[69] = p.XSize
+	body[70] = p.YSize
+	binary.LittleEndian.PutUint16(body[71:], p.Level)
+	binary.LittleEndian.PutUint16(body[73:], p.Font)
+	binary.LittleEndian.PutUint32(body[75:], uint32(p.MaxHP)) //nolint:gosec // two's complement by design
+	binary.LittleEndian.PutUint32(body[79:], uint32(p.HP))    //nolint:gosec // same
+	body[83] = p.IsBoss
+	binary.LittleEndian.PutUint16(body[84:], p.Body)
+	putCString(body[86:86+NameLength], p.Name)
+	return EncodeFrame(HeaderZCNotifyMoveEntry, body)
+}
+
+// ZCItemEntry is ZC_ITEM_ENTRY (0x009D): one floor item, sent to one client.
+// Offsets from PACKET_ZC_ITEM_ENTRY at PACKETVER 20250604: AID@2 itemId@6
+// identify@10 x@11 y@13 amount@15 subX@17 subY@18, sizeof 19.
+type ZCItemEntry struct {
+	AID      uint32
+	ItemID   uint32
+	Identify uint8
+	X, Y     uint16
+	Amount   uint16
+	SubX     uint8
+	SubY     uint8
+}
+
+// Encode writes the packet including its 2-byte opcode.
+func (p ZCItemEntry) Encode() ([]byte, error) {
+	body := make([]byte, 17)
+	binary.LittleEndian.PutUint32(body[0:], p.AID)
+	binary.LittleEndian.PutUint32(body[4:], p.ItemID)
+	body[8] = p.Identify
+	binary.LittleEndian.PutUint16(body[9:], p.X)
+	binary.LittleEndian.PutUint16(body[11:], p.Y)
+	binary.LittleEndian.PutUint16(body[13:], p.Amount)
+	body[15] = p.SubX
+	body[16] = p.SubY
+	return EncodeFrame(HeaderZCItemEntry, body)
+}
+
+// ZCItemFallEntry is ZC_ITEM_FALL_ENTRY (dropflooritemType, 0x0ADD): the drop
+// animation, sent to the area. Offsets from packet_dropflooritem at PACKETVER
+// 20250604: ITAID@2 ITID@6 type@10 IsIdentified@12 xPos@13 yPos@15 subX@17
+// subY@18 count@19 showdropeffect@21 dropeffectmode@22, sizeof 24.
+type ZCItemFallEntry struct {
+	AID        uint32
+	ItemID     uint32
+	ItemType   uint16
+	Identify   uint8
+	X, Y       uint16
+	SubX       uint8
+	SubY       uint8
+	Amount     uint16
+	ShowEffect uint8
+	EffectMode uint16
+}
+
+// Encode writes the packet including its 2-byte opcode.
+func (p ZCItemFallEntry) Encode() ([]byte, error) {
+	body := make([]byte, 22)
+	binary.LittleEndian.PutUint32(body[0:], p.AID)
+	binary.LittleEndian.PutUint32(body[4:], p.ItemID)
+	binary.LittleEndian.PutUint16(body[8:], p.ItemType)
+	body[10] = p.Identify
+	binary.LittleEndian.PutUint16(body[11:], p.X)
+	binary.LittleEndian.PutUint16(body[13:], p.Y)
+	body[15] = p.SubX
+	body[16] = p.SubY
+	binary.LittleEndian.PutUint16(body[17:], p.Amount)
+	body[19] = p.ShowEffect
+	binary.LittleEndian.PutUint16(body[20:], p.EffectMode)
+	return EncodeFrame(HeaderZCItemFallEntry, body)
+}
+
+// ZCItemDisappear is ZC_ITEM_DISAPPEAR (0x00A1): a floor item left the
+// client's view. packetType@0, itemAid@2, sizeof 6.
+type ZCItemDisappear struct{ AID uint32 }
+
+// Encode writes the packet including its 2-byte opcode.
+func (p ZCItemDisappear) Encode() ([]byte, error) {
+	body := make([]byte, 4)
+	binary.LittleEndian.PutUint32(body, p.AID)
+	return EncodeFrame(HeaderZCItemDisappear, body)
+}
+
+// ZCItemPickupAck is ZC_ITEM_PICKUP_ACK (0x0B41), the answer to
+// CZ_ITEM_PICKUP; result 0 is success and 6 is the fork's refusal
+// (clif_additem's fail argument, src/map/clif.cpp:12054). Offsets from
+// PACKET_ZC_ITEM_PICKUP_ACK at PACKETVER_MAIN_NUM 20250604: index@2 count@4
+// nameid@6 identified@10 damaged@11 slot@12 (4x uint32) location@28 type@32
+// result@33 HireExpireDate@34 bindOnEquipType@38 option_data@40 (5 x 5 bytes)
+// favorite@65 look@66 refiningLevel@68 grade@69, sizeof 70.
+type ZCItemPickupAck struct {
+	Index      uint16
+	Amount     uint16
+	ItemID     uint32
+	Identified uint8
+	Damaged    uint8
+	Location   uint32
+	Type       uint8
+	Result     uint8
+}
+
+// Encode writes the packet including its 2-byte opcode.
+func (p ZCItemPickupAck) Encode() ([]byte, error) {
+	body := make([]byte, 68)
+	binary.LittleEndian.PutUint16(body[0:], p.Index)
+	binary.LittleEndian.PutUint16(body[2:], p.Amount)
+	binary.LittleEndian.PutUint32(body[4:], p.ItemID)
+	body[8] = p.Identified
+	body[9] = p.Damaged
+	// slot[4] at 10 stays zero: no cards.
+	binary.LittleEndian.PutUint32(body[26:], p.Location)
+	body[30] = p.Type
+	body[31] = p.Result
+	return EncodeFrame(HeaderZCItemPickupAck, body)
 }
 
 // HCACceptEnter2 tells the client how the character slots are laid out. It

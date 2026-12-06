@@ -287,8 +287,57 @@ func enterWalk(mapAddr string, aid, charID, authCode uint32, sex uint8, name str
 		uint16(body[59])<<2|uint16(body[60])>>6,
 		uint16(body[60]&0x3f)<<4|uint16(body[61])>>4, len(body))
 
+	// Everything the shard sends after the stand entry is the area: the
+	// entities already in view. M5's evidence is a mob among them.
+	reportArea(conn)
+
 	// One cell east, packed the way the client packs RBUFPOS.
 	return walkOne(conn, x, y)
+}
+
+// reportArea drains the area burst that follows the stand entry and prints what
+// is in view. A map with no spawns sends nothing, so a read timeout is the
+// expected end of the burst, not an error.
+func reportArea(conn net.Conn) {
+	for {
+		if err := conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond)); err != nil {
+			return
+		}
+		head := make([]byte, 2)
+		if _, err := io.ReadFull(conn, head); err != nil {
+			return
+		}
+		opcode := binary.LittleEndian.Uint16(head)
+		switch opcode {
+		case 0x09FF:
+			lenBuf := make([]byte, 2)
+			if _, err := io.ReadFull(conn, lenBuf); err != nil {
+				return
+			}
+			body := make([]byte, int(binary.LittleEndian.Uint16(lenBuf))-4)
+			if _, err := io.ReadFull(conn, body); err != nil {
+				return
+			}
+			kind := "player"
+			if body[0] == 5 {
+				kind = "mob"
+			}
+			fmt.Printf("area: %s %s at %d,%d\n", kind, cString(body[80:104]),
+				uint16(body[59])<<2|uint16(body[60])>>6,
+				uint16(body[60]&0x3f)<<4|uint16(body[61])>>4)
+		case 0x009D:
+			body := make([]byte, 17)
+			if _, err := io.ReadFull(conn, body); err != nil {
+				return
+			}
+			fmt.Printf("area: floor item %d x%d at %d,%d\n",
+				binary.LittleEndian.Uint32(body[4:]), binary.LittleEndian.Uint16(body[13:]),
+				binary.LittleEndian.Uint16(body[9:]), binary.LittleEndian.Uint16(body[11:]))
+		default:
+			fmt.Printf("area: packet 0x%04X\n", opcode)
+			return
+		}
+	}
 }
 
 // walkOne requests the cell east of x,y and prints the move notification.

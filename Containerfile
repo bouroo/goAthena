@@ -14,6 +14,7 @@ WORKDIR /app
 COPY --from=build /out/goathena /goathena
 COPY --from=build /out/healthcheck /healthcheck
 COPY --from=build /src/config.yaml /app/config.yaml
+COPY --from=build /src/spawns /app/spawns
 # The game data (db/pre-re) lives in the third_party submodule, which stays out
 # of the build context: it carries the multi-GB client assets. The map role
 # reads it from the mounted volume at /app/db/pre-re.

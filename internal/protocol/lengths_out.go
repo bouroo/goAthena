@@ -38,7 +38,12 @@ var outgoingLengths = map[uint16]int{
 	// amount. PACKETVER_MAIN_NUM >= 20170906 declares no length field.
 	HeaderZCLongLongParChange: 12,
 	HeaderZCNotifyAct:         34,
-	// ZC_NOTIFY_STANDENTRY11 carries its own length. Its body is the packed
-	// packet_idle_unit, 108 bytes of fixed fields plus name[24].
+	// ZC_NOTIFY_STANDENTRY11 and ZC_NOTIFY_MOVEENTRY11 carry their own
+	// length: 108 and 114 bytes of the packed unit structs.
 	HeaderZCNotifyStandEntry: -1,
+	HeaderZCNotifyMoveEntry:  -1,
+	HeaderZCItemEntry:        19,
+	HeaderZCItemFallEntry:    24,
+	HeaderZCItemDisappear:    6,
+	HeaderZCItemPickupAck:    70,
 }

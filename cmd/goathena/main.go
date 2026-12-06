@@ -20,6 +20,7 @@ import (
 	"github.com/bouroo/goAthena/internal/auth"
 	"github.com/bouroo/goAthena/internal/char"
 	"github.com/bouroo/goAthena/internal/config"
+	"github.com/bouroo/goAthena/internal/data"
 	"github.com/bouroo/goAthena/internal/mapcache"
 	gonet "github.com/bouroo/goAthena/internal/net"
 	"github.com/bouroo/goAthena/internal/persistence"
@@ -279,15 +280,77 @@ func newMapServer(
 		log.Warn("map.map_cache is empty: walk requests are not validated against a grid")
 	}
 
+	// The mob spawns and the game data behind them. Both are optional: a shard
+	// with no spawn files serves an empty map, which is what the single-node
+	// "all" role does before a spawn set is configured.
+	wanted := make(map[string]bool, len(cfg.Map.Maps))
+	for _, name := range cfg.Map.Maps {
+		wanted[name] = true
+	}
+	spawns, err := loadSpawns(cfg, wanted, log)
+	if err != nil {
+		return nil, err
+	}
+	mobs, items := loadGameData(cfg.Map.DataDir, log)
+
 	advertiseMap(ctx, cfg, shared.zones, log)
 	return &world.Server{
 		Characters: persistence.Characters{DB: db},
 		Sessions:   shared.sessions,
 		Grids:      grids,
 		Spawn:      world.Spawn{Map: cfg.Map.SpawnMap, X: cfg.Map.SpawnX, Y: cfg.Map.SpawnY},
+		Spawns:     spawns,
+		RespawnMS:  cfg.Map.RespawnMS,
+		Mobs:       mobs,
+		Items:      items,
+		Inventory:  persistence.Items{DB: db},
 		Context:    ctx,
 		Log:        log,
 	}, nil
+}
+
+// loadSpawns parses the configured spawn files for the served maps. A file that
+// fails to parse stops the boot: a shard that silently spawns nothing looks
+// exactly like an empty world.
+func loadSpawns(cfg config.Config, wanted map[string]bool, log *slog.Logger) ([]world.SpawnPoint, error) {
+	if len(cfg.Map.SpawnFiles) == 0 {
+		return nil, nil
+	}
+	// mob_respawn_time's own floor: the parser rejects a line delay below it
+	// and falls back to 5 s (src/map/npc.cpp:5283, conf/battle/monster.conf:333).
+	const minRespawnMS = 1000
+	spawns, err := world.LoadSpawnFiles(cfg.Map.SpawnFiles, wanted, minRespawnMS)
+	if err != nil {
+		return nil, fmt.Errorf("map spawns: %w", err)
+	}
+	log.Info("map spawns loaded", "files", len(cfg.Map.SpawnFiles), "lines", len(spawns))
+	return spawns, nil
+}
+
+// loadGameData reads the mob and item databases. A missing or unreadable tree
+// is a warning, not a stop: the shard still spawns and drops, with the packet
+// defaults and an ETC drop type.
+func loadGameData(dir string, log *slog.Logger) (*data.Mobs, *data.Items) {
+	if dir == "" {
+		log.Warn("map.data_dir is empty: mob stats and item types use their defaults")
+		return nil, nil
+	}
+	root, err := data.Open(dir)
+	if err != nil {
+		log.Warn("map data dir unusable: mob and item defaults apply", "dir", dir, "err", err)
+		return nil, nil
+	}
+	mobs, err := root.LoadMobs()
+	if err != nil {
+		log.Warn("mob database unusable", "dir", dir, "err", err)
+		mobs = nil
+	}
+	items, err := root.LoadItems()
+	if err != nil {
+		log.Warn("item database unusable", "dir", dir, "err", err)
+		items = nil
+	}
+	return mobs, items
 }
 
 // advertiseMap claims every configured map at this shard's listener address,

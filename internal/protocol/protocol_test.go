@@ -726,3 +726,238 @@ func TestZeroKeysMakeObfuscationIdentity(t *testing.T) {
 		t.Fatalf("next key = %d, want 0", next)
 	}
 }
+
+// TestZCMoveEntryLayout pins packet_unit_walking at PACKETVER 20250604. The
+// offsets were measured with offsetof against the fork's packed struct
+// (sizeof 114): objecttype@4 AID@5 GID@9 speed@13 bodyState@15 healthState@17
+// effectState@19 job@23 head@25 weapon@27 shield@31 accessory@35
+// moveStartTime@37 accessory2@41 accessory3@43 headpalette@45 bodypalette@47
+// headDir@49 robe@51 GUID@53 GEmblemVer@57 honor@59 virtue@61 isPKModeON@65
+// sex@66 MoveData@67 xSize@73 ySize@74 clevel@75 font@77 maxHP@79 HP@83
+// isBoss@87 body@88 name@90.
+//
+//nolint:gocyclo // one assertion per wire field
+func TestZCMoveEntryLayout(t *testing.T) {
+	p := ZCMoveEntry{
+		ObjectType: 5, ID: 1, GID: 2, Speed: 3, BodyState: 4, HealthState: 5,
+		EffectState: 6, Job: 7, Head: 8, Weapon: 9, Shield: 10, Accessory: 11,
+		MoveStartTime: 12, Accessory2: 13, Accessory3: 14, HeadPalette: 15,
+		BodyPalette: 16, HeadDir: 17, Robe: 18, GuildID: 19, GEmblemVer: 20,
+		Honor: 21, Virtue: 22, IsPKModeOn: 23, Sex: 24,
+		FromX: 150, FromY: 160, ToX: 151, ToY: 160,
+		XSize: 0, YSize: 0, Level: 25, Font: 26, MaxHP: -1, HP: -1,
+		IsBoss: 1, Body: 27, Name: "Poring",
+	}
+	b, err := p.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if len(b) != MoveEntrySize {
+		t.Fatalf("len = %d, want %d", len(b), MoveEntrySize)
+	}
+	if got := binary.LittleEndian.Uint16(b); got != HeaderZCNotifyMoveEntry {
+		t.Fatalf("opcode = 0x%04X", got)
+	}
+	if got := binary.LittleEndian.Uint16(b[2:]); got != uint16(len(b)) {
+		t.Fatalf("packetLength = %d, want %d", got, len(b))
+	}
+	body := b[4:]
+	checks := []struct {
+		name string
+		got  uint64
+		want uint64
+	}{
+		{"objecttype", uint64(body[0]), 5},
+		{"AID", uint64(binary.LittleEndian.Uint32(body[1:])), 1},
+		{"GID", uint64(binary.LittleEndian.Uint32(body[5:])), 2},
+		{"speed", uint64(binary.LittleEndian.Uint16(body[9:])), 3},
+		{"bodyState", uint64(binary.LittleEndian.Uint16(body[11:])), 4},
+		{"healthState", uint64(binary.LittleEndian.Uint16(body[13:])), 5},
+		{"effectState", uint64(binary.LittleEndian.Uint32(body[15:])), 6},
+		{"job", uint64(binary.LittleEndian.Uint16(body[19:])), 7},
+		{"head", uint64(binary.LittleEndian.Uint16(body[21:])), 8},
+		{"weapon", uint64(binary.LittleEndian.Uint32(body[23:])), 9},
+		{"shield", uint64(binary.LittleEndian.Uint32(body[27:])), 10},
+		{"accessory", uint64(binary.LittleEndian.Uint16(body[31:])), 11},
+		{"moveStartTime", uint64(binary.LittleEndian.Uint32(body[33:])), 12},
+		{"accessory2", uint64(binary.LittleEndian.Uint16(body[37:])), 13},
+		{"accessory3", uint64(binary.LittleEndian.Uint16(body[39:])), 14},
+		{"headpalette", uint64(binary.LittleEndian.Uint16(body[41:])), 15},
+		{"bodypalette", uint64(binary.LittleEndian.Uint16(body[43:])), 16},
+		{"headDir", uint64(binary.LittleEndian.Uint16(body[45:])), 17},
+		{"robe", uint64(binary.LittleEndian.Uint16(body[47:])), 18},
+		{"GUID", uint64(binary.LittleEndian.Uint32(body[49:])), 19},
+		{"GEmblemVer", uint64(binary.LittleEndian.Uint16(body[53:])), 20},
+		{"honor", uint64(binary.LittleEndian.Uint16(body[55:])), 21},
+		{"virtue", uint64(binary.LittleEndian.Uint32(body[57:])), 22},
+		{"isPKModeON", uint64(body[61]), 23},
+		{"sex", uint64(body[62]), 24},
+		{"xSize", uint64(body[69]), 0},
+		{"ySize", uint64(body[70]), 0},
+		{"clevel", uint64(binary.LittleEndian.Uint16(body[71:])), 25},
+		{"font", uint64(binary.LittleEndian.Uint16(body[73:])), 26},
+		{"isBoss", uint64(body[83]), 1},
+		{"body", uint64(binary.LittleEndian.Uint16(body[84:])), 27},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Fatalf("%s = %d, want %d", c.name, c.got, c.want)
+		}
+	}
+	if got := int32(binary.LittleEndian.Uint32(body[75:])); got != -1 { //nolint:gosec // signed round-trip
+		t.Fatalf("maxHP = %d, want -1", got)
+	}
+	if got := int32(binary.LittleEndian.Uint32(body[79:])); got != -1 { //nolint:gosec // signed round-trip
+		t.Fatalf("HP = %d, want -1", got)
+	}
+	x0, y0, x1, y1, sx, sy := UnpackMoveData(body[63:69])
+	if x0 != 150 || y0 != 160 || x1 != 151 || y1 != 160 || sx != 8 || sy != 8 {
+		t.Fatalf("MoveData = %d,%d -> %d,%d (%d/%d)", x0, y0, x1, y1, sx, sy)
+	}
+	if got := cString(body[86:110]); got != "Poring" {
+		t.Fatalf("name = %q", got)
+	}
+}
+
+// TestZCItemEntryLayout pins PACKET_ZC_ITEM_ENTRY (sizeof 19).
+func TestZCItemEntryLayout(t *testing.T) {
+	b, err := ZCItemEntry{
+		AID: 7, ItemID: 909, Identify: 1, X: 150, Y: 160, Amount: 2, SubX: 8, SubY: 8,
+	}.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if len(b) != 19 || binary.LittleEndian.Uint16(b) != HeaderZCItemEntry {
+		t.Fatalf("len = %d, opcode = 0x%04X", len(b), binary.LittleEndian.Uint16(b))
+	}
+	if got := binary.LittleEndian.Uint32(b[2:]); got != 7 {
+		t.Fatalf("AID = %d", got)
+	}
+	if got := binary.LittleEndian.Uint32(b[6:]); got != 909 {
+		t.Fatalf("itemId = %d", got)
+	}
+	if b[10] != 1 {
+		t.Fatalf("identify = %d", b[10])
+	}
+	if got := binary.LittleEndian.Uint16(b[11:]); got != 150 {
+		t.Fatalf("x = %d", got)
+	}
+	if got := binary.LittleEndian.Uint16(b[13:]); got != 160 {
+		t.Fatalf("y = %d", got)
+	}
+	if got := binary.LittleEndian.Uint16(b[15:]); got != 2 {
+		t.Fatalf("amount = %d", got)
+	}
+	if b[17] != 8 || b[18] != 8 {
+		t.Fatalf("sub = %d/%d", b[17], b[18])
+	}
+}
+
+// TestZCItemFallEntryLayout pins packet_dropflooritem (sizeof 24).
+func TestZCItemFallEntryLayout(t *testing.T) {
+	b, err := ZCItemFallEntry{
+		AID: 7, ItemID: 909, ItemType: 3, Identify: 1, X: 150, Y: 160,
+		SubX: 8, SubY: 8, Amount: 2,
+	}.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if len(b) != 24 || binary.LittleEndian.Uint16(b) != HeaderZCItemFallEntry {
+		t.Fatalf("len = %d, opcode = 0x%04X", len(b), binary.LittleEndian.Uint16(b))
+	}
+	if got := binary.LittleEndian.Uint32(b[2:]); got != 7 {
+		t.Fatalf("ITAID = %d", got)
+	}
+	if got := binary.LittleEndian.Uint32(b[6:]); got != 909 {
+		t.Fatalf("ITID = %d", got)
+	}
+	if got := binary.LittleEndian.Uint16(b[10:]); got != 3 {
+		t.Fatalf("type = %d", got)
+	}
+	if b[12] != 1 {
+		t.Fatalf("IsIdentified = %d", b[12])
+	}
+	if got := binary.LittleEndian.Uint16(b[13:]); got != 150 {
+		t.Fatalf("xPos = %d", got)
+	}
+	if got := binary.LittleEndian.Uint16(b[15:]); got != 160 {
+		t.Fatalf("yPos = %d", got)
+	}
+	if b[17] != 8 || b[18] != 8 {
+		t.Fatalf("sub = %d/%d", b[17], b[18])
+	}
+	if got := binary.LittleEndian.Uint16(b[19:]); got != 2 {
+		t.Fatalf("count = %d", got)
+	}
+}
+
+// TestZCItemPickupAckLayout pins PACKET_ZC_ITEM_PICKUP_ACK (sizeof 70).
+func TestZCItemPickupAckLayout(t *testing.T) {
+	b, err := ZCItemPickupAck{
+		Index: 3, Amount: 2, ItemID: 909, Identified: 1, Type: 3, Result: 0,
+	}.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if len(b) != 70 || binary.LittleEndian.Uint16(b) != HeaderZCItemPickupAck {
+		t.Fatalf("len = %d, opcode = 0x%04X", len(b), binary.LittleEndian.Uint16(b))
+	}
+	if got := binary.LittleEndian.Uint16(b[2:]); got != 3 {
+		t.Fatalf("index = %d", got)
+	}
+	if got := binary.LittleEndian.Uint16(b[4:]); got != 2 {
+		t.Fatalf("count = %d", got)
+	}
+	if got := binary.LittleEndian.Uint32(b[6:]); got != 909 {
+		t.Fatalf("nameid = %d", got)
+	}
+	if b[10] != 1 {
+		t.Fatalf("IsIdentified = %d", b[10])
+	}
+	if b[32] != 3 {
+		t.Fatalf("type = %d", b[32])
+	}
+	if b[33] != 0 {
+		t.Fatalf("result = %d, want 0 (success)", b[33])
+	}
+}
+
+// TestCZItemPickupDecode checks the inbound 0x0933 shape.
+func TestCZItemPickupDecode(t *testing.T) {
+	body := []byte{7, 0, 0, 0}
+	p, err := DecodeCZItemPickup(body)
+	if err != nil {
+		t.Fatalf("DecodeCZItemPickup: %v", err)
+	}
+	if p.ID != 7 {
+		t.Fatalf("id = %d, want 7", p.ID)
+	}
+	if _, err := DecodeCZItemPickup([]byte{1, 2}); err == nil {
+		t.Fatal("want an error for a 2-byte body")
+	}
+}
+
+// TestM5OpcodesAtThisPacketver pins the four opcodes M5 added against the
+// fork's own registration, so a generated-table refresh cannot silently move
+// them: 0x0933 is the inbound CZ_ITEM_PICKUP at PACKETVER 20250604
+// (clif_packetdb.hpp:1631, the last clif_parse_TakeItem registration), and the
+// three outbound ones are the item and walk entries.
+func TestM5OpcodesAtThisPacketver(t *testing.T) {
+	if got := mapInboundLengths[HeaderCZItemPickup]; got != 6 {
+		t.Fatalf("CZ_ITEM_PICKUP (0x%04X) length = %d, want 6", HeaderCZItemPickup, got)
+	}
+	for _, c := range []struct {
+		op   uint16
+		want int
+		why  string
+	}{
+		{HeaderZCNotifyMoveEntry, -1, "ZC_NOTIFY_MOVEENTRY11, variable length (clif_packetdb.hpp:1735)"},
+		{HeaderZCItemFallEntry, 24, "dropflooritemType, sizeof 24 (packets_struct.hpp:130)"},
+		{HeaderZCItemEntry, 19, "ZC_ITEM_ENTRY, sizeof 19 (packets_struct.hpp:2349)"},
+		{HeaderZCItemPickupAck, 70, "ZC_ITEM_PICKUP_ACK, sizeof 70 (packets_struct.hpp:583)"},
+	} {
+		if got := outgoingLengths[c.op]; got != c.want {
+			t.Fatalf("0x%04X (%s) length = %d, want %d", c.op, c.why, got, c.want)
+		}
+	}
+}

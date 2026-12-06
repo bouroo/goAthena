@@ -1,10 +1,12 @@
 // Package world serves the map role: the client enters here with CZ_ENTER
 // after the char role hands it the map endpoint, receives ZC_ACCEPT_ENTER and
-// the initial status burst, then walks, turns and sits.
+// the initial status burst, then walks, turns, sits, and sees the mobs and
+// floor items of the map it is on.
 //
-// M4 is the single-actor slice of the map server: no other entities, no area
-// of interest and no tick loop (M5), no combat (M6). Everything M4 answers is
-// addressed to the one client on the connection.
+// This file is the per-connection half: authentication, the status burst, and
+// the translation of each client packet into one shard operation. Everything
+// shared — entities, the AOI grid, the simulation clock and the spawns — lives
+// on the shard goroutine (see doc.go), reached only through Shard.Call.
 package world
 
 import (
@@ -13,8 +15,10 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"sync"
 	"time"
 
+	"github.com/bouroo/goAthena/internal/data"
 	"github.com/bouroo/goAthena/internal/mapcache"
 	gonet "github.com/bouroo/goAthena/internal/net"
 	"github.com/bouroo/goAthena/internal/persistence"
@@ -51,6 +55,20 @@ type Server struct {
 	// absent here is served without cell validation, which is the single-node
 	// fallback: no map_cache.dat configured.
 	Grids map[string]*mapcache.Map
+	// Shard is the world state every connection shares. Nil builds one from
+	// the rest of the configuration on first use (see EnsureShard).
+	Shard *Shard
+	// Spawns are the parsed spawn lines. They are handed to a Shard this
+	// Server builds itself.
+	Spawns []SpawnPoint
+	// RespawnMS is the default respawn delay for a spawn line without one.
+	RespawnMS int64
+	// Mobs and Items are the game data the entity packets and the drop answer
+	// read. Nil is valid; see ShardConfig.
+	Mobs  *data.Mobs
+	Items *data.Items
+	// Inventory is the repository a pickup persists the item through.
+	Inventory Inventory
 	// Spawn is where a character without a stored position starts. A zero
 	// value falls back to rAthena's prontera 156,191.
 	Spawn Spawn
@@ -58,6 +76,15 @@ type Server struct {
 	Context context.Context
 	// Log receives the server's own events.
 	Log *slog.Logger
+
+	// shardOnce guards the lazy shard a Server without one builds itself.
+	shardOnce sync.Once
+}
+
+// Inventory writes a picked-up item into a character's inventory. The shard
+// calls it from the pickup path; persistence.Items satisfies it in production.
+type Inventory interface {
+	InsertInventory(ctx context.Context, charID uint32, it persistence.Item) (uint32, error)
 }
 
 // Spawn is a map position.
@@ -79,6 +106,8 @@ type state struct {
 	headDir   uint16
 	sitting   bool
 	spawned   bool
+	// shard is the world this connection is registered in, nil before entry.
+	shard *Shard
 }
 
 // Handle serves one decoded client frame.
@@ -107,6 +136,8 @@ func (s *Server) Handle(sess *gonet.Session, f protocol.Frame) error {
 		return s.handleChangeDir(sess, st, f)
 	case protocol.HeaderCZActionRequest:
 		return s.handleAction(sess, st, f)
+	case protocol.HeaderCZItemPickup:
+		return s.handlePickup(sess, st, f)
 	case protocol.HeaderCZTickSend:
 		return s.handleTick(sess, st)
 	case protocol.HeaderPing:
@@ -124,6 +155,15 @@ func (s *Server) Closed(sess *gonet.Session) {
 		return
 	}
 	ctx := s.context()
+	if st.shard != nil {
+		// Only the membership goes: st.x/st.y stay the cell the client was
+		// last told it occupies, which is the destination of an accepted
+		// walk even when the tick has not played it out yet. rAthena saves
+		// sd->x/sd->y, the cell it is actually standing on; a disconnect
+		// mid-walk is rare enough that the simplification is not worth a
+		// second position field.
+		st.shard.RemovePlayer(st.accountID)
+	}
 	if err := s.save(ctx, st); err != nil {
 		s.log().Error("save character on disconnect", "account", st.accountID, "char", st.charID, "err", err)
 	}
@@ -196,13 +236,21 @@ func (s *Server) handleLoadEnd(sess *gonet.Session, st *state) error {
 	if !st.authed || st.spawned {
 		return nil
 	}
-	spawn, err := s.standEntry(st)
+	shard := s.EnsureShard()
+	st.shard = shard
+	// The shard builds the entry from the same appearance the M4 stand entry
+	// used, then sends it to this client before it enumerates the area
+	// (clif_parse_LoadEndAck: clif_spawn, then map_foreachinallarea).
+	entry, err := s.standEntry(st)
 	if err != nil {
 		return err
 	}
-	if err := sess.Send(spawn); err != nil {
-		return err
-	}
+	shard.AddPlayer(Player{
+		ID: st.accountID, CharID: st.charID, Name: st.char.Name,
+		Map: st.mapName, Sess: sess, Char: st.char,
+		X: st.x, Y: st.y, Dir: st.dir, Speed: protocol.DefaultWalkSpeed,
+		Entry: entry,
+	})
 	st.spawned = true
 	return nil
 }
@@ -350,10 +398,11 @@ func (s *Server) standEntry(st *state) ([]byte, error) {
 	}.Encode()
 }
 
-// handleWalk moves the character. rAthena validates the destination through
-// unit_walktoxy and drops a request the path cannot reach; v1 checks the cell
-// only, because the path and the tick that plays it belong to M5.
-func (s *Server) handleWalk(sess *gonet.Session, st *state, f protocol.Frame) error {
+// handleWalk hands the request to the shard. clif_parse_WalkToXY ignores the
+// packet's direction nibble and drops a request the path cannot reach, so
+// nothing is answered here: the shard's own walk start sends ZC_NOTIFY_PLAYERMOVE
+// to this client and ZC_NOTIFY_MOVEENTRY11 to the area.
+func (s *Server) handleWalk(_ *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed {
 		return errors.New("world: not entered")
 	}
@@ -361,31 +410,19 @@ func (s *Server) handleWalk(sess *gonet.Session, st *state, f protocol.Frame) er
 	if err != nil {
 		return err
 	}
-	if st.sitting {
-		return nil // pc_cant_act while sitting
-	}
-	if st.grid != nil && !st.grid.Walkable(int(walk.X), int(walk.Y)) {
-		s.log().Debug("walk refused", "map", st.mapName, "x", walk.X, "y", walk.Y)
+	if st.shard == nil {
 		return nil
 	}
-
-	fromX, fromY := st.x, st.y
-	// clif_parse_WalkToXY ignores the packet's direction nibble and derives
-	// the facing from the step.
-	st.dir = calcDir(fromX, fromY, walk.X, walk.Y, st.dir)
-	st.x, st.y = walk.X, walk.Y
-
-	move := protocol.ZCNotifyMove{MoveStartTime: s.now()}
-	protocol.PackMoveData(move.Path[:], fromX, fromY, st.x, st.y, 8, 8)
-	pkt, err := move.Encode()
-	if err != nil {
-		return err
+	if st.shard.Walk(st.accountID, walk.X, walk.Y) {
+		fromX, fromY := st.x, st.y
+		st.x, st.y = walk.X, walk.Y
+		st.dir = calcDir(fromX, fromY, walk.X, walk.Y, st.dir)
 	}
-	return sess.Send(pkt)
+	return nil
 }
 
-// handleChangeDir stores the facing and echoes it, as clif_parse_ChangeDir ->
-// clif_changed_dir does (the echo is self-only here: no other player exists).
+// handleChangeDir stores the facing and tells the area, as clif_parse_ChangeDir
+// -> clif_changed_dir does with AREA_WOS.
 func (s *Server) handleChangeDir(sess *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed {
 		return errors.New("world: not entered")
@@ -399,6 +436,10 @@ func (s *Server) handleChangeDir(sess *gonet.Session, st *state, f protocol.Fram
 	}
 	st.dir = dir.Dir
 	st.headDir = dir.HeadDir
+	if st.shard != nil {
+		st.shard.Turn(st.accountID, dir.Dir, dir.HeadDir)
+		return nil
+	}
 	pkt, err := protocol.ZCChangeDir{ID: st.accountID, HeadDir: dir.HeadDir, Dir: dir.Dir}.Encode()
 	if err != nil {
 		return err
@@ -406,10 +447,10 @@ func (s *Server) handleChangeDir(sess *gonet.Session, st *state, f protocol.Fram
 	return sess.Send(pkt)
 }
 
-// handleAction answers sit and stand. The fork echoes the new state with
-// ZC_NOTIFY_ACT even when the client is already in that state ("bugged client?
-// just refresh them"), so no state machine is needed. Attack (action 0/7) and
-// pickup (1) are M6/M7 and are ignored for now.
+// handleAction answers sit and stand. The fork sends the new state with
+// ZC_NOTIFY_ACT even when the client is already in it ("bugged client? just
+// refresh them"), so no state machine is needed. Attack (0/7) is M6;
+// pickup (1) travels as CZ_ITEM_PICKUP, not here.
 func (s *Server) handleAction(sess *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed {
 		return errors.New("world: not entered")
@@ -427,13 +468,43 @@ func (s *Server) handleAction(sess *gonet.Session, st *state, f protocol.Frame) 
 		st.sitting = false
 		typ = protocol.ActStandUp
 	default:
-		return nil // combat and pickup: M6/M7
+		return nil // combat is M6
+	}
+	if st.shard != nil {
+		st.shard.Sit(st.accountID, st.sitting)
+		return nil
 	}
 	pkt, err := protocol.ZCNotifyAct{SrcID: st.accountID, Type: typ}.Encode()
 	if err != nil {
 		return err
 	}
 	return sess.Send(pkt)
+}
+
+// handlePickup asks the shard to move a floor item into the inventory.
+//
+// clif_parse_TakeItem validates the actor, the item and the distance; the shard
+// owns all three, so the check and the answer live there. The insert is the
+// repository call, passed as a closure because the shard must not hold a
+// database handle.
+func (s *Server) handlePickup(_ *gonet.Session, st *state, f protocol.Frame) error {
+	if !st.authed || st.shard == nil {
+		return nil
+	}
+	pickup, err := protocol.DecodeCZItemPickup(f.Body)
+	if err != nil {
+		return err
+	}
+	charID := st.charID
+	st.shard.Pickup(charID, pickup.ID, func(itemID uint32, amount uint16) (uint32, error) {
+		if s.Inventory == nil {
+			return 0, errors.New("world: no inventory repository configured")
+		}
+		return s.Inventory.InsertInventory(s.context(), charID, persistence.Item{
+			NameID: itemID, Amount: amount, Identify: 1,
+		})
+	})
+	return nil
 }
 
 // handleTick answers CZ_TICK_SEND the way clif_parse_TickSend does: remember
@@ -508,7 +579,9 @@ func (s *Server) refuse(sess *gonet.Session, code uint8) error {
 // now is the millisecond tick the client's clocks are relative to. rAthena
 // sends its uptime tick; time since process start is the same thing, and a
 // wrap every 49 days is what rAthena does too.
-func (s *Server) now() uint32 {
+func (s *Server) now() uint32 { return now() }
+
+func now() uint32 {
 	return uint32(time.Since(start).Milliseconds()) //nolint:gosec // intentional truncation, see above
 }
 

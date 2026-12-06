@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -77,11 +78,41 @@ func (f *fakeCharacters) lastSaved() (persistence.Character, bool) {
 	return f.saved[len(f.saved)-1], true
 }
 
+// fakeInventory records the pickup inserts so a test can assert what the
+// client's pickup wrote.
+type fakeInventory struct {
+	mu   sync.Mutex
+	rows []persistence.Item
+	err  error
+}
+
+func (f *fakeInventory) InsertInventory(_ context.Context, _ uint32, it persistence.Item) (uint32, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return 0, f.err
+	}
+	f.rows = append(f.rows, it)
+	return uint32(len(f.rows) + 1), nil //nolint:gosec // test-only index
+}
+
+func (f *fakeInventory) last() (persistence.Item, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.rows) == 0 {
+		return persistence.Item{}, false
+	}
+	return f.rows[len(f.rows)-1], true
+}
+
 const (
-	testAccountID = 2000001
-	testCharID    = 150000
-	testAuthCode  = 987654321
-	testMap       = "prt_fild08"
+	testAccountID  = 2000001
+	testCharID     = 150000
+	testAccountID2 = 2000002
+	testCharID2    = 150001
+	testAuthCode   = 987654321
+	testAuthCode2  = 123456789
+	testMap        = "prt_fild08"
 )
 
 // testGrid is a 10x10 map with a single wall at (1,1), so both the accept and
@@ -97,6 +128,19 @@ func testGrid(t *testing.T) *mapcache.Map {
 // session the login role would have minted.
 func newServer(t *testing.T) (*gonet.Server, *fakeCharacters) {
 	t.Helper()
+	return newServerWithSpawns(t)
+}
+
+// newServerWithSpawns is newServer with spawn lines on the test map.
+func newServerWithSpawns(t *testing.T, spawns ...SpawnPoint) (*gonet.Server, *fakeCharacters) {
+	t.Helper()
+	srv, chrs, _ := newServerFull(t, nil, spawns...)
+	return srv, chrs
+}
+
+// newServerFull is newServer with spawn lines and an optional inventory.
+func newServerFull(t *testing.T, inv Inventory, spawns ...SpawnPoint) (*gonet.Server, *fakeCharacters, *Shard) {
+	t.Helper()
 
 	chrs := newFakeCharacters()
 	chrs.chars[testCharID] = persistence.Character{
@@ -109,24 +153,47 @@ func newServer(t *testing.T) (*gonet.Server, *fakeCharacters) {
 		SaveMap: testMap, SaveX: 5, SaveY: 5, Sex: "M",
 	}
 
+	chrs.chars[testCharID2] = persistence.Character{
+		CharID: testCharID2, AccountID: testAccountID2, Slot: 1, Name: "Ally",
+		Class: 0, BaseLevel: 5, JobLevel: 2,
+		HP: 50, MaxHP: 50, SP: 10, MaxSP: 10,
+		LastMap: testMap, LastX: 6, LastY: 5,
+		SaveMap: testMap, SaveX: 6, SaveY: 5, Sex: "F",
+	}
+
 	store := session.NewMemory()
-	if err := store.Put(context.Background(), session.Session{
-		AccountID: testAccountID,
-		LoginID1:  testAuthCode,
-		LoginID2:  42,
-		Sex:       1,
-		IP:        "127.0.0.1",
-		ExpiresAt: time.Now().Add(time.Minute),
-	}); err != nil {
-		t.Fatalf("store session: %v", err)
+	for _, sess := range []session.Session{
+		{
+			AccountID: testAccountID, LoginID1: testAuthCode, LoginID2: 42, Sex: 1,
+			IP: "127.0.0.1", ExpiresAt: time.Now().Add(time.Minute),
+		},
+		{
+			AccountID: testAccountID2, LoginID1: testAuthCode2, LoginID2: 43, Sex: 0,
+			IP: "127.0.0.1", ExpiresAt: time.Now().Add(time.Minute),
+		},
+	} {
+		if err := store.Put(context.Background(), sess); err != nil {
+			t.Fatalf("store session: %v", err)
+		}
 	}
 
 	srv := &Server{
 		Characters: chrs,
 		Sessions:   store,
 		Grids:      map[string]*mapcache.Map{testMap: testGrid(t)},
+		Inventory:  inv,
 		Log:        slog.New(slog.DiscardHandler),
 	}
+	// A manual shard makes the tick deterministic: a test steps it itself
+	// instead of racing a 20 ms ticker.
+	ctx, cancelShard := context.WithCancel(context.Background())
+	srv.Shard = NewShard(ctx, ShardConfig{
+		Grids:       srv.Grids,
+		Spawns:      spawns,
+		Log:         slog.New(slog.DiscardHandler),
+		ManualTicks: true,
+	})
+	t.Cleanup(cancelShard)
 
 	gs := &gonet.Server{
 		Addr:        "127.0.0.1:0",
@@ -139,7 +206,7 @@ func newServer(t *testing.T) (*gonet.Server, *fakeCharacters) {
 	if err := gs.Bind(); err != nil {
 		t.Fatalf("Bind: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -150,7 +217,7 @@ func newServer(t *testing.T) (*gonet.Server, *fakeCharacters) {
 		gs.Close()
 		<-done
 	})
-	return gs, chrs
+	return gs, chrs, srv.Shard
 }
 
 func dial(t *testing.T, gs *gonet.Server) net.Conn {
@@ -174,6 +241,8 @@ func readFull(t *testing.T, conn net.Conn, buf []byte) {
 }
 
 // readPacket reads one server packet, honouring the framing of each opcode.
+//
+//nolint:gocyclo // one case per opcode framing
 func readPacket(t *testing.T, conn net.Conn) (uint16, []byte) {
 	t.Helper()
 	head := make([]byte, 2)
@@ -218,6 +287,32 @@ func readPacket(t *testing.T, conn net.Conn) (uint16, []byte) {
 		return opcode, rest
 	case protocol.HeaderZCRefuseEnter:
 		rest := make([]byte, 1)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderZCNotifyMoveEntry:
+		lenBuf := make([]byte, 2)
+		readFull(t, conn, lenBuf)
+		body := make([]byte, int(binary.LittleEndian.Uint16(lenBuf))-4)
+		readFull(t, conn, body)
+		return opcode, body
+	case protocol.HeaderZCNotifyVanish:
+		rest := make([]byte, 5)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderZCItemEntry:
+		rest := make([]byte, 17)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderZCItemFallEntry:
+		rest := make([]byte, 22)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderZCItemDisappear:
+		rest := make([]byte, 4)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderZCItemPickupAck:
+		rest := make([]byte, 68)
 		readFull(t, conn, rest)
 		return opcode, rest
 	default:
@@ -280,6 +375,58 @@ func enter(t *testing.T, conn net.Conn) (accept, stand []byte, par map[uint16]in
 		t.Fatalf("after CZ_LOAD_END_ACK: opcode = 0x%04X, want ZC_NOTIFY_STANDENTRY11", opcode)
 	}
 	return accept, body, par
+}
+
+// enterAs enters a second, distinct character: its own session, its own accept
+// and status burst, its own stand entry. Anything the first one received about
+// it is read by the caller.
+func enterAs(t *testing.T, conn net.Conn, accountID, charID uint32, x, y uint16) {
+	t.Helper()
+	var auth uint32 = testAuthCode
+	sex := uint8(1)
+	if accountID == testAccountID2 {
+		auth, sex = testAuthCode2, 0
+	}
+	write(t, conn, protocol.HeaderCZEnter, czEnter(accountID, charID, auth, sex))
+	opcode, body := readPacket(t, conn)
+	if opcode != protocol.HeaderZCAcceptEnter {
+		t.Fatalf("enterAs %d: opcode = 0x%04X, want ZC_ACCEPT_ENTER", accountID, opcode)
+	}
+	if gx, gy, _ := protocol.UnpackPosDir(body[4:7]); gx != x || gy != y {
+		t.Fatalf("enterAs %d: accepted at %d,%d, want %d,%d", accountID, gx, gy, x, y)
+	}
+	for range 12 {
+		readPacket(t, conn)
+	}
+	write(t, conn, protocol.HeaderCZLoadEndAck, nil)
+	opcode, _ = readPacket(t, conn)
+	if opcode != protocol.HeaderZCNotifyStandEntry {
+		t.Fatalf("enterAs %d: after CZ_LOAD_END_ACK opcode = 0x%04X", accountID, opcode)
+	}
+}
+
+// readPacketQuiet reads one packet if one arrives inside a short window, and
+// returns opcode 0 otherwise. It is how a test asserts that nothing was sent.
+func readPacketQuiet(t *testing.T, conn net.Conn) (uint16, []byte) {
+	t.Helper()
+	if err := conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	head := make([]byte, 2)
+	if _, err := io.ReadFull(conn, head); err != nil {
+		return 0, nil
+	}
+	opcode := binary.LittleEndian.Uint16(head)
+	switch opcode {
+	case protocol.HeaderZCNotifyStandEntry, protocol.HeaderZCNotifyMoveEntry:
+		lenBuf := make([]byte, 2)
+		readFull(t, conn, lenBuf)
+		body := make([]byte, int(binary.LittleEndian.Uint16(lenBuf))-4)
+		readFull(t, conn, body)
+		return opcode, body
+	default:
+		return opcode, nil
+	}
 }
 
 //nolint:gocyclo // one assertion per wire field; splitting hides the layout
@@ -472,24 +619,40 @@ func TestMapWalkRefusesBlockedAndOutOfBoundsCells(t *testing.T) {
 	}
 }
 
-func TestMapChangeDirIsEchoed(t *testing.T) {
+// clif_parse_ChangeDir answers with clif_changed_dir(..., AREA_WOS): everyone in
+// the area but the actor itself. The actor already knows where it turned.
+func TestMapChangeDirGoesToTheArea(t *testing.T) {
 	gs, _ := newServer(t)
-	conn := dial(t, gs)
-	enter(t, conn)
+	a, b := dial(t, gs), dial(t, gs)
+	enter(t, a)
+	enterAs(t, b, testAccountID2, testCharID2, 6, 5)
 
-	write(t, conn, protocol.HeaderCZChangeDir, []byte{0x09, 0x00, 0x06})
-	opcode, resp := readPacket(t, conn)
+	write(t, a, protocol.HeaderCZChangeDir, []byte{0x09, 0x00, 0x03})
+
+	// Each client already got the other's stand entry on entry; consume both.
+	if opcode, _ := readPacket(t, b); opcode != protocol.HeaderZCNotifyStandEntry {
+		t.Fatalf("b: first packet = 0x%04X, want a's stand entry", opcode)
+	}
+	if opcode, _ := readPacket(t, a); opcode != protocol.HeaderZCNotifyStandEntry {
+		t.Fatalf("a: first packet = 0x%04X, want b's stand entry", opcode)
+	}
+	opcode, resp := readPacket(t, b)
 	if opcode != protocol.HeaderZCChangeDir {
-		t.Fatalf("opcode = 0x%04X, want ZC_CHANGE_DIRECTION", opcode)
+		t.Fatalf("b: opcode = 0x%04X, want ZC_CHANGE_DIRECTION", opcode)
 	}
 	if got := binary.LittleEndian.Uint32(resp); got != testAccountID {
-		t.Fatalf("srcId = %d", got)
+		t.Fatalf("srcId = %d, want %d", got, testAccountID)
 	}
 	if got := binary.LittleEndian.Uint16(resp[4:]); got != 9 {
 		t.Fatalf("headDir = %d, want 9", got)
 	}
-	if resp[6] != 6 {
-		t.Fatalf("dir = %d, want 6", resp[6])
+	if resp[6] != 3 {
+		t.Fatalf("dir = %d, want 3", resp[6])
+	}
+
+	// The actor itself hears nothing back.
+	if opcode, _ := readPacketQuiet(t, a); opcode != 0 {
+		t.Fatalf("a received 0x%04X after its own turn", opcode)
 	}
 }
 
@@ -583,6 +746,287 @@ func TestMapClosedSavesThePosition(t *testing.T) {
 			t.Fatal("the character was never saved on disconnect")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestMapTwoClientsSeeEachOther is the M5 evidence over a real TCP connection:
+// A enters, B enters, each receives the other's ZC_NOTIFY_STANDENTRY11, then A
+// walks and B receives the walking entry while A receives ZC_NOTIFY_PLAYERMOVE.
+//
+//nolint:gocyclo // a linear script: enter, enter, assert both directions, walk
+func TestMapTwoClientsSeeEachOther(t *testing.T) {
+	gs, _ := newServer(t)
+	a, b := dial(t, gs), dial(t, gs)
+
+	_, aStand, _ := enter(t, a)
+	if got := binary.LittleEndian.Uint32(aStand[1:]); got != testAccountID {
+		t.Fatalf("A's own entry AID = %d", got)
+	}
+
+	enterAs(t, b, testAccountID2, testCharID2, 6, 5)
+	// B's own entry came first; then A's, because B now sees A.
+	opcode, bStand := readPacket(t, b)
+	if opcode != protocol.HeaderZCNotifyStandEntry {
+		t.Fatalf("B: opcode = 0x%04X, want A's stand entry", opcode)
+	}
+	if got := binary.LittleEndian.Uint32(bStand[1:]); got != testAccountID {
+		t.Fatalf("B sees AID %d, want %d", got, testAccountID)
+	}
+	if name := cString(bStand[80:104]); name != "Hero" {
+		t.Fatalf("B sees %q, want Hero", name)
+	}
+	if gx, gy, _ := protocol.UnpackPosDir(bStand[59:62]); gx != 5 || gy != 5 {
+		t.Fatalf("B sees A at %d,%d, want 5,5", gx, gy)
+	}
+
+	// A got B's entry in the same pass.
+	opcode, aSees := readPacket(t, a)
+	if opcode != protocol.HeaderZCNotifyStandEntry {
+		t.Fatalf("A: opcode = 0x%04X, want B's stand entry", opcode)
+	}
+	if got := binary.LittleEndian.Uint32(aSees[1:]); got != testAccountID2 {
+		t.Fatalf("A sees AID %d, want %d", got, testAccountID2)
+	}
+
+	// A walks one cell east: its own echo, then B's walking entry.
+	body := make([]byte, 3)
+	protocol.PackPosDir(body, 6, 5, 0)
+	write(t, a, protocol.HeaderCZRequestWalk, body)
+
+	opcode, echo := readPacket(t, a)
+	if opcode != protocol.HeaderZCNotifyMove {
+		t.Fatalf("A: opcode = 0x%04X, want ZC_NOTIFY_PLAYERMOVE", opcode)
+	}
+	if x0, y0, x1, y1, _, _ := protocol.UnpackMoveData(echo[4:10]); x0 != 5 || y0 != 5 || x1 != 6 || y1 != 5 {
+		t.Fatalf("A's echo = %d,%d -> %d,%d, want 5,5 -> 6,5", x0, y0, x1, y1)
+	}
+
+	opcode, walk := readPacket(t, b)
+	if opcode != protocol.HeaderZCNotifyMoveEntry {
+		t.Fatalf("B: opcode = 0x%04X, want ZC_NOTIFY_MOVEENTRY11", opcode)
+	}
+	if got := walk[0]; got != objectTypePC {
+		t.Fatalf("B: objecttype = %d, want %d (PC_TYPE)", got, objectTypePC)
+	}
+	if got := binary.LittleEndian.Uint32(walk[1:]); got != testAccountID {
+		t.Fatalf("B: walking AID = %d, want %d", got, testAccountID)
+	}
+	if name := cString(walk[86:110]); name != "Hero" {
+		t.Fatalf("B: walking name = %q, want Hero", name)
+	}
+	// MoveData at body offset 63: from 5,5 to 6,5.
+	x0, y0, x1, y1, _, _ := protocol.UnpackMoveData(walk[63:69])
+	if x0 != 5 || y0 != 5 || x1 != 6 || y1 != 5 {
+		t.Fatalf("B: walk = %d,%d -> %d,%d, want 5,5 -> 6,5", x0, y0, x1, y1)
+	}
+}
+
+// TestMapMobEntryReachesTheClient checks the spawn path over the wire: a mob on
+// the map enters a client's view with the mob unit type and its own id.
+func TestMapMobEntryReachesTheClient(t *testing.T) {
+	gs, _ := newServerWithSpawns(t, SpawnPoint{
+		Map: testMap, MobID: 1002, Name: "Poring", X: 6, Y: 6, Count: 1,
+	})
+	conn := dial(t, gs)
+	_, own, _ := enter(t, conn)
+	if got := binary.LittleEndian.Uint32(own[1:]); got != testAccountID {
+		t.Fatalf("own entry AID = %d", got)
+	}
+
+	opcode, mob := readPacket(t, conn)
+	if opcode != protocol.HeaderZCNotifyStandEntry {
+		t.Fatalf("opcode = 0x%04X, want the mob's stand entry", opcode)
+	}
+	if got := mob[0]; got != objectTypeMob {
+		t.Fatalf("objecttype = %d, want %d (NPC_MOB_TYPE)", got, objectTypeMob)
+	}
+	if name := cString(mob[80:104]); name != "Poring" {
+		t.Fatalf("mob name = %q, want Poring", name)
+	}
+	if gx, gy, _ := protocol.UnpackPosDir(mob[59:62]); gx != 6 || gy != 6 {
+		t.Fatalf("mob at %d,%d, want 6,6", gx, gy)
+	}
+	if got := int32(binary.LittleEndian.Uint32(mob[69:])); got != -1 { //nolint:gosec // signed round-trip
+		t.Fatalf("mob maxHP = %d, want -1", got)
+	}
+	if got := binary.LittleEndian.Uint32(mob[1:]); got < mobIDStart {
+		t.Fatalf("mob AID = %d, want an id from %d", got, mobIDStart)
+	}
+}
+
+// TestMapLeaveVanishes proves the leave path: a player that disconnects is
+// removed from the other client's view with ZC_NOTIFY_VANISH type 0
+// (CLR_OUTSIGHT).
+func TestMapLeaveVanishes(t *testing.T) {
+	gs, _ := newServer(t)
+	a, b := dial(t, gs), dial(t, gs)
+	enter(t, a)
+	enterAs(t, b, testAccountID2, testCharID2, 6, 5)
+	readPacket(t, b) // a's entry
+	readPacket(t, a) // b's entry
+
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	opcode, body := readPacket(t, a)
+	if opcode != protocol.HeaderZCNotifyVanish {
+		t.Fatalf("opcode = 0x%04X, want ZC_NOTIFY_VANISH", opcode)
+	}
+	if got := binary.LittleEndian.Uint32(body); got != testAccountID2 {
+		t.Fatalf("vanished AID = %d, want %d", got, testAccountID2)
+	}
+	if body[4] != vanishOutOfSight {
+		t.Fatalf("vanish type = %d, want %d", body[4], vanishOutOfSight)
+	}
+}
+
+// TestMapPickupOverTCP is the drop and pickup path over the wire: a mob dies
+// next to the client, the drop's ZC_ITEM_FALL_ENTRY arrives, CZ_ITEM_PICKUP is
+// answered with success and the item leaves the floor. The inventory write goes
+// through the role's repository, not the shard's own state.
+//
+//nolint:gocyclo // a linear script: enter, kill, drop, pickup, refuse
+func TestMapPickupOverTCP(t *testing.T) {
+	inv := &fakeInventory{}
+	gs, _, shard := newServerFull(t, inv, SpawnPoint{
+		Map: testMap, MobID: 1002, Name: "Poring", X: 6, Y: 6, Count: 1,
+	})
+	conn := dial(t, gs)
+	enter(t, conn)
+
+	// The mob's entry, then kill it beside the character at 5,5.
+	opcode, mob := readPacket(t, conn)
+	if opcode != protocol.HeaderZCNotifyStandEntry {
+		t.Fatalf("opcode = 0x%04X, want the mob's entry", opcode)
+	}
+	mobAID := binary.LittleEndian.Uint32(mob[1:])
+	shard.Call(func() {
+		for _, e := range shard.ents {
+			if e.kind == kindMob {
+				e.x, e.y = 5, 6
+				shard.killMob(e)
+				return
+			}
+		}
+	})
+
+	// The mob vanishes first (clif_clearunit_area), then its drop hits the
+	// floor (clif_dropflooritem).
+	opcode, gone := readPacket(t, conn)
+	if opcode != protocol.HeaderZCNotifyVanish {
+		t.Fatalf("opcode = 0x%04X, want ZC_NOTIFY_VANISH", opcode)
+	}
+	if got := binary.LittleEndian.Uint32(gone); got != mobAID {
+		t.Fatalf("vanished AID = %d, want the mob %d", got, mobAID)
+	}
+	if gone[4] != vanishDead {
+		t.Fatalf("vanish type = %d, want %d (CLR_DEAD)", gone[4], vanishDead)
+	}
+	opcode, fall := readPacket(t, conn)
+	if opcode != protocol.HeaderZCItemFallEntry {
+		t.Fatalf("opcode = 0x%04X, want ZC_ITEM_FALL_ENTRY", opcode)
+	}
+	itemAID := binary.LittleEndian.Uint32(fall)
+	if got := binary.LittleEndian.Uint32(fall[4:]); got != 909 {
+		t.Fatalf("dropped item = %d, want 909", got)
+	}
+	if got := binary.LittleEndian.Uint16(fall[17:]); got != 1 {
+		t.Fatalf("dropped amount = %d, want 1", got)
+	}
+	if itemAID == mobAID {
+		t.Fatal("the drop reused the mob's id")
+	}
+
+	body := make([]byte, 4)
+	binary.LittleEndian.PutUint32(body, itemAID)
+	write(t, conn, protocol.HeaderCZItemPickup, body)
+
+	// pc_takeitem's order on the wire: the pickup animation (AREA), the item
+	// disappearing (AREA), then the ack (SELF).
+	opcode, act := readPacket(t, conn)
+	if opcode != protocol.HeaderZCNotifyAct {
+		t.Fatalf("opcode = 0x%04X, want ZC_NOTIFY_ACT", opcode)
+	}
+	if act[27] != protocol.ActPickupItem {
+		t.Fatalf("act type = %d, want %d (pickup)", act[27], protocol.ActPickupItem)
+	}
+	if got := binary.LittleEndian.Uint32(act[4:]); got != itemAID {
+		t.Fatalf("pickup target = %d, want the item %d", got, itemAID)
+	}
+	opcode, gone = readPacket(t, conn)
+	if opcode != protocol.HeaderZCItemDisappear {
+		t.Fatalf("opcode = 0x%04X, want ZC_ITEM_DISAPPEAR", opcode)
+	}
+	if got := binary.LittleEndian.Uint32(gone); got != itemAID {
+		t.Fatalf("disappeared item = %d, want %d", got, itemAID)
+	}
+
+	opcode, ack := readPacket(t, conn)
+	if opcode != protocol.HeaderZCItemPickupAck {
+		t.Fatalf("opcode = 0x%04X, want ZC_ITEM_PICKUP_ACK", opcode)
+	}
+	if got := binary.LittleEndian.Uint32(ack[4:]); got != 909 {
+		t.Fatalf("acked nameid = %d, want 909", got)
+	}
+	if got := binary.LittleEndian.Uint16(ack[2:]); got != 1 {
+		t.Fatalf("acked amount = %d, want 1", got)
+	}
+	if ack[31] != 0 {
+		t.Fatalf("ack result = %d, want 0 (success)", ack[31])
+	}
+	item, ok := inv.last()
+	if !ok || item.NameID != 909 || item.Amount != 1 {
+		t.Fatalf("inventory row = %+v (present %v)", item, ok)
+	}
+
+	// A second pickup of the same id is refused with result 6 and writes
+	// nothing: "the client REQUIRES a fail packet".
+	write(t, conn, protocol.HeaderCZItemPickup, body)
+	opcode, ack = readPacket(t, conn)
+	if opcode != protocol.HeaderZCItemPickupAck || ack[31] != 6 {
+		t.Fatalf("second pickup: opcode 0x%04X result %d, want the refusal (6)", opcode, ack[31])
+	}
+	if item, _ := inv.last(); item.NameID != 909 {
+		t.Fatalf("the refused pickup changed the inventory: %+v", item)
+	}
+}
+
+// TestMapPickupRefusedWhenTheInventoryFails keeps the item on the floor when
+// the database write fails, so a client never loses loot to a storage error.
+func TestMapPickupRefusedWhenTheInventoryFails(t *testing.T) {
+	inv := &fakeInventory{err: errors.New("db down")}
+	gs, _, shard := newServerFull(t, inv, SpawnPoint{
+		Map: testMap, MobID: 1002, Name: "Poring", X: 6, Y: 6, Count: 1,
+	})
+	conn := dial(t, gs)
+	enter(t, conn)
+	readPacket(t, conn) // the mob's entry
+
+	shard.Call(func() {
+		for _, e := range shard.ents {
+			if e.kind == kindMob {
+				e.x, e.y = 5, 6
+				shard.killMob(e)
+				return
+			}
+		}
+	})
+	readPacket(t, conn) // the mob's vanish
+	opcode, fall := readPacket(t, conn)
+	if opcode != protocol.HeaderZCItemFallEntry {
+		t.Fatalf("opcode = 0x%04X, want ZC_ITEM_FALL_ENTRY", opcode)
+	}
+	itemAID := binary.LittleEndian.Uint32(fall)
+
+	body := make([]byte, 4)
+	binary.LittleEndian.PutUint32(body, itemAID)
+	write(t, conn, protocol.HeaderCZItemPickup, body)
+	opcode, ack := readPacket(t, conn)
+	if opcode != protocol.HeaderZCItemPickupAck || ack[31] != 6 {
+		t.Fatalf("opcode 0x%04X result %d, want the refusal (6)", opcode, ack[31])
+	}
+	if got := len(shard.itemsOn(testMap)); got != 1 {
+		t.Fatalf("floor items = %d, want the item to stay", got)
 	}
 }
 

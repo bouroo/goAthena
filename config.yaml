@@ -51,7 +51,7 @@ map:
   # The maps this shard serves. The shard registers each one in the zone
   # directory at its own listener address. Empty is valid: the role still
   # boots and the char role falls back to zone.default.
-  maps: []
+  maps: ["new_1-1"]
   # db/pre-re/map_cache.dat. Empty serves the maps without cell validation,
   # which is the single-node default: the cache ships inside third_party.
   map_cache: ""
@@ -60,6 +60,21 @@ map:
   spawn_map: ""
   spawn_x: 0
   spawn_y: 0
+  # The npc/pre-re/mobs files this shard spawns from. A file must contain only
+  # monster/boss_monster lines: the loader is strict and stops at the first
+  # `script` NPC, naming the file and line. Empty spawns no mobs.
+  spawn_files: ["spawns/new_1-1.txt"]
+  # Default respawn delay for a spawn line without its own, and the floor for a
+  # line's own delay (rAthena's npc_parse_mob fallback is 5000).
+  respawn_ms: 5000
+  # The fixed 100% drop every mob leaves in M5: item id and amount. 909 is
+  # Jellopy. M6/M7 replace both with the itemdb drop table.
+  drop_item: 909
+  drop_amount: 1
+  # The rAthena db/pre-re tree: mob_db.yml gives each spawn its walk speed,
+  # level and boss flag, item_db_*.yml the dropped item's type. Empty keeps the
+  # packet defaults; the tree is not in the image, so a deployment mounts it.
+  data_dir: ""
 
 listen:
   login: ":6900"

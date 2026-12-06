@@ -106,6 +106,25 @@ type Map struct {
 	SpawnMap string `yaml:"spawn_map" env:"MAP_SPAWN_MAP"`
 	SpawnX   uint16 `yaml:"spawn_x"`
 	SpawnY   uint16 `yaml:"spawn_y"`
+
+	// SpawnFiles are the npc/pre-re/mobs files this shard loads. The mob tree
+	// mixes `monster` lines with `script` NPCs, and M5's parser is strict, so
+	// a deployment names the files it wants spawned instead of a directory.
+	// Every line of a named file must be a monster/boss_monster line or the
+	// boot fails with file:line.
+	SpawnFiles []string `yaml:"spawn_files"`
+	// RespawnMS is the delay a spawn line without one uses, and the floor for
+	// a line's own delay (rAthena's mob_respawn_time default 5000 in
+	// npc_parse_mob, floor 1000 in conf/battle/monster.conf).
+	RespawnMS int64 `yaml:"respawn_ms" env:"MAP_RESPAWN_MS"`
+	// DropItem and DropAmount are the fixed 100% drop M5 puts on the floor for
+	// every mob death. M6/M7 replace both with the itemdb drop table.
+	DropItem   uint32 `yaml:"drop_item" env:"MAP_DROP_ITEM"`
+	DropAmount uint16 `yaml:"drop_amount" env:"MAP_DROP_AMOUNT"`
+	// DataDir is the rAthena db/pre-re tree: mob_db.yml for the spawn stats
+	// and item_db_*.yml for the dropped item's type. Empty leaves every mob at
+	// the packet defaults.
+	DataDir string `yaml:"data_dir" env:"MAP_DATA_DIR"`
 }
 
 // Log configures the slog handler.
@@ -265,6 +284,19 @@ func (c Config) validateMap() []error {
 	}
 	if (c.Map.SpawnX == 0) != (c.Map.SpawnY == 0) {
 		errs = append(errs, errors.New("map.spawn_x and map.spawn_y: set both or neither"))
+	}
+	for i, f := range c.Map.SpawnFiles {
+		if f == "" {
+			errs = append(errs, fmt.Errorf("map.spawn_files[%d]: must not be empty", i))
+		}
+	}
+	if c.Map.RespawnMS < 0 {
+		errs = append(errs, errors.New("map.respawn_ms: must not be negative"))
+	}
+	if c.Map.DropItem > 0 && c.Map.DropAmount == 0 {
+		// A drop of zero would be an entity the client draws with no amount;
+		// the shard defaults it, and the config says so instead of hiding it.
+		errs = append(errs, errors.New("map.drop_amount: set the amount for map.drop_item"))
 	}
 	return errs
 }

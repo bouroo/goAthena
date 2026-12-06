@@ -22,7 +22,7 @@
 | **M3** | Login role: `:6900`, `CA_LOGIN` → `AC_ACCEPT_LOGIN`, session mint, IP ban | ✅ | `internal/auth`; `internal/auth/login_test.go` |
 | **M3b** | Char role: `:6121`, char list, create/delete, select → map address | ✅ | `internal/char`; `internal/char/char_test.go` |
 | **M4** | Map role core: `:5121`, `CZ_ENTER` → `ZC_ACCEPT_ENTER`, init burst, movement | ✅ | `internal/world`; `go test ./internal/world`; `go run ./cmd/e2e -map 127.0.0.1:5121 …` enters the character's stored map, sends the status burst and the stand entry, and walks |
-| **M5** | World: entities, AOI, 50 Hz tick, spawns, drops, pickup | 📋 | not started |
+| **M5** | World: entities, AOI, 50 Hz tick, spawns, drops, pickup | ✅ | `internal/world`; `go test -race ./internal/world` (AOI edge, deterministic tick, spawn parse with file:line rejections, two real TCP clients seeing and walking each other, drop + pickup); e2e prints the mob in the area burst |
 | **M6** | Combat: pre-renewal melee, damage, death/respawn, exp | 📋 | not started |
 | **M7** | Inventory + equipment: containers, itemdb effects, zeny | 📋 | not started |
 | **M8** | NPC script subset: compiler, dialog packets, kafra, warps | 📋 | not started |
@@ -40,12 +40,13 @@ client a map endpoint through it, but the client-facing redirect is not wired.
 ```
 cmd/goathena        serve + migrate; the composition root
 cmd/healthcheck     container/orchestrator probe
-cmd/e2e             manual login→char drive against a running server
+cmd/e2e             manual login→char→map drive against a running server
+spawns/            the deployment's spawn files (M5: one new_1-1 Poring)
 internal/protocol   opcode tables, frame codec, packet bodies  (pure, no I/O)
 internal/net        TCP listeners, per-role framing, write queue
 internal/auth       login role
 internal/char       char role
-internal/world      map role: enter, status burst, movement, sit/stand
+internal/world      map role: enter, status burst, shard (entities, AOI, tick, spawns, drops)
 internal/session    login↔char handoff (memory or Valkey)
 internal/zone       map name → map-server endpoint
 internal/persistence  legacy schema, migrator, repositories
@@ -96,8 +97,14 @@ go run ./cmd/e2e -addr 127.0.0.1:6900 -char 127.0.0.1:6121 -map 127.0.0.1:5121 \
 Expected output: a salt, `accepted: account … login ids …/… sex 1`, the slot
 layout, the character list (the tool creates `E2EHero` on an empty account),
 `map handoff: new_1-1.gat …`, `map enter: E2EHero at 53,111 dir 0`, the status
-burst count, the stand entry, and `walk: 53,111 -> 54,111`. Pass `-map ""` to
-stop after the character list.
+burst count, the stand entry, `area: mob Poring at 53,113` (M5's spawn), and
+`walk: 53,111 -> 54,111`. Pass `-map ""` to stop after the character list.
+
+The compose stack mounts `third_party/rathenaThailand/db` at `/app/db` and sets
+`GOATHENA_MAP_DATA_DIR=/app/db/pre-re` and
+`GOATHENA_MAP_CACHE=/app/db/pre-re/map_cache.dat`, because the data tree is not
+in the image. A deployment without the mount still boots: walks are
+unvalidated and mobs use the packet defaults.
 
 Service-backed tests need live dependencies:
 
@@ -279,10 +286,71 @@ channel variant) fields.
   `ZC_NOTIFY_STANDENTRY11` on `CZ_LOAD_END_ACK`; no reply is needed to
   `0x007D` itself, and any other packet in between is dropped.
 - **`ZC_NOTIFY_TIME` (0x007F)** answers `CZ_TICK_SEND` with the server tick.
-- **Walk validation is cell-based in M4.** rAthena runs `unit_walktoxy` with a
-  path search and a speed check; v1 checks the destination cell against
-  `map_cache.dat` and drops a blocked request, which is what a client can
-  observe until M5 adds the tick.
+- **Walk validation and play are M5's.** The destination is checked and a
+  straight-line path is planned (rAthena runs a bounded A\*; a blocked cell ends
+  the plan), each cell costs the walk speed, a diagonal costs
+  `MOVE_DIAGONAL_COST/MOVE_COST` (14/10) times it, and a 20 ms shard tick plays
+  the path. A blocked or unreachable destination answers nothing, as
+  `clif_parse_WalkToXY` does. The moving actor's own client gets
+  `ZC_NOTIFY_PLAYERMOVE` (0x0087); the area gets `ZC_NOTIFY_MOVEENTRY11`
+  (0x09FD).
+
+### World (M5)
+
+- **One goroutine owns the world.** `internal/world`'s shard (`state.go`) is
+  the only writer of entity state, the AOI grid, the timers and the simulation
+  clock; every handler post goes through `Shard.Call`/`Post`, and replies leave
+  through each session's out queue. There is no mutex in the game logic. The
+  guard is `assertOwner`, on under `ShardConfig.Debug`: it panics on any state
+  entry from another goroutine, and `TestShardRefusesSecondGoroutine` proves
+  it. An assertion beats a deliberate data race here because the race only
+  fires when the interleaving is observed, while the assertion is
+  deterministic; `-race` still covers the production shape.
+- **The tick is 20 ms** (50 Hz), one bucket at a time: due timers fire, then
+  every walker whose cell is due steps one cell.
+- **AOI is rAthena's `AREA_SIZE` 14** (`src/map/map.hpp:66`,
+  `conf/battle/client.conf:39`) over an 8×8 block grid (`BLOCK_SIZE`,
+  `src/map/map.cpp:120`). The square is `x ± 14` **inclusive**; the bucket scan
+  is a superset and `withinArea` filters it, exactly as `map_foreachinarea`
+  filters by `bl->x`/`bl->y`. `TestAOISquareBoundaryAtAreaSize` pins the edge
+  and the corner and counts the 29×29 cells.
+- **Entities carry the wire id ranges the fork reserves**: player = account id
+  (`START_ACCOUNT_NUM` 2000000), mob = NPC id from `START_NPC_NUM` 110000000
+  (`src/map/npc.hpp:245`), floor item from `MIN_FLOORITEM` 2
+  (`src/map/map.hpp:76`).
+- **Object type on the unit entry**: 0 `PC_TYPE` for a player, 5
+  `NPC_MOB_TYPE` for a mob (`clif_bl_type`, `src/map/clif.cpp:345`). The mob
+  entry is the same `packet_idle_unit` (0x09FF) the player entry is; the
+  walking form is `packet_unit_walking` (0x09FD, sizeof 114). Both sizes were
+  confirmed with a compiled `sizeof`/`offsetof` probe against the fork.
+- **Spawn syntax is `monster` and `boss_monster` only.** The loader refuses
+  every other command with `file:line`, because the fork's mob tree mixes spawn
+  lines with `script` NPCs (niflheim, thor_v03, lhz_dun02) and a loose parser
+  would spawn a partial world silently. `map,x,y` and `map,x,y,xs,ys` are
+  accepted, as is `<id>,<count>,<delay1>`; `<delay2>`, the event, size and ai
+  are accepted and ignored. `count` is bounded 1..1000 and a `delay1` under
+  1000 ms falls back to 5000, both from `npc_parse_mob`
+  (`src/map/npc.cpp:5277`, `:5283`).
+- **Respawn default is 5000 ms**, `npc_parse_mob`'s own `delay = 5000`
+  (`src/map/npc.cpp:5222`). `mob_respawn_time` (1000,
+  `conf/battle/monster.conf:333`) is the floor a line's delay is checked
+  against, not the default.
+- **Drops are hardcoded in M5**: every mob death leaves
+  `map.drop_item` × `map.drop_amount` (909 Jellopy × 1 by default) at the
+  death cell, 100% of the time. `mob_db.yml`'s `Drops` table is M6's. The floor
+  item expires after `flooritem_lifetime` (60000 ms,
+  `conf/battle/drops.conf:14`).
+- **Pickup is `CZ_ITEM_PICKUP` 0x0933 at this PACKETVER**, not the classic
+  0x009F: that value is `clif_parse_UseItem`'s last registration here
+  (`src/map/clif_packetdb.hpp:1205`), and 0x0933 is the last
+  `clif_parse_TakeItem` (`:1631`). The distance check is
+  `check_distance_bl(fitem, sd, 2)` (`pc_takeitem`), the answer is
+  `ZC_ITEM_PICKUP_ACK` 0x0B41, and a refusal is result 6 — the value
+  `clif_additem(sd,0,0,6)` uses because "the client REQUIRES a fail packet or
+  you can no longer pick items" (`src/map/clif.cpp:12054`).
+- **The inventory write goes through `persistence.Items.InsertInventory`**,
+  injected as a closure: the shard holds no database handle. A failed insert
+  leaves the item on the floor and answers the refusal.
 - **The map role arrives at the character through the database**, where
   rAthena asks the char server over the inter-server socket. `CZ_ENTER` gives
   account id, char id, `login_id1` and sex; the role checks a live session in
@@ -336,7 +404,7 @@ no birthdate at all. The tests cover both modes
 
 | Item | Priority | Notes |
 |---|---|---|
-| World, combat, inventory (M5–M7) | High | In plan order. M4's map role is single-actor: no other entities, no AOI, no tick; a walk updates the position and answers `ZC_NOTIFY_PLAYERMOVE`, but nothing plays the path or stops it early. The plan's effort note: the script VM, skills and combat dominate — the protocol work is small. |
+| Combat, inventory (M6–M7) | High | In plan order. M5's shard already owns death (`killMob`), the respawn timer and the drop path; M6 adds damage, the attack delay and the exp grant, and replaces the hardcoded 100% drop with `mob_db.yml`'s `Drops` table. The plan's effort note: the script VM, skills and combat dominate — the protocol work is small. |
 | NPC script subset (M8) | Medium | The plan's v1 script subset is deliberately strict: `mes/next/select/input/close/warp`. The fork's `script.cpp` is ~29k LOC; the v1 subset must not grow into it. |
 | Cross-shard redirect (M9) | Medium | `internal/zone` resolves map → endpoint and the char role uses it. The client-facing redirect and the session re-handoff are not wired. |
 | `CA_LOGIN_PCBANG` / `CA_LOGIN_CHANNEL` | Medium | Both are in the opcode table (`0x0277`, `0x02B0`) but the login role does not handle them. Their bodies are the `CA_LOGIN` shape plus `ip[16]`/`mac[13]` (and `is_gravity` for the channel variant), so the clear-text path can be extended to cover them. |
@@ -384,3 +452,4 @@ no birthdate at all. The tests cover both modes
 | `a921c31` | Ignore `third_party/` |
 | `f32ead9` | `docs/handoff.md`; fix the character-delete key check |
 | this commit | M4: the map role (`internal/world`), the map wire packets, the config `map:` section, zone claims, and the `Characters.Create` column fix |
+| (M5) | World: the shard goroutine, AOI grid, 20 ms tick, spawn parser, mob spawn/respawn, hardcoded drop, pickup into the inventory, and the map packets they need |

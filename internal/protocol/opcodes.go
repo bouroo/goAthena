@@ -75,6 +75,12 @@ const (
 	HeaderCZTickSend      uint16 = 0x0363
 	HeaderCZLoadEndAck    uint16 = 0x007D
 
+	// HeaderCZItemPickup asks for the floor item with this object id. The
+	// opcode is the fork's last registration for clif_parse_TakeItem at
+	// PACKETVER 20250604 (src/map/clif_packetdb.hpp:1631); 0x009F, the classic
+	// value, belongs to clif_parse_UseItem here.
+	HeaderCZItemPickup uint16 = 0x0933
+
 	// Map server, server to client.
 	HeaderZCAcceptEnter   uint16 = 0x02EB
 	HeaderZCRefuseEnter   uint16 = 0x0074
@@ -96,7 +102,23 @@ const (
 	// HeaderZCNotifyStandEntry is ZC_NOTIFY_STANDENTRY11 (packet_idle_unit),
 	// a variable-length packet.
 	HeaderZCNotifyStandEntry uint16 = 0x09FF
-	// HeaderZCNotifyAct carries the sit/stand notification (clif_sitting and
-	// clif_standing use it with type 2 and 3).
+	// HeaderZCNotifyMoveEntry is ZC_NOTIFY_MOVEENTRY11 (packet_unit_walking),
+	// the walking form of the same unit: clif_set_unit_walking sends it.
+	HeaderZCNotifyMoveEntry uint16 = 0x09FD
+	// HeaderZCNotifyAct carries the sit/stand and pickup animations
+	// (clif_sitting, clif_standing and clif_takeitem).
 	HeaderZCNotifyAct uint16 = 0x08C8
+	// HeaderZCItemEntry is ZC_ITEM_ENTRY (0x9D, src/map/packets.hpp:2211):
+	// an item on the floor, sent to one client at a time.
+	HeaderZCItemEntry uint16 = 0x009D
+	// HeaderZCItemFallEntry is ZC_ITEM_FALL_ENTRY (dropflooritemType,
+	// 0xADD at PACKETVER >= 20180418, src/map/packets_struct.hpp:130): the
+	// drop animation, sent to the whole area.
+	HeaderZCItemFallEntry uint16 = 0x0ADD
+	// HeaderZCItemDisappear is ZC_ITEM_DISAPPEAR (0xA1,
+	// src/map/packets.hpp:612): removes a floor item from view.
+	HeaderZCItemDisappear uint16 = 0x00A1
+	// HeaderZCItemPickupAck is ZC_ITEM_PICKUP_ACK (0xB41 at
+	// PACKETVER_MAIN_NUM >= 20200916, src/map/packets_struct.hpp:583).
+	HeaderZCItemPickupAck uint16 = 0x0B41
 )
