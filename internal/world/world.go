@@ -24,6 +24,7 @@ import (
 	"github.com/bouroo/goAthena/internal/persistence"
 	"github.com/bouroo/goAthena/internal/protocol"
 	"github.com/bouroo/goAthena/internal/session"
+	"github.com/bouroo/goAthena/internal/zone"
 )
 
 // ZC_REFUSE_ENTER error codes, from clif_parse_WantToConnection_sub.
@@ -89,6 +90,11 @@ type Server struct {
 	// Spawn is where a character without a stored position starts. A zero
 	// value falls back to rAthena's prontera 156,191.
 	Spawn Spawn
+	// Zones resolves a map name to the shard that serves it, so a script warp
+	// to a map this shard does not serve can hand the client over with
+	// ZC_NPCACK_SERVERMOVE. Nil refuses such a warp, which is the
+	// single-process shape and the test default.
+	Zones *zone.Directory
 	// Context bounds the work done for one client.
 	Context context.Context
 	// Log receives the server's own events.
@@ -146,6 +152,13 @@ type state struct {
 	storage []persistence.Item
 	// shard is the world this connection is registered in, nil before entry.
 	shard *Shard
+	// handoffMu guards redirected: the shard's redirect goroutine sets it
+	// after the destination row is saved and the player detached, and the
+	// connection's Closed reads it to leave that row and the online flag
+	// alone. One lock over both steps keeps a disconnect from saving the
+	// cell being left after the redirect saved the destination.
+	handoffMu  sync.Mutex
+	redirected bool
 }
 
 // Handle serves one decoded client frame.
@@ -209,9 +222,26 @@ func (s *Server) handlers() map[uint16]frameHandler {
 
 // Closed saves the character and clears the online flag. The session goroutine
 // is already finished, so this runs once per connection.
+//
+// A connection that handed its player to another shard has already had the row
+// saved with the destination cell, and the online flag now belongs to the
+// target shard's connection: acting on it here would overwrite the redirect's
+// position with the cell it was standing on, and clear the flag the re-entry
+// just set. The fork's equivalent is chrif_auth_delete, which the map server
+// runs before clif_changemapserver precisely so the leaving session is gone
+// from memory before the client reconnects (src/map/chrif.cpp:481-500).
 func (s *Server) Closed(sess *gonet.Session) {
 	st, ok := sess.State.(*state)
 	if !ok || !st.authed {
+		return
+	}
+	// The redirect already saved the destination cell and detached the
+	// player, and the online flag now belongs to the target shard's
+	// connection: both would be undone here, so the disconnect is a no-op.
+	st.handoffMu.Lock()
+	redirected := st.redirected
+	st.handoffMu.Unlock()
+	if redirected {
 		return
 	}
 	ctx := s.context()

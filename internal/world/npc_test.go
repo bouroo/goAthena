@@ -8,6 +8,7 @@ import (
 
 	"github.com/bouroo/goAthena/internal/persistence"
 	"github.com/bouroo/goAthena/internal/protocol"
+	"github.com/bouroo/goAthena/internal/zone"
 )
 
 // npcFixture is a script NPC beside the test character's 5,5 cell, plus a
@@ -138,6 +139,15 @@ func TestMenuEntriesCountsEmptyOptions(t *testing.T) {
 // character — and a kafra repository.
 func dialogServer(t *testing.T, body string) (*Shard, *fakeStorage, *fakeInventory, net.Conn) {
 	t.Helper()
+	shard, _, srv, store, inv, conn := dialogServerZone(t, body, nil)
+	_ = srv
+	return shard, store, inv, conn
+}
+
+// dialogServerZone is dialogServer with a zone directory, so a warp to a map
+// this shard does not serve resolves through it.
+func dialogServerZone(t *testing.T, body string, dir *zone.Directory) (*Shard, *fakeCharacters, *Server, *fakeStorage, *fakeInventory, net.Conn) {
+	t.Helper()
 	inv := &fakeInventory{}
 	store := &fakeStorage{inv: inv}
 	// The start kit's third row is the Red Potion stack, which is what the
@@ -149,11 +159,14 @@ func dialogServer(t *testing.T, body string) (*Shard, *fakeStorage, *fakeInvento
 		{ID: 3, OwnerID: testCharID, NameID: 501, Amount: 10, Identify: 1},
 	}
 	npc := npcFixture(t, body)
-	gs, _, shard := newServerSetup(t, inv, nil, nil, func(srv *Server) {
-		srv.Storage = store
+	var srv *Server
+	gs, chrs, shard := newServerSetup(t, inv, nil, nil, func(s *Server) {
+		srv = s
+		s.Storage = store
+		s.Zones = dir
 		// The shard is already running and its boot has happened, so the
 		// NPC is placed through the same call boot makes.
-		srv.Shard.Post(func() { srv.Shard.spawnNPC(npc) })
+		s.Shard.Post(func() { s.Shard.spawnNPC(npc) })
 	})
 	conn := dial(t, gs)
 	// Enter, then drain the NPC's entry: it is one cell east, inside the
@@ -166,7 +179,7 @@ func dialogServer(t *testing.T, body string) (*Shard, *fakeStorage, *fakeInvento
 	if entry[0] != objectTypeNPC {
 		t.Fatalf("npc objecttype = %d, want %d (NPC_EVT_TYPE)", entry[0], objectTypeNPC)
 	}
-	return shard, store, inv, conn
+	return shard, chrs, srv, store, inv, conn
 }
 
 // TestDialogRunsMesNextSelectOverTCP drives the dialog through the wire: click,
@@ -304,6 +317,8 @@ func (s *Shard) menuForTest(accountID uint32) (menu int32) {
 // TestDialogWarpMovesWithinTheShard pins a script warp: the player moves and
 // gets ZC_NPCACK_MAPMOVE for a map this shard serves, and nothing for a map it
 // does not (the M9 refusal).
+//
+//nolint:gocyclo // one assertion per wire step, in order
 func TestDialogWarpMovesWithinTheShard(t *testing.T) {
 	shard, _, _, conn := dialogServer(t, `{ warp "prt_fild08",7,5; }`)
 	var npcID uint32
@@ -333,8 +348,13 @@ func TestDialogWarpMovesWithinTheShard(t *testing.T) {
 		t.Fatalf("shard position = %d,%d (present %v), want 7,5", x, y, ok)
 	}
 
-	// A map this shard does not serve is refused, and the player stays put.
-	shard2, _, _, conn2 := dialogServer(t, `{ warp "izlude",1,1; }`)
+	// A map no shard serves is refused, and the player stays put: the zone
+	// directory does not know izlude and this shard has no fallback, so the
+	// redirect logs and stops without touching the shard.
+	shard2, chrs2, _, _, _, conn2 := dialogServerZone(t, `{ warp "izlude",1,1; }`,
+		zone.New(map[string]zone.Endpoint{
+			testMap: {IP: "127.0.0.1", Port: 5999},
+		}, zone.Endpoint{}))
 	var npcID2 uint32
 	shard2.Call(func() {
 		for _, e := range shard2.ents {
@@ -347,10 +367,76 @@ func TestDialogWarpMovesWithinTheShard(t *testing.T) {
 	binary.LittleEndian.PutUint32(click2, npcID2)
 	write(t, conn2, protocol.HeaderCZContactNPC, click2)
 	if op, _ := readPacketQuiet(t, conn2); op != 0 {
-		t.Fatalf("a warp to an unserved map answered 0x%04X, want nothing", op)
+		t.Fatalf("a warp to an unresolvable map answered 0x%04X, want nothing", op)
 	}
-	if x, y, _ := shard2.Position(testAccountID); x != 5 || y != 5 {
-		t.Fatalf("position after the refused warp = %d,%d, want 5,5", x, y)
+	if x, y, ok := shard2.Position(testAccountID); !ok || x != 5 || y != 5 {
+		t.Fatalf("position after the refused warp = %d,%d (present %v), want 5,5", x, y, ok)
+	}
+	if got := chrs2.get(testCharID).LastMap; got != testMap {
+		t.Fatalf("saved map after the refused warp = %q, want %q", got, testMap)
+	}
+}
+
+// TestDialogWarpToAnotherShardRedirects is M9's shard-A half: a script warp to
+// a map another shard serves saves the destination cell, removes the player
+// from this shard and sends ZC_NPCACK_SERVERMOVE with the endpoint the zone
+// directory holds.
+func TestDialogWarpToAnotherShardRedirects(t *testing.T) {
+	const (
+		otherMap  = "prontera"
+		otherIP   = "10.20.30.40"
+		otherPort = 5122
+	)
+	dir := zone.New(map[string]zone.Endpoint{
+		otherMap: {IP: otherIP, Port: otherPort},
+	}, zone.Endpoint{})
+	shard, chrs, _, _, _, conn := dialogServerZone(t, `{ warp "prontera",156,191; }`, dir)
+
+	var npcID uint32
+	shard.Call(func() {
+		for _, e := range shard.ents {
+			if e.kind == kindNpc {
+				npcID = e.id
+			}
+		}
+	})
+	click := make([]byte, 5)
+	binary.LittleEndian.PutUint32(click, npcID)
+	write(t, conn, protocol.HeaderCZContactNPC, click)
+
+	opcode, body := readPacket(t, conn)
+	if opcode != protocol.HeaderZCNpcAckServerMove {
+		t.Fatalf("0x%04X, want ZC_NPCACK_SERVERMOVE", opcode)
+	}
+	if got := cString(body[:16]); got != otherMap+".gat" {
+		t.Fatalf("redirect map = %q, want %q", got, otherMap+".gat")
+	}
+	if x, y := binary.LittleEndian.Uint16(body[16:]), binary.LittleEndian.Uint16(body[18:]); x != 156 || y != 191 {
+		t.Fatalf("redirect cell = %d,%d, want 156,191", x, y)
+	}
+	// htonl(MakeIP(...)): network order, unlike the port.
+	if got := body[20:24]; string(got) != string([]byte{10, 20, 30, 40}) {
+		t.Fatalf("ip bytes = % X, want 0A 14 1E 28", got)
+	}
+	// ntows(htons(5122)) on a little-endian host: little-endian.
+	if got := binary.LittleEndian.Uint16(body[24:]); got != otherPort {
+		t.Fatalf("port = %d, want %d", got, otherPort)
+	}
+
+	// The player is gone from this shard, and the saved row carries the
+	// destination cell, which is what the target shard will place it on.
+	if x, y, ok := shard.Position(testAccountID); ok {
+		t.Fatalf("player still on this shard at %d,%d after the redirect", x, y)
+	}
+	saved := chrs.get(testCharID)
+	if saved.LastMap != otherMap || saved.LastX != 156 || saved.LastY != 191 {
+		t.Fatalf("saved row = %q %d,%d, want %q 156,191",
+			saved.LastMap, saved.LastX, saved.LastY, otherMap)
+	}
+	if chrs.isOnline(testCharID) {
+		// The connection is still open: the client closes it after reading
+		// the redirect, and that disconnect must not touch the row.
+		t.Log("online flag still set while the redirect connection is open")
 	}
 }
 

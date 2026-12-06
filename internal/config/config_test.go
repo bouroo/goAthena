@@ -226,6 +226,37 @@ func TestApplyEnvReadsUnsignedFields(t *testing.T) {
 	}
 }
 
+// TestApplyEnvReadsTheMapList covers GOATHENA_MAP_MAPS: the two-shard compose
+// stack gives each map process its own comma-separated set, and an empty value
+// must mean "no maps", not "leave the file's list in place".
+func TestApplyEnvReadsTheMapList(t *testing.T) {
+	cfg := Default()
+	cfg.Map.Maps = []string{"prontera", "prt_fild08"}
+	env := func(value string) func(string) (string, bool) {
+		return func(name string) (string, bool) {
+			if name == EnvPrefix+"_MAP_MAPS" {
+				return value, true
+			}
+			return "", false
+		}
+	}
+	if err := applyEnv(&cfg, env("prt_fild08")); err != nil {
+		t.Fatalf("applyEnv: %v", err)
+	}
+	if len(cfg.Map.Maps) != 1 || cfg.Map.Maps[0] != "prt_fild08" {
+		t.Fatalf("maps = %v, want [prt_fild08]", cfg.Map.Maps)
+	}
+	if err := applyEnv(&cfg, env(" prontera , prt_fild08 ")); err != nil {
+		t.Fatalf("applyEnv: %v", err)
+	}
+	if len(cfg.Map.Maps) != 2 || cfg.Map.Maps[0] != "prontera" || cfg.Map.Maps[1] != "prt_fild08" {
+		t.Fatalf("maps = %v, want [prontera prt_fild08]", cfg.Map.Maps)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate after the list override: %v", err)
+	}
+}
+
 // TestParseStartItems pins char_athena.conf's start_items format
 // (`<id>,<amount>,<equip>`, colon-separated).
 func TestParseStartItems(t *testing.T) {

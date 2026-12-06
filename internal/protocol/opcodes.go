@@ -111,7 +111,12 @@ const (
 	HeaderZCChangeDir     uint16 = 0x009C
 	HeaderZCNotifyVanish  uint16 = 0x0080
 	HeaderZCNpcAckMapMove uint16 = 0x0091
-	HeaderSCNotifyBan     uint16 = 0x0081
+	// HeaderZCNpcAckServerMove is ZC_NPCACK_SERVERMOVE_DOMAIN at PACKETVER
+	// >= 20170315: 0x0AC7, 156 bytes (src/map/packets.hpp:706-715). The
+	// pre-20170315 form is 0x0092 with no domain field; at 20250604 the
+	// domain arm is the live one.
+	HeaderZCNpcAckServerMove uint16 = 0x0AC7
+	HeaderSCNotifyBan        uint16 = 0x0081
 	// HeaderZCLongLongParChange is the 64-bit status update, the only one
 	// wide enough for experience (clif_longlongpar_change).
 	HeaderZCLongLongParChange uint16 = 0x0ACB

@@ -26,12 +26,13 @@
 | **M6** | Combat: pre-renewal melee, damage, death/respawn, exp | ✅ | `internal/world/combat.go` + `attack.go`, `combat_test.go` + `fight_test.go`; `go test -race ./...`; e2e fights a Poring and prints the damage, the drop and the exp: `combat: you->mob hit …`, `combat: Poring died at swing …`, `combat: drop item 909 x1`, `combat: base exp total 2`. A level-1 Novice walks in with DEX 1 and batk 1, so a swing is 2 and the 40 HP lasts about five of a Poring's 7..9 (a mob has no `batk`); the seeded level-20 row kills in one swing for 50. |
 | **M7** | Inventory + equipment: containers, itemdb effects, zeny | ✅ | `internal/world/equip.go`; `internal/protocol` gained `CZ_USE_ITEM` 0x0439, `CZ_REQ_WEAR_EQUIP_V5` 0x0998, `CZ_REQ_TAKEOFF_EQUIP` 0x00AB and their three acks, plus `ZC_STATUS` 0x00BD; `go test -race ./...`; e2e prints `unequip: Knife index 2 flag 0 (0 = ok)`, the bare-hand status `atk 2..2 … aspd 498`, `equip: Knife index 2 location 0x2 result 0 (0 = ok)`, the armed status `atk 19..19 … aspd 647`, `inventory: atk 2 -> 19 with the Knife` and `heal: use item 501 amount 9 result 1` / `heal: HP 34 -> 40 (+6)`. The start kit is `char.start_items` (`1201,1,2:2301,1,16`), seeded by the char role on creation. |
 | **M8** | NPC script subset: compiler, dialog packets, kafra, warps | ✅ | `internal/world/npc.go` (parser + compiler), `dialog.go` (state machine, warp), `kafra.go` (storage moves); `internal/protocol/npc.go`; `go test -race ./...`; e2e prints `dialog: Welcome to the Kafra Corporation.`, `kafra in: add item 501 x1 at slot 1`, `kafra out: ack item 501 x8 result 0`, `npc: warp prontera.gat 156,191` |
-| **M9** | Shard redirect + zone directory, cross-shard handoff | 🟡 partial | `internal/zone` resolves map → endpoint and the char role uses it; nothing moves a client *between* shards |
+| **M9** | Shard redirect + zone directory, cross-shard handoff | ✅ | `internal/world/handoff.go`: a script warp to a map this shard does not serve resolves through `internal/zone`, saves the destination cell, detaches the player and sends `ZC_NPCACK_SERVERMOVE`; the client re-enters the other shard with the same login session. `go test -race ./...` (`TestHandoffReentersOnTheTargetShard`: two real listeners, A redirects, the same session gets `ZC_ACCEPT_ENTER` on B at the redirected cell, the player is absent from A); `docker compose -f compose.yml -f compose.shards.yml up -d --build` + `go run ./cmd/e2e … -map2 127.0.0.1:5122` prints `npc: shard move prontera.gat 156,191`, `shard redirect: prontera.gat 156,191 at 127.0.0.1:5122`, `redirect: connected to 127.0.0.1:5122`, `redirect: second CZ_ENTER accepted, E2EHero at 156,191` |
 | **M10** | Hardening + cloud: OTel spans, loadgen, k8s manifests, security pass | 📋 | Prometheus `/metrics` and the OTel setup exist; the rest is not started |
 | **M11** | PostgreSQL lane (optional, post-v1) | 📋 | out of v1 scope |
 
-M9 is partial because the zone directory is real and the char role hands the
-client a map endpoint through it, but the client-facing redirect is not wired.
+M9's two-shard compose shape is an overlay, `compose.yml` + `compose.shards.yml`,
+so the single-node stack keeps its one-process, everything-local path; with no
+`-map2` the e2e's same-shard warp still answers `ZC_NPCACK_MAPMOVE`.
 
 ---
 
@@ -277,10 +278,15 @@ GOATHENA_TEST_DSN='…' GOATHENA_TEST_VALKEY='127.0.0.1:6379' go test ./...
   colour codes through `script_getstr`'s escape handling; v1 sends the
   compiler's bytes unchanged, so a `\n` in a v1 script reaches the client as a
   literal backslash-n. No demo script uses one.
-- **A warp to a map this shard does not serve is refused and logged.** Same
+- **A warp to a map this shard does not serve is a cross-shard handoff.** Same
   shard: `ZC_NPCACK_MAPMOVE` then the stand entry and the area (pc_setpos →
-  `clif_changemap`, then `clif_spawn`). Other shard: the zone handoff is M9's,
-  and the refusal is a warning naming the map (§6).
+  `clif_changemap`, then `clif_spawn`). Another shard: the zone directory resolves
+  the map, the player's row is saved with the destination cell, the player is
+  detached from this shard (its area gets `ZC_NOTIFY_VANISH`) and the client
+  gets `ZC_NPCACK_SERVERMOVE` (0x0AC7, 156 bytes). An unresolvable map is still a
+  refusal, with a log line saying which check failed. The script ends with the
+  warp: the client is dialling another process, so nothing else in that block is
+  sent to it.
 - **`warp` *lines* in `npc/pre-re/warps/` are not parsed.** Those are script
   objects whose second field is a pair of coordinates, a different line shape
   from the `script` NPCs the M8 loader reads; v1's warps are script-issued only.
@@ -707,7 +713,8 @@ channel variant) fields.
   (`src/map/pc.cpp:9722`), which stands the character, restores its HP and
   warps it to the save point. v1 respawns it in place on the current map with
   full HP, answers `ZC_NPCACK_MAPMOVE` (0x0091) plus the stand entry, and
-  reports a **cross-map respawn as owed**: it needs the zone handoff (M9). A
+  and **respawns in place even when the save point is on another shard** (§6:
+  the cross-shard redirect exists, but the restart path does not call it). A
   restart on a living character is refused, as the fork's `if (!pc_isdead)`
   does.
 - **A mob fights back but does not chase.** `retaliate` re-arms a swing at the
@@ -782,10 +789,10 @@ no birthdate at all. The tests cover both modes
 | Inventory + equipment leftovers (M7 closed) | Medium | Done: equip/unequip, `CZ_USE_ITEM` with `itemheal`, real weapon ATK, armour DEF1, `job_stats.yml` max weight, `job_exp.yml` next-level values and the full `ZC_STATUS`. Open: no full-list packets (`ZC_ITEMLIST_NORMAL`/`ZC_EQUIPMENT`), so inventory and equipment state lives server-side only; `Item.Script` implements `itemheal` alone (`data.ParseHeal`) — every other usable effect waits for M8's script compiler and is marked `ponytail:` in `internal/data/data.go`; no zeny (`SP_ZENY`) movement; no weight limit on pickup (`pc_additem`'s `MAX_WEIGHT` refusal). |
 | Combat leftovers | Medium | Deliberately not ported (see §4 "Combat"): chase, the element table, size modifiers, card/race/refine bonuses, the mobbed agi/vit penalties, party exp split, level-up, the death penalty, and a cross-map respawn (needs M9). |
 | Level-up on exp gain | Medium | `grantExp` adds to `BaseExp`/`JobExp` and saves, and `job_exp.yml`'s curve is loaded (`SP_NEXTBASEEXP`/`SP_NEXTJOBEXP` are on the wire), but crossing the threshold does not raise the level: that needs `pc_gainexp`'s reset block and `job_stats.yml`'s HP/SP re-read. |
-| NPC script subset leftovers (M8) | Medium | Done: `mes/next/select/input/close/warp/storage`, the dialog state machine, the kafra window (open, move in, move out, close, count), same-shard warps, and the map-role gate that drops walk/attack/pickup/use/equip while a dialog is open (`pc_cant_act`). Open: no `if`/`switch`/labels, so a `select` cannot branch — the 1-based index is stored in `@menu` and the script continues linearly; `input` only takes a number (`ZC_OPEN_EDITDLG`), not a string (0x01D4); no `cutin`, `set`, `while`, shops, or `F_Kafra`; the inventory pane of the kafra window stays empty (M7's missing list packets); `warp` lines from `npc/pre-re/warps/` are not parsed; a cross-shard warp is refused (M9). |
-| Cross-shard warp | High | M8's `warp` moves a player only inside the shard that serves the target map. A warp to a map another shard serves logs `world: script warp refused, map is not served by this shard (M9)` and leaves the player standing. `internal/zone` already resolves map → endpoint; the client-facing redirect (`ZC_NPCACK_SERVERMOVE` + session re-handoff) is M9's. |
+| NPC script subset leftovers (M8) | Medium | Done: `mes/next/select/input/close/warp/storage`, the dialog state machine, the kafra window (open, move in, move out, close, count), same-shard warps, and the map-role gate that drops walk/attack/pickup/use/equip while a dialog is open (`pc_cant_act`). Open: no `if`/`switch`/labels, so a `select` cannot branch — the 1-based index is stored in `@menu` and the script continues linearly; `input` only takes a number (`ZC_OPEN_EDITDLG`), not a string (0x01D4); no `cutin`, `set`, `while`, shops, or `F_Kafra`; the inventory pane of the kafra window stays empty (M7's missing list packets); `warp` lines from `npc/pre-re/warps/` are not parsed; cross-shard warps are M9's and are wired (§1). |
+| Cross-shard warp | ✅ | `internal/world/handoff.go`; see the M9 row in §1 and `TestHandoffReentersOnTheTargetShard` / `TestDialogWarpToAnotherShardRedirects`. Open: `CZ_RESTART` still respawns in place when the save point is on another shard (the same handoff applies, but the restart path does not call it); no inter-server socket, so the redirect is a straight handoff to the client rather than the fork's chrif round trip. |
 | Kafra demo NPC | Low | The fork's own kafra (`npc/pre-re/kafras/kafras.txt` → `F_Kafra`, five arguments, menus) is past the M8 subset and is not parsed. `scripts/npc_demo.txt` carries a Guide and a Kafra in the shard's script form at `prt_fild08` 197..203,200, beside the compose stack's start cell, and `map.npc_files` names it. |
-| Cross-shard redirect (M9) | Medium | `internal/zone` resolves map → endpoint and the char role uses it. The client-facing redirect and the session re-handoff are not wired. |
+| Cross-shard redirect (M9) | ✅ | Done: `ZC_NPCACK_SERVERMOVE` 0x0AC7 (156 bytes, ip big-endian per `htonl`, port little-endian per `ntows(htons(…))`), resolved through `internal/zone`, driven by the script warp, proven by the two-shard compose e2e. The re-handoff credential is the login session record the login role already minted: `world.authenticate` accepts `CZ_ENTER` when `record.LoginID1 == enter.AuthCode`, which is true on every shard. No second ticket scheme. |
 | `CA_LOGIN_PCBANG` / `CA_LOGIN_CHANNEL` | Medium | Both are in the opcode table (`0x0277`, `0x02B0`) but the login role does not handle them. Their bodies are the `CA_LOGIN` shape plus `ip[16]`/`mac[13]` (and `is_gravity` for the channel variant), so the clear-text path can be extended to cover them. |
 | The delete trio | Medium | rAthena's char-delete is a three-packet exchange (`0x0827` → `0x0829` → `0x082B`) *and* a single-shot `CH_DELETE_CHAR` (`0x01FB`). The char role implements only the single-shot path; the trio is not handled. |
 | Character start items | ✅ | `char.start_items` (`1201,1,2:2301,1,16`, the fork's `char_athena.conf:125` pair) is seeded by `internal/char` on creation (`src/char/char.cpp:1518`), with the equip mask applied so the weapon is worn on entry. |
@@ -835,4 +842,5 @@ no birthdate at all. The tests cover both modes
 | `2854227` | M5: World: the shard goroutine, AOI grid, 20 ms tick, spawn parser, mob spawn/respawn, hardcoded drop, pickup into the inventory, and the map packets they need |
 | this commit | M6: pre-renewal melee (`internal/world/combat.go`), the attack/cooldown/death/exp path (`attack.go`), `mob_db.yml` drops with real per-row rates, `CZ_RESTART` + `ZC_NPCACK_MAPMOVE` respawn, `ZC_NOTIFY_ACT` damage; evidence `go test -race ./...` and the e2e's `combat: you->mob hit 50` / `Poring died` / `drop item 909` / `base exp total 2` |
 | this commit | M8: the `script` NPC parser and the seven-statement compiler (`internal/world/npc.go`), the dialog state machine and same-shard warp (`dialog.go`), the kafra window (`kafra.go`), the dialog/kafra wire packets (`internal/protocol/npc.go`), `map.npc_files`, the `pc_cant_act` gate, and `scripts/npc_demo.txt`; evidence `go test -race ./...` and the e2e's kafra and dialog legs |
+| this commit | M9: the cross-shard handoff (`internal/world/handoff.go`), `ZC_NPCACK_SERVERMOVE` 0x0AC7 (`internal/protocol`), `Server.Zones` wired from `cmd/goathena/main.go`'s stores, `GOATHENA_MAP_MAPS`/`MAP_SPAWN_FILES`/`MAP_NPC_FILES` list overrides, and the `compose.shards.yml` two-shard overlay; evidence `go test -race ./...` and the e2e's `npc: shard move prontera.gat 156,191` → `redirect: second CZ_ENTER accepted, E2EHero at 156,191` |
 | this commit | M5 follow-up, three M4 fixes: refuse `CZ_ENTER` with the fork's 0x006A instead of the uncalled 0x0074, fill the status window with `ZC_COUPLESTATUS` (and record the `ZC_STATUS` deferral), and spawn from the fork's region-named field scripts with an explicit empty-map warning; the AOI corner test now goes through the announce path |

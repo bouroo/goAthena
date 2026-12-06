@@ -1187,6 +1187,62 @@ func (p ZCNpcAckMapMove) Encode() ([]byte, error) {
 	return out, nil
 }
 
+// ZCNpcAckServerMove is PACKET_ZC_NPCACK_SERVERMOVE at PACKETVER 20250604
+// (0x0AC7, 156 bytes, src/map/packets.hpp:706-715): the client is told to
+// leave this map server and connect to another, which is what clif_changemapserver
+// sends after the char server acknowledged the move (src/map/clif.cpp:2170-2189).
+//
+// # Byte order
+//
+// The two address fields are NOT symmetric, and the fork's own sender says so:
+//
+//	packet.ip   = htonl(ip);
+//	packet.port = ntows(htons(port)); // [!] LE byte order here [!]
+//
+// ip is a host-order uint32 whose most significant byte is the first octet
+// (MAKEIP(127,0,0,1) == 0x7F000001, src/common/socket.hpp:186). htonl turns
+// that into the 4 network-order bytes on either host:
+//
+//	0x7F000001 -> 7F 00 00 01
+//
+// so ip is written big-endian.
+//
+// port is swapped twice. ntows (src/common/socket.cpp:1684) is a plain
+// byte swap, and so is htons from the host's point of view:
+//
+//	port = 5122 (0x1402)
+//	htons(0x1402) on a little-endian host = 0x0214
+//	ntows(0x0214)                         = 0x1402   (identity, by construction)
+//
+// and the packed uint16 then sits in memory as the little-endian pair of that
+// value, 02 14. On a big-endian host htons is the identity and ntows swaps
+// once, landing on the same two bytes. The wire form is therefore the
+// little-endian encoding of the port number — the same shape
+// HC_NOTIFY_ZONESVR uses for the char handoff (src/char/char_clif.cpp:910).
+// A big-endian write here would send 14 02 and make the client dial port 0x0214.
+//
+// Domain is empty at this PACKETVER: safestrncpy(packet.domain, "", …).
+type ZCNpcAckServerMove struct {
+	MapName string
+	X, Y    uint16
+	IP      [4]byte
+	Port    uint16
+	Domain  string
+}
+
+// Encode writes the packet including its 2-byte opcode.
+func (p ZCNpcAckServerMove) Encode() ([]byte, error) {
+	out := make([]byte, 156)
+	putLE16(out, HeaderZCNpcAckServerMove)
+	putCString(out[2:18], p.MapName)
+	binary.LittleEndian.PutUint16(out[18:], p.X)
+	binary.LittleEndian.PutUint16(out[20:], p.Y)
+	copy(out[22:26], p.IP[:]) // network order, per htonl above
+	binary.LittleEndian.PutUint16(out[26:], p.Port)
+	putCString(out[28:156], p.Domain)
+	return out, nil
+}
+
 // putCString writes s into a fixed field, truncating to leave room for the NUL.
 func putCString(b []byte, s string) {
 	n := copy(b, s)

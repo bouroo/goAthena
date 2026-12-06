@@ -309,6 +309,7 @@ func newMapServer(
 	return &world.Server{
 		Characters: persistence.Characters{DB: db},
 		Sessions:   shared.sessions,
+		Zones:      shared.zones,
 		Grids:      grids,
 		Spawn:      world.Spawn{Map: cfg.Map.SpawnMap, X: cfg.Map.SpawnX, Y: cfg.Map.SpawnY},
 		Spawns:     spawns,

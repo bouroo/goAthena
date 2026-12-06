@@ -26,19 +26,20 @@ func main() {
 	loginAddr := flag.String("addr", "127.0.0.1:6900", "login server address")
 	charAddr := flag.String("char", "127.0.0.1:6121", "char server address")
 	mapAddr := flag.String("map", "127.0.0.1:5121", "map server address (empty skips the map leg)")
+	mapAddr2 := flag.String("map2", "", "second map server address: where a ZC_NPCACK_SERVERMOVE redirect is followed (empty keeps the single-shard run)")
 	user := flag.String("user", "e2e", "account name")
 	charName := flag.String("name", "E2EHero", "character to create when the account has none")
 	pass := flag.String("pass", "secret", "account password")
 	flag.Parse()
 
-	if err := run(*loginAddr, *charAddr, *mapAddr, *user, *pass, *charName); err != nil {
+	if err := run(*loginAddr, *charAddr, *mapAddr, *mapAddr2, *user, *pass, *charName); err != nil {
 		fmt.Fprintln(os.Stderr, "e2e:", err)
 		os.Exit(1)
 	}
 }
 
 //nolint:gocyclo // a linear script: each step is one protocol exchange
-func run(loginAddr, charAddr, mapAddr, user, pass, charName string) error {
+func run(loginAddr, charAddr, mapAddr, mapAddr2, user, pass, charName string) error {
 	login, err := net.Dial("tcp", loginAddr)
 	if err != nil {
 		return fmt.Errorf("dial login: %w", err)
@@ -154,7 +155,7 @@ func run(loginAddr, charAddr, mapAddr, user, pass, charName string) error {
 			} else {
 				first = list[0]
 			}
-			return enterMap(charConn, mapAddr, aid, loginID1, sex, first.id, first.slot, first.name)
+			return enterMap(charConn, mapAddr, mapAddr2, aid, loginID1, sex, first.id, first.slot, first.name)
 		case 0x006C:
 			return fmt.Errorf("char server refused the session")
 		default:
@@ -205,7 +206,7 @@ func createCharacter(conn net.Conn, name string) (struct {
 
 // enterMap selects the character on the open char connection, then enters the
 // map it hands out and walks one cell east.
-func enterMap(conn net.Conn, mapAddr string, aid, loginID1 uint32, sex uint8, charID uint32, slot uint8, name string) error {
+func enterMap(conn net.Conn, mapAddr, mapAddr2 string, aid, loginID1 uint32, sex uint8, charID uint32, slot uint8, name string) error {
 	if err := writeFrame(conn, 0x0066, []byte{slot}); err != nil {
 		return fmt.Errorf("char select: %w", err)
 	}
@@ -224,7 +225,23 @@ func enterMap(conn net.Conn, mapAddr string, aid, loginID1 uint32, sex uint8, ch
 
 	// The fork hands the client the map address; the flag keeps the test
 	// pointing at the address it was given, so a NAT'd compose stack works.
-	return enterWalk(mapAddr, aid, charID, loginID1, sex, name)
+	return enterWalk(mapAddr, mapAddr2, aid, charID, loginID1, sex, name)
+}
+
+// statusBurst is sendStatus's packet count: 1 ZC_STATUS, 8 ZC_COUPLESTATUS
+// (STR..LUK, weight, max weight), 9 ZC_PAR_CHANGE, 1 ZC_LONGPAR_CHANGE (zeny)
+// and 4 ZC_LONGLONGPAR_CHANGE (the two exp totals and the two next levels).
+const statusBurst = 1 + 8 + 9 + 1 + 4
+
+// player is the login the map leg re-uses. A shard handoff needs no new
+// credential: the login session the login role minted authorises CZ_ENTER on
+// every shard, which is what makes a redirect work without a ticket scheme.
+type player struct {
+	aid      uint32
+	charID   uint32
+	authCode uint32
+	sex      uint8
+	name     string
 }
 
 // initialStatus is the ZC_STATUS the enter burst carries, kept so the equip
@@ -265,7 +282,8 @@ func (s statusView) String() string {
 // stand entry, then walks one cell east.
 //
 //nolint:gocyclo // a linear script: each step is one protocol exchange
-func enterWalk(mapAddr string, aid, charID, authCode uint32, sex uint8, name string) error {
+func enterWalk(mapAddr, mapAddr2 string, aid, charID, authCode uint32, sex uint8, name string) error {
+	p := player{aid: aid, charID: charID, authCode: authCode, sex: sex, name: name}
 	conn, err := net.Dial("tcp", mapAddr)
 	if err != nil {
 		return fmt.Errorf("dial map: %w", err)
@@ -300,7 +318,7 @@ func enterWalk(mapAddr string, aid, charID, authCode uint32, sex uint8, name str
 
 	// sendStatus's burst: 1 ZC_STATUS, 8 ZC_COUPLESTATUS, 9 ZC_PAR_CHANGE, 1
 	// ZC_LONGPAR_CHANGE and 4 ZC_LONGLONGPAR_CHANGE.
-	const burst = 1 + 8 + 9 + 1 + 4
+	const burst = statusBurst
 	for i := range burst {
 		opcode, body, err = readMapPacket(conn)
 		if err != nil {
@@ -351,7 +369,7 @@ func enterWalk(mapAddr string, aid, charID, authCode uint32, sex uint8, name str
 		if err := inventLeg(conn, 0); err != nil {
 			return err
 		}
-		return npcLeg(conn, units)
+		return finishNPC(conn, units, mapAddr2, p)
 	}
 	// A bare hand reaches one cell and v1 does not path toward a target
 	// (a mob chases, a player rather walks). Stand beside it first.
@@ -365,7 +383,91 @@ func enterWalk(mapAddr string, aid, charID, authCode uint32, sex uint8, name str
 	if err := inventLeg(conn, hp); err != nil {
 		return err
 	}
-	return npcLeg(conn, units)
+	return finishNPC(conn, units, mapAddr2, p)
+}
+
+// finishNPC runs the dialog legs and follows a cross-shard redirect when the
+// script warped to a map another shard serves.
+func finishNPC(conn net.Conn, units []unit, mapAddr2 string, p player) error {
+	red, err := npcLeg(conn, units)
+	if err != nil || red == nil {
+		return err
+	}
+	fmt.Printf("shard redirect: %s %d,%d at %d.%d.%d.%d:%d\n", red.mapName, red.x, red.y,
+		red.ip[0], red.ip[1], red.ip[2], red.ip[3], red.port)
+	if mapAddr2 == "" {
+		fmt.Println("shard redirect: no -map2, not following it")
+		return nil
+	}
+	return followRedirect(mapAddr2, red, p)
+}
+
+// followRedirect is M9's client half: read ZC_NPCACK_SERVERMOVE, connect to the
+// address it names and enter there with the same login session. The connect and
+// the accept are the evidence; the printed packet is not.
+func followRedirect(mapAddr2 string, red *redirect, p player) error {
+	// The redirect's port is what the zone directory holds for the other
+	// shard. Comparing it with -map2 proves the endpoint came from the
+	// directory rather than a self-redirect onto this process.
+	_, wantPort, err := net.SplitHostPort(mapAddr2)
+	if err != nil {
+		return fmt.Errorf("redirect: -map2 %q: %w", mapAddr2, err)
+	}
+	if got := fmt.Sprint(red.port); got != wantPort {
+		return fmt.Errorf("redirect: the directory named port %s, -map2 is port %s: this is not the second shard", got, wantPort)
+	}
+
+	conn, err := net.Dial("tcp", mapAddr2)
+	if err != nil {
+		return fmt.Errorf("redirect: dial %s: %w", mapAddr2, err)
+	}
+	defer func() { _ = conn.Close() }()
+	fmt.Printf("redirect: connected to %s\n", mapAddr2)
+
+	enter := make([]byte, 17)
+	binary.LittleEndian.PutUint32(enter[0:], p.aid)
+	binary.LittleEndian.PutUint32(enter[4:], p.charID)
+	binary.LittleEndian.PutUint32(enter[8:], p.authCode)
+	binary.LittleEndian.PutUint32(enter[12:], 1)
+	enter[16] = p.sex
+	if err := writeFrame(conn, 0x0888, enter); err != nil { // CZ_ENTER
+		return fmt.Errorf("redirect: enter: %w", err)
+	}
+	opcode, body, err := readMapPacket(conn)
+	if err != nil {
+		return fmt.Errorf("redirect: enter reply: %w", err)
+	}
+	if opcode != 0x02EB {
+		if opcode == 0x006A {
+			return fmt.Errorf("redirect: the second shard refused the entry with code %d", body[0])
+		}
+		return fmt.Errorf("redirect: enter reply opcode = 0x%04X, want ZC_ACCEPT_ENTER", opcode)
+	}
+	x := uint16(body[4])<<2 | uint16(body[5])>>6
+	y := uint16(body[5]&0x3f)<<4 | uint16(body[6])>>4
+	if x != red.x || y != red.y {
+		return fmt.Errorf("redirect: the second shard placed %s at %d,%d, the redirect named %d,%d",
+			p.name, x, y, red.x, red.y)
+	}
+	fmt.Printf("redirect: second CZ_ENTER accepted, %s at %d,%d\n", p.name, x, y)
+	for range statusBurst {
+		if _, _, err := readMapPacket(conn); err != nil {
+			return fmt.Errorf("redirect: status burst: %w", err)
+		}
+	}
+	if err := writeFrame(conn, 0x007D, nil); err != nil { // CZ_LOAD_END_ACK
+		return fmt.Errorf("redirect: load end: %w", err)
+	}
+	opcode, body, err = readMapPacket(conn)
+	if err != nil {
+		return fmt.Errorf("redirect: stand entry: %w", err)
+	}
+	if opcode != 0x09FF {
+		return fmt.Errorf("redirect: after CZ_LOAD_END_ACK: opcode = 0x%04X, want the stand entry", opcode)
+	}
+	fmt.Printf("redirect: stand entry on the second shard at %d,%d\n",
+		uint16(body[59])<<2|uint16(body[60])>>6, uint16(body[60]&0x3f)<<4|uint16(body[61])>>4)
+	return nil
 }
 
 // inventLeg is M7's evidence path. The kit is char.start_items, whose rows the
@@ -993,7 +1095,7 @@ func restart(conn net.Conn) error {
 // 203,200 (Guide) — three cells either side of the compose stack's start cell
 // (200,200) — so the area burst that follows the stand entry already holds
 // them. The kafra leg runs first because the guide's warp leaves the map.
-func npcLeg(conn net.Conn, units []unit) error {
+func npcLeg(conn net.Conn, units []unit) (*redirect, error) {
 	guide, kafra := findNPCs(units)
 	if guide.id == 0 && kafra.id == 0 {
 		// The character's stored position can be anywhere on the field
@@ -1009,36 +1111,36 @@ func npcLeg(conn net.Conn, units []unit) error {
 	} else {
 		fmt.Printf("npc: kafra %s (#%d) at %d,%d\n", kafra.name, kafra.id, kafra.x, kafra.y)
 		if err := approachNPC(conn, kafra); err != nil {
-			return err
+			return nil, err
 		}
 		if err := storageLeg(conn, kafra.id); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if guide.id == 0 {
 		fmt.Println("npc: no Guide in view, skipping the dialog leg")
-		return nil
+		return nil, nil
 	}
 	fmt.Printf("npc: guide %s (#%d) at %d,%d\n", guide.name, guide.id, guide.x, guide.y)
 	if err := approachNPC(conn, guide); err != nil {
-		return err
+		return nil, err
 	}
 	if err := contactNPC(conn, guide.id); err != nil {
-		return err
+		return nil, err
 	}
 	// The guide's script: mes, next, mes, select, mes, warp, close.
 	if err := readDialog(conn, "ask"); err != nil {
-		return err
+		return nil, err
 	}
 	if err := writeFrame(conn, 0x00B9, u32Body(guide.id)); err != nil { // CZ_NEXT_DIALOG
-		return fmt.Errorf("npc: next: %w", err)
+		return nil, fmt.Errorf("npc: next: %w", err)
 	}
 	if err := readDialog(conn, "menu"); err != nil {
-		return err
+		return nil, err
 	}
 	// Entry 1 is "Prontera", which the script's warp then sends.
 	if err := writeFrame(conn, 0x00B8, choiceBody(guide.id, 1)); err != nil { // CZ_SELECT_MENU
-		return fmt.Errorf("npc: select: %w", err)
+		return nil, fmt.Errorf("npc: select: %w", err)
 	}
 	return readWarp(conn)
 }
@@ -1110,31 +1212,54 @@ func walkToCell(conn net.Conn, x, y uint16) (units []unit) {
 	}
 }
 
-// readWarp waits for the script's ZC_NPCACK_MAPMOVE, prints it, then drains
-// the stand entry and the close button the rest of the block produces.
-func readWarp(conn net.Conn) error {
+// redirect is what ZC_NPCACK_SERVERMOVE carries: the map and cell to enter on
+// another map server, and its address.
+type redirect struct {
+	mapName string
+	x, y    uint16
+	ip      [4]byte
+	port    uint16
+}
+
+// readWarp waits for the script's warp packet, prints it, then drains the stand
+// entry and the close button the rest of the block produces. A same-shard warp
+// answers ZC_NPCACK_MAPMOVE and a cross-shard one ZC_NPCACK_SERVERMOVE; the
+// latter is returned so the caller can follow it.
+func readWarp(conn net.Conn) (*redirect, error) {
 	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		return err
+		return nil, err
 	}
 	warped := false
 	for {
 		opcode, body, err := readMapPacket(conn)
 		if err != nil {
 			if warped {
-				return nil
+				return nil, nil
 			}
-			return fmt.Errorf("npc: no warp packet: %w", err)
+			return nil, fmt.Errorf("npc: no warp packet: %w", err)
 		}
 		switch opcode {
 		case 0x0091: // ZC_NPCACK_MAPMOVE
 			fmt.Printf("npc: warp %s %d,%d\n", cString(body[:16]),
 				binary.LittleEndian.Uint16(body[16:]), binary.LittleEndian.Uint16(body[18:]))
 			warped = true
+		case 0x0AC7: // ZC_NPCACK_SERVERMOVE
+			red := &redirect{
+				mapName: cString(body[:16]),
+				x:       binary.LittleEndian.Uint16(body[16:]),
+				y:       binary.LittleEndian.Uint16(body[18:]),
+				ip:      [4]byte{body[20], body[21], body[22], body[23]},
+				port:    binary.LittleEndian.Uint16(body[24:]),
+			}
+			fmt.Printf("npc: shard move %s %d,%d\n", red.mapName, red.x, red.y)
+			// The client leaves this map server now; the rest of the block
+			// is not sent to it.
+			return red, nil
 		case 0x00B4:
 			fmt.Printf("dialog: %s\n", cString(body[4:]))
 		case 0x00B6:
 			fmt.Println("dialog: [close]")
-			return nil
+			return nil, nil
 		case 0x09FF, 0x09FD, 0x0080, 0x009D, 0x00A1, 0x0ADD:
 			// The warp's own area traffic.
 		}
@@ -1493,7 +1618,8 @@ func readMapPacket(conn net.Conn) (uint16, []byte, error) {
 		0x009C: 7, 0x08C8: 32, 0x006A: 21, 0x0141: 12,
 		// ZC_NOTIFY_VANISH (7 bytes), ZC_ITEM_FALL_ENTRY (24) and
 		// ZC_NPCACK_MAPMOVE (22): a unit leaving view, a drop, a respawn.
-		0x0080: 5, 0x0ADD: 22, 0x0091: 20,
+		// ZC_NPCACK_SERVERMOVE is 156 bytes: 154 of body.
+		0x0080: 5, 0x0ADD: 22, 0x0091: 20, 0x0AC7: 154,
 		// ZC_NOTIFY_MOVEENTRY11: another player walking through the area.
 		0x09FD: 112,
 		// ZC_ITEM_ENTRY and ZC_ITEM_DISAPPEAR, so a third client's drop does

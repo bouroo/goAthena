@@ -29,6 +29,7 @@ func (s *Server) shardConfig() ShardConfig {
 		Exp:        s.Exp,
 		Log:        s.Log,
 		Persist:    s.persistShard,
+		Handoff:    s.redirect,
 	}
 }
 

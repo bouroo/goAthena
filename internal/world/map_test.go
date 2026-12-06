@@ -392,6 +392,7 @@ func newServerSetup(t *testing.T, inv Inventory, items *data.Items, mobs *data.M
 		Mobs:        mobs,
 		Items:       items,
 		Log:         slog.New(slog.DiscardHandler),
+		Handoff:     srv.redirect,
 		ManualTicks: true,
 	})
 	t.Cleanup(cancelShard)
@@ -569,6 +570,10 @@ func readPacket(t *testing.T, conn net.Conn) (uint16, []byte) {
 		return opcode, nil
 	case protocol.HeaderZCNpcAckMapMove:
 		rest := make([]byte, 20)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderZCNpcAckServerMove:
+		rest := make([]byte, 154)
 		readFull(t, conn, rest)
 		return opcode, rest
 	default:

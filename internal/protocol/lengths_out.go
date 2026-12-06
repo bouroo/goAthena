@@ -30,10 +30,14 @@ var outgoingLengths = map[uint16]int{
 	HeaderZCChangeDir:     9,
 	HeaderZCNotifyVanish:  7,
 	HeaderZCNpcAckMapMove: 22,
-	HeaderSCNotifyBan:     3,
-	HeaderZCNotifyTime:    6,
-	HeaderZCParChange:     8,
-	HeaderZCLongParChange: 8,
+	// ZC_NPCACK_SERVERMOVE_DOMAIN: 2 opcode + 16 map + 2 x + 2 y + 4 ip +
+	// 2 port + 128 domain = 156 (PACKET_ZC_NPCACK_SERVERMOVE,
+	// src/map/packets.hpp:706-715, PACKETVER >= 20170315 arm).
+	HeaderZCNpcAckServerMove: 156,
+	HeaderSCNotifyBan:        3,
+	HeaderZCNotifyTime:       6,
+	HeaderZCParChange:        8,
+	HeaderZCLongParChange:    8,
 	// ZC_LONGLONGPAR_CHANGE is fixed: int16 opcode, uint16 varID, int64
 	// amount. PACKETVER_MAIN_NUM >= 20170906 declares no length field.
 	HeaderZCLongLongParChange: 12,

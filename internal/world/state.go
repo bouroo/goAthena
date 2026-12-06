@@ -53,6 +53,9 @@ type Shard struct {
 	// persist writes a player's live HP and experience row. Nil means the
 	// shard does not save mid-session and only the map role's own save runs.
 	persist func(persistence.Character)
+	// handoff is the map role's cross-shard redirect. Nil refuses a warp to a
+	// map this shard does not serve.
+	handoff func(Handoff)
 	manual  bool
 	debug   bool
 	owner   int64
@@ -83,6 +86,10 @@ type ShardConfig struct {
 	// Persist saves a player's row after a death and an experience grant, so
 	// a crash between a kill and the disconnect loses nothing. Nil is valid.
 	Persist func(persistence.Character)
+	// Handoff sends a player to another shard. The shard calls it on its own
+	// goroutine, so the lookup and the save never stall the tick. Nil keeps
+	// the M8 refusal for a map outside Served.
+	Handoff func(Handoff)
 	// Mobs and Items supply the entity stats and the drop's item type. Nil is
 	// valid: every mob then gets the packet defaults and a drop is IT_ETC.
 	Mobs  *data.Mobs
@@ -134,6 +141,7 @@ func newShard(cfg ShardConfig) *Shard {
 		dropItem:   cfg.DropItem,
 		dropAmount: cfg.DropAmount,
 		persist:    cfg.Persist,
+		handoff:    cfg.Handoff,
 		manual:     cfg.ManualTicks,
 		debug:      cfg.Debug,
 	}

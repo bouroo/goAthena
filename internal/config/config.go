@@ -97,7 +97,9 @@ type Map struct {
 	// in the zone directory at its own listener address. An empty list is
 	// valid: the role still boots, it just claims no map, which is what the
 	// single-node "all" role needs before a map set is configured.
-	Maps []string `yaml:"maps"`
+	// GOATHENA_MAP_MAPS is a comma-separated list, which is how the
+	// two-shard compose stack gives each map process its own set.
+	Maps []string `yaml:"maps" env:"MAP_MAPS"`
 	// Cache is the path to db/pre-re/map_cache.dat. An empty path serves the
 	// maps without cell validation.
 	Cache string `yaml:"map_cache" env:"MAP_CACHE"`
@@ -113,12 +115,12 @@ type Map struct {
 	// a deployment names the files it wants spawned instead of a directory.
 	// Every line of a named file must be a monster/boss_monster line or the
 	// boot fails with file:line.
-	SpawnFiles []string `yaml:"spawn_files"`
+	SpawnFiles []string `yaml:"spawn_files" env:"MAP_SPAWN_FILES"`
 	// NPCFiles are the `script` NPC files this shard loads. They are parsed
 	// by the separate NPC loader, which skips `duplicate(...)` lines and
 	// refuses every other command with file:line. Kept apart from
 	// SpawnFiles because a spawn file must hold only monster lines.
-	NPCFiles []string `yaml:"npc_files"`
+	NPCFiles []string `yaml:"npc_files" env:"MAP_NPC_FILES"`
 	// RespawnMS is the delay a spawn line without one uses, and the floor for
 	// a line's own delay (rAthena's mob_respawn_time default 5000 in
 	// npc_parse_mob, floor 1000 in conf/battle/monster.conf).
@@ -494,6 +496,21 @@ func setLeaf(fv reflect.Value, raw, name string) error {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 		fv.SetUint(n)
+	case reflect.Slice:
+		// A comma-separated list, for the string slices the config carries.
+		// An empty value is an explicitly empty list.
+		if fv.Type().Elem().Kind() != reflect.String {
+			return fmt.Errorf("%s: unsupported slice element %s", name, fv.Type().Elem())
+		}
+		if raw == "" {
+			fv.Set(fv.Slice(0, 0))
+			return nil
+		}
+		parts := strings.Split(raw, ",")
+		for i := range parts {
+			parts[i] = strings.TrimSpace(parts[i])
+		}
+		fv.Set(reflect.ValueOf(parts))
 	default:
 		return fmt.Errorf("%s: unsupported kind %s", name, fv.Kind())
 	}

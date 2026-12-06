@@ -1058,6 +1058,86 @@ func TestZCNpcAckMapMoveLayout(t *testing.T) {
 	}
 }
 
+// TestZCNpcAckServerMoveLayout pins PACKET_ZC_NPCACK_SERVERMOVE at PACKETVER
+// 20250604 (0x0AC7, 156 bytes, src/map/packets.hpp:706-715) against a concrete
+// byte sequence.
+//
+// The two address fields are deliberately asymmetric in the fork's sender
+// (clif_changemapserver, src/map/clif.cpp:2170-2189):
+//
+//	packet.ip   = htonl(ip);
+//	packet.port = ntows(htons(port)); // [!] LE byte order here [!]
+//
+// ip arrives host-order with the first octet in the high byte
+// (MAKEIP(127,0,0,1) == 0x7F000001, src/common/socket.hpp:186) and htonl puts
+// it on the wire big-endian: 7F 00 00 01.
+//
+// port = 5122 = 0x1402. ntows is a plain byte swap
+// (src/common/socket.cpp:1684-1687), and on a little-endian host so is htons,
+// so the two swaps cancel and the host value 0x1402 is what sits in the packed
+// uint16 — whose little-endian pair is 02 14. On a big-endian host htons is the
+// identity and ntows swaps once, giving 0x1402 in memory and therefore 14 02 on
+// the wire; that is the only host where the bytes differ, and the client expects
+// 02 14 (it is the same field shape HC_NOTIFY_ZONESVR uses,
+// src/char/char_clif.cpp:910). This test pins the wire form, computed for the
+// little-endian hosts this tree runs on.
+//
+//nolint:gocyclo // one assertion per wire field
+func TestZCNpcAckServerMoveLayout(t *testing.T) {
+	pkt, err := ZCNpcAckServerMove{
+		MapName: "prontera.gat", X: 156, Y: 191,
+		IP: [4]byte{127, 0, 0, 1}, Port: 5122,
+	}.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if len(pkt) != 156 {
+		t.Fatalf("len = %d, want 156", len(pkt))
+	}
+	if got := binary.LittleEndian.Uint16(pkt); got != HeaderZCNpcAckServerMove {
+		t.Fatalf("opcode = 0x%04X, want 0x0AC7", got)
+	}
+	// The map name is NUL-padded to the 16-byte field at 2..18.
+	want := make([]byte, 16)
+	copy(want, "prontera.gat")
+	if !bytes.Equal(pkt[2:18], want) {
+		t.Fatalf("mapName field = %q, want %q NUL-padded", pkt[2:18], want)
+	}
+	if pkt[18] != 156 || pkt[19] != 0 {
+		t.Fatalf("x bytes = % X, want 9C 00 (156 little-endian)", pkt[18:20])
+	}
+	if pkt[20] != 191 || pkt[21] != 0 {
+		t.Fatalf("y bytes = % X, want BF 00 (191 little-endian)", pkt[20:22])
+	}
+	// network order, per htonl(MakeIP(127,0,0,1)).
+	if !bytes.Equal(pkt[22:26], []byte{127, 0, 0, 1}) {
+		t.Fatalf("ip bytes = % X, want 7F 00 00 01 (htonl of 0x7F000001)", pkt[22:26])
+	}
+	// little-endian, per ntows(htons(5122)) on a little-endian host.
+	if !bytes.Equal(pkt[26:28], []byte{0x02, 0x14}) {
+		t.Fatalf("port bytes = % X, want 02 14 (5122 = 0x1402, little-endian)", pkt[26:28])
+	}
+	// The domain is empty at this PACKETVER: safestrncpy(packet.domain, "", …).
+	if !bytes.Equal(pkt[28:156], make([]byte, 128)) {
+		t.Fatalf("domain field is not 128 NUL bytes: % X", pkt[28:156])
+	}
+	if got := outgoingLengths[HeaderZCNpcAckServerMove]; got != 156 {
+		t.Fatalf("outgoing length = %d, want 156", got)
+	}
+}
+
+// TestZCNpcAckServerMovePortOrderIsNotBigEndian is the M6 defect class: a port
+// written big-endian would land as 14 02 and the client would dial 0x0214.
+func TestZCNpcAckServerMovePortOrderIsNotBigEndian(t *testing.T) {
+	pkt, err := ZCNpcAckServerMove{MapName: "prontera.gat", Port: 5121}.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if !bytes.Equal(pkt[26:28], []byte{0x01, 0x14}) {
+		t.Fatalf("port 5121 bytes = % X, want 01 14 (0x1401 little-endian)", pkt[26:28])
+	}
+}
+
 // TestCZRestartDecodes pins CZ_RESTART (0x00B2, 3 bytes: opcode + type,
 // clif_packetdb.hpp:61 and clif.cpp:11859).
 func TestCZRestartDecodes(t *testing.T) {

@@ -226,6 +226,18 @@ func (s *Shard) stepDialog(p, n *entity) bool {
 		// here without a dialog button.
 		return false
 	case opWarp:
+		if !s.served[st.Text] {
+			// The warp leaves this shard: the redirect owns the connection
+			// from here, and the script ends with the player's presence on
+			// this map. A close button on top of the redirect would be a
+			// packet for a client that is already dialling the other shard.
+			if s.handoffWarp(p, st.Text, st.X, st.Y) {
+				s.endDialog(p)
+				return false
+			}
+			d.pc++
+			return true
+		}
 		s.warp(p, st.Text, st.X, st.Y)
 		d.pc++
 	default:
@@ -266,9 +278,9 @@ func menuEntries(text string) []string {
 }
 
 // Warp is a script-issued `warp "map",x,y`. A map this shard serves moves the
-// player in place (pc_setpos with a local mapindex); a map it does not serve
-// would need the zone handoff and is refused, which is the M9 line in
-// docs/handoff.md §6.
+// player in place (pc_setpos with a local mapindex); a map it does not serve is
+// handed to the shard the zone directory names for it (ZC_NPCACK_SERVERMOVE),
+// which is the M9 redirect.
 func (s *Shard) Warp(accountID uint32, mapName string, x, y uint16) (ok bool) {
 	s.Call(func() {
 		p, found := s.ents[accountID]
@@ -280,18 +292,16 @@ func (s *Shard) Warp(accountID uint32, mapName string, x, y uint16) (ok bool) {
 	return ok
 }
 
-// warp moves a player to a cell of a map this shard serves.
+// warp moves a player to a cell of a map this shard serves, or hands it to the
+// shard that serves a map this one does not.
 //
 // The order is clif_changemap then clif_spawn (pc_setpos -> unit_movepos):
 // ZC_NPCACK_MAPMOVE tells the client where it stands, then the stand entry and
-// the area's entries make it visible again.
+// the area's entries make it visible again. A cross-shard warp replaces the
+// first packet with ZC_NPCACK_SERVERMOVE and leaves the reconnect to the client.
 func (s *Shard) warp(p *entity, mapName string, x, y uint16) bool {
 	if !s.served[mapName] {
-		// A map this shard does not serve would need the client moved to
-		// another shard: the zone handoff is M9's (docs/handoff.md §6).
-		s.logger().Warn("world: script warp refused, map is not served by this shard (M9)",
-			"map", mapName, "player", p.id)
-		return false
+		return s.handoffWarp(p, mapName, x, y)
 	}
 	if x == 0 && y == 0 {
 		return false

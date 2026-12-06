@@ -1,0 +1,145 @@
+package world
+
+import (
+	"context"
+	"encoding/binary"
+	"log/slog"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/bouroo/goAthena/internal/mapcache"
+	gonet "github.com/bouroo/goAthena/internal/net"
+	"github.com/bouroo/goAthena/internal/protocol"
+	"github.com/bouroo/goAthena/internal/zone"
+)
+
+// bigGrid is an open size×size map, big enough for a real town's cell.
+func bigGrid(name string, size int) *mapcache.Map {
+	return &mapcache.Map{Name: name, Xs: int16(size), Ys: int16(size), Cells: make([]mapcache.Cell, size*size)} //nolint:gosec // test size
+}
+
+// TestHandoffReentersOnTheTargetShard is M9's whole handshake in one process:
+// shard A redirects the client with ZC_NPCACK_SERVERMOVE, and the same login
+// session then enters shard B with CZ_ENTER on the map and cell the redirect
+// named, while the player is gone from A.
+//
+// Two real listeners, two shards, one session store and one character table:
+// the redirect's destination row is exactly what B's place() reads.
+//
+//nolint:gocyclo // a linear script: each step is one protocol exchange
+func TestHandoffReentersOnTheTargetShard(t *testing.T) {
+	const (
+		otherMap  = "prontera"
+		otherX    = 156
+		otherY    = 191
+		otherPort = 5122
+	)
+	dir := zone.New(map[string]zone.Endpoint{
+		otherMap: {IP: "127.0.0.1", Port: otherPort},
+	}, zone.Endpoint{})
+
+	// Shard A: the demo NPC warps to the other shard.
+	shardA, chrs, srvA, _, _, connA := dialogServerZone(t, `{ warp "prontera",156,191; }`, dir)
+	var npcID uint32
+	shardA.Call(func() {
+		for _, e := range shardA.ents {
+			if e.kind == kindNpc {
+				npcID = e.id
+			}
+		}
+	})
+	click := make([]byte, 5)
+	binary.LittleEndian.PutUint32(click, npcID)
+	write(t, connA, protocol.HeaderCZContactNPC, click)
+
+	opcode, body := readPacket(t, connA)
+	if opcode != protocol.HeaderZCNpcAckServerMove {
+		t.Fatalf("shard A: 0x%04X, want ZC_NPCACK_SERVERMOVE", opcode)
+	}
+	if got := cString(body[:16]); got != otherMap+".gat" {
+		t.Fatalf("shard A: redirect map = %q, want %q", got, otherMap+".gat")
+	}
+	if x, y := binary.LittleEndian.Uint16(body[16:]), binary.LittleEndian.Uint16(body[18:]); x != otherX || y != otherY {
+		t.Fatalf("shard A: redirect cell = %d,%d, want %d,%d", x, y, otherX, otherY)
+	}
+
+	// Shard B serves the other map, with the same shared state.
+	shardBSrv := &Server{
+		Characters: chrs,
+		Sessions:   srvA.Sessions,
+		Grids:      map[string]*mapcache.Map{otherMap: bigGrid(otherMap, 400)},
+		Served:     map[string]bool{otherMap: true},
+		Log:        slog.New(slog.DiscardHandler),
+	}
+	ctxB, cancelB := context.WithCancel(context.Background())
+	t.Cleanup(cancelB)
+	shardBSrv.Shard = NewShard(ctxB, ShardConfig{
+		Grids:       shardBSrv.Grids,
+		Served:      shardBSrv.Served,
+		Log:         slog.New(slog.DiscardHandler),
+		Handoff:     shardBSrv.redirect,
+		ManualTicks: true,
+	})
+	gsB := &gonet.Server{
+		Addr: "127.0.0.1:0", Name: "map-b", Table: protocol.TableMap,
+		Handler: shardBSrv, Log: slog.New(slog.DiscardHandler),
+	}
+	if err := gsB.Bind(); err != nil {
+		t.Fatalf("shard B Bind: %v", err)
+	}
+	doneB := make(chan struct{})
+	go func() {
+		defer close(doneB)
+		_ = gsB.Serve(ctxB)
+	}()
+	t.Cleanup(func() {
+		cancelB()
+		gsB.Close()
+		<-doneB
+	})
+
+	// The client reconnects there with the login session it already holds:
+	// the same record that authorised shard A authorises shard B.
+	connB, err := net.Dial("tcp", gsB.BoundAddr())
+	if err != nil {
+		t.Fatalf("dial shard B: %v", err)
+	}
+	defer func() { _ = connB.Close() }()
+
+	write(t, connB, protocol.HeaderCZEnter, czEnter(testAccountID, testCharID, testAuthCode, 1))
+	opcode, accept := readPacket(t, connB)
+	if opcode != protocol.HeaderZCAcceptEnter {
+		t.Fatalf("shard B: opcode = 0x%04X, want ZC_ACCEPT_ENTER", opcode)
+	}
+	if x, y, _ := protocol.UnpackPosDir(accept[4:7]); x != otherX || y != otherY {
+		t.Fatalf("shard B placed the character at %d,%d, want %d,%d", x, y, otherX, otherY)
+	}
+	for range statusBurstSize {
+		readPacket(t, connB)
+	}
+	write(t, connB, protocol.HeaderCZLoadEndAck, nil)
+	if opcode, _ := readPacket(t, connB); opcode != protocol.HeaderZCNotifyStandEntry {
+		t.Fatalf("shard B: after CZ_LOAD_END_ACK opcode = 0x%04X, want the stand entry", opcode)
+	}
+
+	// The character is on B and absent from A.
+	if x, y, ok := shardBSrv.Shard.Position(testAccountID); !ok || x != otherX || y != otherY {
+		t.Fatalf("shard B position = %d,%d (present %v), want %d,%d", x, y, ok, otherX, otherY)
+	}
+	if x, y, ok := shardA.Position(testAccountID); ok {
+		t.Fatalf("player still on shard A at %d,%d after the redirect", x, y)
+	}
+
+	// A's disconnect is the redirect's, so it leaves B's row and online flag
+	// alone: the character is still saved on the destination map.
+	_ = connA.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for !chrs.isOnline(testCharID) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if saved := chrs.get(testCharID); saved.LastMap != otherMap || saved.LastX != otherX || saved.LastY != otherY {
+		t.Fatalf("saved row = %q %d,%d, want %q %d,%d",
+			saved.LastMap, saved.LastX, saved.LastY, otherMap, otherX, otherY)
+	}
+}
