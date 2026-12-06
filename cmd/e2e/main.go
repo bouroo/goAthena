@@ -250,7 +250,8 @@ func enterWalk(mapAddr string, aid, charID, authCode uint32, sex uint8, name str
 		return fmt.Errorf("map enter reply: %w", err)
 	}
 	if opcode != 0x02EB {
-		if opcode == 0x0074 {
+		if opcode == 0x006A {
+			// The fork's hand-rolled refusal: 23 bytes, error byte at 2.
 			return fmt.Errorf("map refused the entry with code %d", body[0])
 		}
 		return fmt.Errorf("map enter reply opcode = 0x%04X, want 0x02EB", opcode)
@@ -260,13 +261,15 @@ func enterWalk(mapAddr string, aid, charID, authCode uint32, sex uint8, name str
 	dir := body[6] & 0x0f
 	fmt.Printf("map enter: %s at %d,%d dir %d\n", name, x, y, dir)
 
-	const burst = 12 // the fixed length of sendStatus: 10 par changes + 2 exp
+	// sendStatus's burst: 8 ZC_COUPLESTATUS, 9 ZC_PAR_CHANGE, 1
+	// ZC_LONGPAR_CHANGE and 2 ZC_LONGLONGPAR_CHANGE.
+	const burst = 8 + 9 + 1 + 2
 	for range burst {
 		opcode, body, err = readMapPacket(conn) //nolint:staticcheck // the last body is read, not used
 		if err != nil {
 			return fmt.Errorf("map packet: %w", err)
 		}
-		if opcode != 0x00B0 && opcode != 0x00B1 && opcode != 0x0ACB {
+		if opcode != 0x0141 && opcode != 0x00B0 && opcode != 0x00B1 && opcode != 0x0ACB {
 			return fmt.Errorf("status burst: unexpected opcode 0x%04X", opcode)
 		}
 		_ = body
@@ -299,6 +302,11 @@ func enterWalk(mapAddr string, aid, charID, authCode uint32, sex uint8, name str
 // is in view. A map with no spawns sends nothing, so a read timeout is the
 // expected end of the burst, not an error.
 func reportArea(conn net.Conn) {
+	// A 400x400 field holds its mobs spread over the whole map, so an empty
+	// view is the normal answer there and not a failure; say so instead of
+	// printing nothing.
+	seen := 0
+	defer func() { fmt.Printf("area: %d units in view\n", seen) }()
 	for {
 		if err := conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond)); err != nil {
 			return
@@ -322,6 +330,7 @@ func reportArea(conn net.Conn) {
 			if body[0] == 5 {
 				kind = "mob"
 			}
+			seen++
 			fmt.Printf("area: %s %s at %d,%d\n", kind, cString(body[80:104]),
 				uint16(body[59])<<2|uint16(body[60])>>6,
 				uint16(body[60]&0x3f)<<4|uint16(body[61])>>4)
@@ -330,6 +339,7 @@ func reportArea(conn net.Conn) {
 			if _, err := io.ReadFull(conn, body); err != nil {
 				return
 			}
+			seen++
 			fmt.Printf("area: floor item %d x%d at %d,%d\n",
 				binary.LittleEndian.Uint32(body[4:]), binary.LittleEndian.Uint16(body[13:]),
 				binary.LittleEndian.Uint16(body[9:]), binary.LittleEndian.Uint16(body[11:]))
@@ -478,7 +488,7 @@ func readMapPacket(conn net.Conn) (uint16, []byte, error) {
 	// entry carries its own length.
 	fixed := map[uint16]int{
 		0x02EB: 11, 0x0087: 10, 0x00B0: 6, 0x00B1: 6, 0x0ACB: 10, 0x007F: 6,
-		0x009C: 7, 0x08C8: 32, 0x0074: 1,
+		0x009C: 7, 0x08C8: 32, 0x006A: 21, 0x0141: 12,
 	}
 	if n, ok := fixed[opcode]; ok {
 		body := make([]byte, n)

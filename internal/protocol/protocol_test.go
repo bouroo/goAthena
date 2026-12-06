@@ -683,7 +683,7 @@ func TestCriticalOpcodesMatchTable(t *testing.T) {
 		{"HC_REFUSE_DELETECHAR", HeaderHCRefuseDelete, 3},
 		{"HC_NOTIFY_ZONESVR", HeaderHCNotifyZoneSvr, 156},
 		{"ZC_ACCEPT_ENTER", HeaderZCAcceptEnter, 13},
-		{"ZC_REFUSE_ENTER", HeaderZCRefuseEnter, 3},
+		{"ZC_REFUSE_ENTER_0x006A", HeaderZCRefuseEnter, RefuseEnterSize},
 		{"ZC_NOTIFY_MOVE", HeaderZCNotifyMove, 12},
 		{"ZC_CHANGE_DIR", HeaderZCChangeDir, 9},
 		{"ZC_NOTIFY_VANISH", HeaderZCNotifyVanish, 7},
@@ -695,6 +695,7 @@ func TestCriticalOpcodesMatchTable(t *testing.T) {
 		{"ZC_LONGLONGPAR_CHANGE", HeaderZCLongLongParChange, 12},
 		{"ZC_NOTIFY_ACT", HeaderZCNotifyAct, 34},
 		{"ZC_NOTIFY_STANDENTRY11", HeaderZCNotifyStandEntry, -1},
+		{"ZC_COUPLESTATUS", HeaderZCCoupleStatus, 14},
 	}
 
 	check := func(label string, table map[uint16]int, rows []row) {

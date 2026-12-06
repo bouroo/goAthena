@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
 	"strconv"
 	"syscall"
 	"time"
@@ -323,8 +324,34 @@ func loadSpawns(cfg config.Config, wanted map[string]bool, log *slog.Logger) ([]
 	if err != nil {
 		return nil, fmt.Errorf("map spawns: %w", err)
 	}
-	log.Info("map spawns loaded", "files", len(cfg.Map.SpawnFiles), "lines", len(spawns))
+	// The fork's spawn scripts are named after a region and cover the maps
+	// inside it: fields/prontera.txt has prt_fild00..prt_fild09 and no line for
+	// the town. A served map that no file mentions stays empty, which is valid
+	// but indistinguishable from a loader that quietly did nothing, so every
+	// served map gets its own count and the empty ones get a warning.
+	perMap := make(map[string]int, len(cfg.Map.Maps))
+	for _, sp := range spawns {
+		perMap[sp.Map] += sp.Count
+	}
+	for _, name := range sortedKeys(wanted) {
+		if perMap[name] == 0 {
+			log.Warn("no spawn line covers this served map: it stays empty",
+				"map", name, "files", cfg.Map.SpawnFiles)
+		}
+	}
+	log.Info("map spawns loaded", "files", len(cfg.Map.SpawnFiles), "lines", len(spawns),
+		"mobs", perMap)
 	return spawns, nil
+}
+
+// sortedKeys is the served map list in a stable order, for log comparison.
+func sortedKeys(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // loadGameData reads the mob and item databases. A missing or unreadable tree

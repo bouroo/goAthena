@@ -102,6 +102,46 @@ func TestAOISquareBoundaryAtAreaSize(t *testing.T) {
 	}
 }
 
+// TestAOICornerIsVisible proves the square is a square and not a circle, over
+// the shard's real announce path: a mob on the diagonal exactly at +14,+14 is
+// inside the client's view (clif_getareachar, src/map/clif.cpp:10867), one at
+// +15,+15 is not, and one at +14,+15 is not either — a circle of radius 14
+// would hide the corner case, so this is the boundary that matters.
+func TestAOICornerIsVisible(t *testing.T) {
+	m := "flat"
+	s := testShard(t, map[string]*mapcache.Map{m: flatGrid(m)},
+		SpawnPoint{Map: m, MobID: 1002, Name: "Corner", X: 24, Y: 24, Count: 1},
+		SpawnPoint{Map: m, MobID: 1003, Name: "Outside", X: 25, Y: 25, Count: 1},
+		SpawnPoint{Map: m, MobID: 1004, Name: "Edge", X: 24, Y: 25, Count: 1},
+	)
+	sess := nullSession()
+	s.AddPlayer(Player{ID: 1, CharID: 10, Name: "A", Map: m, Sess: sess, X: 10, Y: 10})
+
+	var seen []string
+	for len(sess.Out) > 0 {
+		pkt := <-sess.Out
+		// The unit entry carries the name at body offset 84; the opcode is
+		// the first two bytes.
+		if len(pkt) > 4 && (pkt[0] == 0xFF && pkt[1] == 0x09) {
+			seen = append(seen, cString(pkt[4+80:4+104]))
+		}
+	}
+	for _, name := range seen {
+		if name == "Outside" || name == "Edge" {
+			t.Fatalf("%q is outside the 14-cell square but was sent to the client", name)
+		}
+	}
+	found := false
+	for _, name := range seen {
+		if name == "Corner" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the +14,+14 corner mob was not sent; packets seen: %v", seen)
+	}
+}
+
 // TestAOIRemoveAndMove keeps the index exact: a removed id never comes back, and
 // a moved one is found at its new cell only.
 func TestAOIRemoveAndMove(t *testing.T) {
@@ -254,6 +294,57 @@ func TestSpawnParseFromForkFile(t *testing.T) {
 	if !ok || plant.X != 285 || plant.Y != 138 || plant.XS != 10 || plant.YS != 10 ||
 		plant.Count != 5 || plant.DelayMS != 360000 {
 		t.Fatalf("Green Plant spawn = %+v", plant)
+	}
+}
+
+// TestBootSpawnsAForkFieldLine loads the fork's own prontera.txt for prt_fild08
+// and checks the mobs exist at boot with the stats the file's ids imply. This is
+// the case the M5 brief warned about: the fork has no npc/pre-re/mobs/prontera.txt,
+// so a shard configured for the town map alone would spawn nothing.
+func TestBootSpawnsAForkFieldLine(t *testing.T) {
+	const dir = "../../third_party/rathenaThailand/npc/pre-re/mobs/fields"
+	if _, err := os.Stat(dir + "/prontera.txt"); err != nil {
+		t.Skipf("rAthena fork not checked out: %v", err)
+	}
+	points, err := LoadSpawnFiles([]string{dir + "/prontera.txt"}, map[string]bool{"prt_fild08": true}, 1000)
+	if err != nil {
+		t.Fatalf("LoadSpawnFiles: %v", err)
+	}
+	if len(points) != 4 {
+		t.Fatalf("prt_fild08 spawn lines = %d, want 4", len(points))
+	}
+	total := 0
+	for _, p := range points {
+		total += p.Count
+	}
+	if total != 140 { // 40 + 20 + 70 + 10 in prontera.txt
+		t.Fatalf("prt_fild08 spawn count = %d, want 140", total)
+	}
+
+	m := "prt_fild08"
+	s := testShard(t, map[string]*mapcache.Map{m: flatGrid(m)}, points...)
+	if n := s.mobsOn(m); n != total {
+		t.Fatalf("mobs at boot = %d, want %d", n, total)
+	}
+}
+
+// TestEmptySpawnSetIsAllowed pins the other half of the rule: a shard whose
+// files hold no line for the served maps boots with an empty world rather than
+// failing, and the composition root logs that case (see loadSpawns).
+func TestEmptySpawnSetIsAllowed(t *testing.T) {
+	points, err := LoadSpawnFiles(
+		[]string{"../../third_party/rathenaThailand/npc/pre-re/mobs/fields/prontera.txt"},
+		map[string]bool{"new_1-1": true}, 1000,
+	)
+	if err != nil {
+		t.Fatalf("LoadSpawnFiles: %v", err)
+	}
+	if len(points) != 0 {
+		t.Fatalf("points = %d, want 0 for a map the file does not cover", len(points))
+	}
+	s := testShard(t, map[string]*mapcache.Map{"new_1-1": flatGrid("new_1-1")})
+	if n := s.mobsOn("new_1-1"); n != 0 {
+		t.Fatalf("mobs on an uncovered map = %d, want 0", n)
 	}
 }
 

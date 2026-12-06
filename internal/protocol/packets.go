@@ -555,12 +555,46 @@ func (p ZCAcceptEnter) Encode() ([]byte, error) {
 	return out, nil
 }
 
-// ZCRefuseEnter rejects a map entry.
+// ZCRefuseEnter rejects a map entry with 0x006A: 23 bytes, the error byte at
+// offset 2, and zero everywhere else. rAthena hand-builds exactly that in
+// clif_parse_WantToConnection (src/map/clif.cpp:10688): WFIFOW(fd,0)=0x6a,
+// WFIFOB(fd,2)=err, WFIFOSET(fd, packet_len(0x6a)). Codes, from
+// clif_parse_WantToConnection_sub: 2 invalid account, 3 invalid char,
+// 6 invalid sex.
+//
+// It is not ZC_REFUSE_ENTER (0x0074): the fork defines clif_authrefuse
+// (src/map/clif.cpp:782) but never calls it, and its codes mean mobile
+// timeouts rather than a failed CZ_ENTER.
 type ZCRefuseEnter struct{ Error uint8 }
+
+// RefuseEnterSize is packet_len(0x6a): 23 bytes, verified with sizeof against
+// the fork's table.
+const RefuseEnterSize = 23
 
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCRefuseEnter) Encode() ([]byte, error) {
-	return []byte{byte(HeaderZCRefuseEnter), 0x00, p.Error}, nil
+	body := make([]byte, RefuseEnterSize-2)
+	body[0] = p.Error
+	return EncodeFrame(HeaderZCRefuseEnter, body)
+}
+
+// ZCCoupleStatus is ZC_COUPLESTATUS: one stat's stored value and its bonus, as
+// the status window shows them. Layout from PACKET_ZC_COUPLESTATUS,
+// sizeof 14 (src/map/packets_struct.hpp:390): opcode, statusType@2 (uint32),
+// defaultStatus@6 (int32), plusStatus@10 (int32).
+type ZCCoupleStatus struct {
+	Type uint32
+	Base int32
+	Plus int32
+}
+
+// Encode writes the packet including its 2-byte opcode.
+func (p ZCCoupleStatus) Encode() ([]byte, error) {
+	body := make([]byte, 12)
+	binary.LittleEndian.PutUint32(body[0:], p.Type)
+	binary.LittleEndian.PutUint32(body[4:], uint32(p.Base)) //nolint:gosec // two's complement by design
+	binary.LittleEndian.PutUint32(body[8:], uint32(p.Plus)) //nolint:gosec // same
+	return EncodeFrame(HeaderZCCoupleStatus, body)
 }
 
 // ZCNotifyMove tells nearby clients that the player is walking.

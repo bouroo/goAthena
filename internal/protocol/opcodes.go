@@ -82,8 +82,14 @@ const (
 	HeaderCZItemPickup uint16 = 0x0933
 
 	// Map server, server to client.
-	HeaderZCAcceptEnter   uint16 = 0x02EB
-	HeaderZCRefuseEnter   uint16 = 0x0074
+	HeaderZCAcceptEnter uint16 = 0x02EB
+	// HeaderZCRefuseEnter is the fork's hand-rolled map-entry refusal: 0x006A,
+	// 23 bytes, the error byte at offset 2 (clif_parse_WantToConnection,
+	// src/map/clif.cpp:10688, packet(0x006a,23) in
+	// src/map/clif_packetdb.hpp:16). rAthena never sends ZC_REFUSE_ENTER
+	// 0x0074: clif_authrefuse exists at clif.cpp:782 with no call site, and
+	// its codes mean mobile timeouts.
+	HeaderZCRefuseEnter   uint16 = 0x006A
 	HeaderZCNotifyMove    uint16 = 0x0087
 	HeaderZCChangeDir     uint16 = 0x009C
 	HeaderZCNotifyVanish  uint16 = 0x0080
@@ -118,6 +124,9 @@ const (
 	// HeaderZCItemDisappear is ZC_ITEM_DISAPPEAR (0xA1,
 	// src/map/packets.hpp:612): removes a floor item from view.
 	HeaderZCItemDisappear uint16 = 0x00A1
+	// HeaderZCCoupleStatus is ZC_COUPLESTATUS (0x0141), the stat window's
+	// base/plus pair (clif_couplestatus, src/map/clif.cpp:3611).
+	HeaderZCCoupleStatus uint16 = 0x0141
 	// HeaderZCItemPickupAck is ZC_ITEM_PICKUP_ACK (0xB41 at
 	// PACKETVER_MAIN_NUM >= 20200916, src/map/packets_struct.hpp:583).
 	HeaderZCItemPickupAck uint16 = 0x0B41

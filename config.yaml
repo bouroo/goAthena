@@ -51,10 +51,10 @@ map:
   # The maps this shard serves. The shard registers each one in the zone
   # directory at its own listener address. Empty is valid: the role still
   # boots and the char role falls back to zone.default.
-  maps: ["new_1-1"]
+  maps: ["new_1-1", "prt_fild08"]
   # db/pre-re/map_cache.dat. Empty serves the maps without cell validation,
   # which is the single-node default: the cache ships inside third_party.
-  map_cache: ""
+  map_cache: "third_party/rathenaThailand/db/pre-re/map_cache.dat"
   # Where a character without a stored position starts. Empty means rAthena's
   # prontera 156,191.
   spawn_map: ""
@@ -63,7 +63,13 @@ map:
   # The npc/pre-re/mobs files this shard spawns from. A file must contain only
   # monster/boss_monster lines: the loader is strict and stops at the first
   # `script` NPC, naming the file and line. Empty spawns no mobs.
-  spawn_files: ["spawns/new_1-1.txt"]
+  spawn_files:
+    # The fork's own field spawns. prontera.txt covers prt_fild00..prt_fild09;
+    # the shard keeps the lines of the maps it serves.
+    - "third_party/rathenaThailand/npc/pre-re/mobs/fields/prontera.txt"
+    # new_1-1 has no spawn script in the fork (the novice ground map), so the
+    # deployment adds one for the e2e character it starts there.
+    - "spawns/new_1-1.txt"
   # Default respawn delay for a spawn line without its own, and the floor for a
   # line's own delay (rAthena's npc_parse_mob fallback is 5000).
   respawn_ms: 5000
@@ -74,7 +80,7 @@ map:
   # The rAthena db/pre-re tree: mob_db.yml gives each spawn its walk speed,
   # level and boss flag, item_db_*.yml the dropped item's type. Empty keeps the
   # packet defaults; the tree is not in the image, so a deployment mounts it.
-  data_dir: ""
+  data_dir: "third_party/rathenaThailand/db/pre-re"
 
 listen:
   login: ":6900"

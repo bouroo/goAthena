@@ -81,10 +81,12 @@ type Server struct {
 	shardOnce sync.Once
 }
 
-// Inventory writes a picked-up item into a character's inventory. The shard
-// calls it from the pickup path; persistence.Items satisfies it in production.
+// Inventory is the item repository the role needs: the pickup path writes a
+// row through it, and the status burst sums the same rows for SP_WEIGHT.
+// persistence.Items satisfies both methods.
 type Inventory interface {
 	InsertInventory(ctx context.Context, charID uint32, it persistence.Item) (uint32, error)
+	Inventory(ctx context.Context, charID uint32) ([]persistence.Item, error)
 }
 
 // Spawn is a map position.
@@ -257,8 +259,8 @@ func (s *Server) handleLoadEnd(sess *gonet.Session, st *state) error {
 
 // authenticate applies the fork's entry checks: the account and char id must be
 // set, the sex byte sane, a live session must carry this login_id1, and the
-// character must belong to the account. A non-zero code is the ZC_REFUSE_ENTER
-// value to send.
+// character must belong to the account. A non-zero code is the error byte of
+// the 0x006A refusal to send.
 func (s *Server) authenticate(ctx context.Context, enter protocol.CZEnter) (persistence.Character, uint8, error) {
 	switch {
 	case enter.AccountID == 0:
@@ -291,6 +293,7 @@ func (s *Server) authenticate(ctx context.Context, enter protocol.CZEnter) (pers
 // would send from the stored row. Experience rides ZC_LONGLONGPAR_CHANGE
 // (0x0ACB): the 32-bit par change would truncate it.
 func (s *Server) sendStatus(sess *gonet.Session, st *state) error {
+	ctx := s.context()
 	ch := &st.char
 	speed := protocol.DefaultWalkSpeed
 	// The legacy schema bounds the vitals to smallint/uint32 ranges a client
@@ -304,6 +307,35 @@ func (s *Server) sendStatus(sess *gonet.Session, st *state) error {
 		}
 		hp = maxHP / 2
 	}
+	// The six attributes and the two weight values ride ZC_COUPLESTATUS: the
+	// status window shows each as a stored base plus a bonus, so a client that
+	// only ever sees ZC_PAR_CHANGE draws an empty STR..LUK panel
+	// (clif_initialstatus -> clif_updatestatus, src/map/clif.cpp:4125).
+	// plusStatus is 0: no equipment or buffs exist yet.
+	weight, maxWeight := s.weights(ctx, st.charID)
+	for _, c := range []protocol.ZCCoupleStatus{
+		{Type: uint32(protocol.SPStr), Base: int32(ch.Str)},
+		{Type: uint32(protocol.SPAgi), Base: int32(ch.Agi)},
+		{Type: uint32(protocol.SPVit), Base: int32(ch.Vit)},
+		{Type: uint32(protocol.SPInt), Base: int32(ch.Int)},
+		{Type: uint32(protocol.SPDex), Base: int32(ch.Dex)},
+		{Type: uint32(protocol.SPLuk), Base: int32(ch.Luk)},
+		// Weight is the inventory sum; max weight is the job's base plus
+		// STR*300 (src/map/status.cpp:3663). The job base needs job_stats.yml,
+		// which nothing loads yet, so max weight is 0 and the panel reads
+		// "0/0": see docs/handoff.md §4.
+		{Type: uint32(protocol.SPWeight), Base: weight},
+		{Type: uint32(protocol.SPMaxWeight), Base: maxWeight},
+	} {
+		pkt, err := c.Encode()
+		if err != nil {
+			return err
+		}
+		if err := sess.Send(pkt); err != nil {
+			return err
+		}
+	}
+
 	par := []protocol.ZCParChange{
 		{Var: protocol.SPSpeed, Value: int32(speed)},
 		{Var: protocol.SPMaxHP, Value: maxHP},
@@ -565,6 +597,32 @@ func (s *Server) save(ctx context.Context, st *state) error {
 	return nil
 }
 
+// weights is the inventory load and the maximum weight the status window
+// shows. Weight is the sum of the stored stacks' itemdb weights, the loop
+// status.cpp:3665 runs at auth. Max weight needs the job's base weight
+// (job_stats.yml, not loaded here) plus STR*300, so it stays 0 until M7.
+func (s *Server) weights(ctx context.Context, charID uint32) (weight, maxWeight int32) {
+	if s.Inventory == nil || s.Items == nil {
+		return 0, 0
+	}
+	rows, err := s.Inventory.Inventory(ctx, charID)
+	if err != nil {
+		s.log().Warn("map: inventory read for weight", "char", charID, "err", err)
+		return 0, 0
+	}
+	for _, row := range rows {
+		item, ok := s.Items.Get(row.NameID)
+		if !ok {
+			continue
+		}
+		weight += int32(item.Weight) * int32(row.Amount) //nolint:gosec // both bounded by the schema
+	}
+	return weight, 0
+}
+
+// refuse answers a CZ_ENTER the fork rejects: 0x006A with the error code at
+// offset 2, then the connection ends (clif_parse_WantToConnection,
+// src/map/clif.cpp:10688).
 func (s *Server) refuse(sess *gonet.Session, code uint8) error {
 	pkt, err := protocol.ZCRefuseEnter{Error: code}.Encode()
 	if err != nil {

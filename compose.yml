@@ -30,15 +30,17 @@ services:
       GOATHENA_DATABASE_DSN: "goathena:goathena@tcp(mariadb:3306)/ragnarok?parseTime=true&loc=UTC&charset=utf8mb4"
       GOATHENA_VALKEY_ADDR: "valkey:6379"
       GOATHENA_ROLE: all
-      GOATHENA_MAP_DATA_DIR: "/app/db/pre-re"
-      GOATHENA_MAP_CACHE: "/app/db/pre-re/map_cache.dat"
+      GOATHENA_MAP_CACHE: "third_party/rathenaThailand/db/pre-re/map_cache.dat"
+      GOATHENA_MAP_DATA_DIR: "third_party/rathenaThailand/db/pre-re"
     volumes:
-      # The rAthena data tree, read-only: map_cache.dat for walk validation,
-      # mob_db.yml for spawn stats. It is not in the image (third_party is
-      # excluded from the build context), so the stack mounts it. Without the
-      # mount the shard still boots: walks are unvalidated and mobs use the
-      # packet defaults.
-      - ./third_party/rathenaThailand/db:/app/db:ro
+      # The rAthena data tree, read-only: db/pre-re/map_cache.dat for walk
+      # validation, db/pre-re/mob_db.yml for spawn stats and
+      # npc/pre-re/mobs/fields/prontera.txt for the field spawns. It is not in
+      # the image (third_party is excluded from the build context), so the
+      # stack mounts it at the path config.yaml names. Without the mount the
+      # shard still boots: walks are unvalidated and mobs use the packet
+      # defaults.
+      - ./third_party/rathenaThailand:/app/third_party/rathenaThailand:ro
     ports:
       - "6900:6900"   # login
       - "6121:6121"   # char

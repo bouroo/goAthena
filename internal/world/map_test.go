@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bouroo/goAthena/internal/data"
 	"github.com/bouroo/goAthena/internal/mapcache"
 	gonet "github.com/bouroo/goAthena/internal/net"
 	"github.com/bouroo/goAthena/internal/persistence"
@@ -96,6 +97,12 @@ func (f *fakeInventory) InsertInventory(_ context.Context, _ uint32, it persiste
 	return uint32(len(f.rows) + 1), nil //nolint:gosec // test-only index
 }
 
+func (f *fakeInventory) Inventory(_ context.Context, _ uint32) ([]persistence.Item, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]persistence.Item(nil), f.rows...), f.err
+}
+
 func (f *fakeInventory) last() (persistence.Item, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -131,6 +138,28 @@ func newServer(t *testing.T) (*gonet.Server, *fakeCharacters) {
 	return newServerWithSpawns(t)
 }
 
+// newServerWithItems is newServerWithSpawns with an inventory and the item
+// database, for the status burst's weight values.
+func newServerWithItems(t *testing.T, inv Inventory, items *data.Items) (*gonet.Server, *fakeCharacters) {
+	t.Helper()
+	srv, chrs, _ := newServerGameData(t, inv, items)
+	return srv, chrs
+}
+
+// dataItems loads the fork's pre-re item database, or skips.
+func dataItems(t *testing.T) *data.Items {
+	t.Helper()
+	root, err := data.Open("../../third_party/rathenaThailand/db/pre-re")
+	if err != nil {
+		t.Skipf("rAthena fork not checked out: %v", err)
+	}
+	items, err := root.LoadItems()
+	if err != nil {
+		t.Fatalf("LoadItems: %v", err)
+	}
+	return items
+}
+
 // newServerWithSpawns is newServer with spawn lines on the test map.
 func newServerWithSpawns(t *testing.T, spawns ...SpawnPoint) (*gonet.Server, *fakeCharacters) {
 	t.Helper()
@@ -141,12 +170,20 @@ func newServerWithSpawns(t *testing.T, spawns ...SpawnPoint) (*gonet.Server, *fa
 // newServerFull is newServer with spawn lines and an optional inventory.
 func newServerFull(t *testing.T, inv Inventory, spawns ...SpawnPoint) (*gonet.Server, *fakeCharacters, *Shard) {
 	t.Helper()
+	return newServerGameData(t, inv, nil, spawns...)
+}
+
+// newServerGameData is newServerFull with the game data the weight and item
+// type paths read.
+func newServerGameData(t *testing.T, inv Inventory, items *data.Items, spawns ...SpawnPoint) (*gonet.Server, *fakeCharacters, *Shard) {
+	t.Helper()
 
 	chrs := newFakeCharacters()
 	chrs.chars[testCharID] = persistence.Character{
 		CharID: testCharID, AccountID: testAccountID, Slot: 0, Name: "Hero",
 		Class: 0, BaseLevel: 12, JobLevel: 3,
 		HP: 100, MaxHP: 120, SP: 20, MaxSP: 30, Zeny: 4321,
+		Str: 9, Agi: 8, Vit: 7, Int: 6, Dex: 5, Luk: 4,
 		StatusPoint: 7, SkillPoint: 2,
 		Hair: 3, HairColor: 5, ClothesColor: 1, Body: 0,
 		LastMap: testMap, LastX: 5, LastY: 5,
@@ -182,6 +219,7 @@ func newServerFull(t *testing.T, inv Inventory, spawns ...SpawnPoint) (*gonet.Se
 		Sessions:   store,
 		Grids:      map[string]*mapcache.Map{testMap: testGrid(t)},
 		Inventory:  inv,
+		Items:      items,
 		Log:        slog.New(slog.DiscardHandler),
 	}
 	// A manual shard makes the tick deterministic: a test steps it itself
@@ -286,7 +324,13 @@ func readPacket(t *testing.T, conn net.Conn) (uint16, []byte) {
 		readFull(t, conn, rest)
 		return opcode, rest
 	case protocol.HeaderZCRefuseEnter:
-		rest := make([]byte, 1)
+		// 0x006A is 23 bytes: the error byte sits at offset 2, the rest is
+		// zero padding.
+		rest := make([]byte, protocol.RefuseEnterSize-2)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderZCCoupleStatus:
+		rest := make([]byte, 12)
 		readFull(t, conn, rest)
 		return opcode, rest
 	case protocol.HeaderZCNotifyMoveEntry:
@@ -341,6 +385,11 @@ func czEnter(accountID, charID, authCode uint32, sex uint8) []byte {
 	return body
 }
 
+// statusBurstSize is how many packets follow ZC_ACCEPT_ENTER, in sendStatus's
+// order: 8 ZC_COUPLESTATUS (STR..LUK, weight, max weight), 9 ZC_PAR_CHANGE,
+// 1 ZC_LONGPAR_CHANGE (zeny) and 2 ZC_LONGLONGPAR_CHANGE (exp).
+const statusBurstSize = 8 + 9 + 1 + 2
+
 // enter sends CZ_ENTER, reads the accept reply and the status burst, then sends
 // CZ_LOAD_END_ACK and reads the stand entry the fork sends from
 // clif_parse_LoadEndAck.
@@ -354,7 +403,18 @@ func enter(t *testing.T, conn net.Conn) (accept, stand []byte, par map[uint16]in
 	}
 
 	par = make(map[uint16]int32)
-	// 10 par changes (see sendStatus) plus the two 64-bit exp values.
+	// Eight ZC_COUPLESTATUS first (STR..LUK, weight, max weight), then the ten
+	// par changes and the two 64-bit exp values.
+	for range 8 {
+		opcode, body := readPacket(t, conn)
+		if opcode != protocol.HeaderZCCoupleStatus {
+			t.Fatalf("status burst: opcode = 0x%04X, want ZC_COUPLESTATUS", opcode)
+		}
+		// statusType is 32 bits wide; the ids are small, so the low half is
+		// the key the par changes use.
+		par[binary.LittleEndian.Uint16(body)] = int32(binary.LittleEndian.Uint32(body[4:])) //nolint:gosec // values round-trip
+	}
+	// The ten par changes and the two 64-bit exp values.
 	for range 12 {
 		opcode, body := readPacket(t, conn)
 		switch opcode {
@@ -395,7 +455,7 @@ func enterAs(t *testing.T, conn net.Conn, accountID, charID uint32, x, y uint16)
 	if gx, gy, _ := protocol.UnpackPosDir(body[4:7]); gx != x || gy != y {
 		t.Fatalf("enterAs %d: accepted at %d,%d, want %d,%d", accountID, gx, gy, x, y)
 	}
-	for range 12 {
+	for range statusBurstSize {
 		readPacket(t, conn)
 	}
 	write(t, conn, protocol.HeaderCZLoadEndAck, nil)
@@ -448,6 +508,22 @@ func TestMapEnterPlacesTheCharacter(t *testing.T) {
 	}
 	if got := binary.LittleEndian.Uint32(accept[0:]); got == 0 {
 		t.Fatal("startTime must not be zero")
+	}
+
+	// The six attributes reach the status window through ZC_COUPLESTATUS;
+	// without them the panel draws empty (clif_initialstatus,
+	// src/map/clif.cpp:4125 sends clif_updatestatus for each).
+	for id, want := range map[uint16]int32{
+		protocol.SPStr: 9,
+		protocol.SPAgi: 8,
+		protocol.SPVit: 7,
+		protocol.SPInt: 6,
+		protocol.SPDex: 5,
+		protocol.SPLuk: 4,
+	} {
+		if got, ok := par[id]; !ok || got != want {
+			t.Fatalf("couple status %d = %d (present %v), want %d", id, got, ok, want)
+		}
 	}
 
 	// The status burst carries the stored values, not derived ones.
@@ -519,7 +595,7 @@ func TestMapStatusBurstSendsExperience(t *testing.T) {
 
 	readPacket(t, conn) // ZC_ACCEPT_ENTER
 	exp := make(map[uint16]int64)
-	for range 12 {
+	for range statusBurstSize {
 		opcode, body := readPacket(t, conn)
 		if opcode != protocol.HeaderZCLongLongParChange {
 			continue
@@ -537,6 +613,37 @@ func TestMapStatusBurstSendsExperience(t *testing.T) {
 	}
 }
 
+// TestMapStatusBurstWeightsTheInventory checks the two weight values: SP_WEIGHT
+// is the inventory sum (status.cpp:3665) and SP_MAXWEIGHT is 0 until
+// job_stats.yml is loaded (docs/handoff.md §4).
+func TestMapStatusBurstWeightsTheInventory(t *testing.T) {
+	items := dataItems(t)
+	inv := &fakeInventory{rows: []persistence.Item{
+		{NameID: 501, Amount: 2},  // Red Potion, weight 70 each
+		{NameID: 909, Amount: 10}, // Jellopy, weight 10 each
+		{NameID: 999999},          // not in the database: skipped
+	}}
+	gs, _ := newServerWithItems(t, inv, items)
+	conn := dial(t, gs)
+	write(t, conn, protocol.HeaderCZEnter, czEnter(testAccountID, testCharID, testAuthCode, 1))
+
+	readPacket(t, conn) // ZC_ACCEPT_ENTER
+	couple := make(map[uint16]int32)
+	for range statusBurstSize {
+		opcode, body := readPacket(t, conn)
+		if opcode != protocol.HeaderZCCoupleStatus {
+			continue
+		}
+		couple[binary.LittleEndian.Uint16(body)] = int32(binary.LittleEndian.Uint32(body[4:])) //nolint:gosec // values round-trip
+	}
+	if got := couple[protocol.SPWeight]; got != 2*70+10*10 {
+		t.Fatalf("SP_WEIGHT = %d, want %d", got, 2*70+10*10)
+	}
+	if got := couple[protocol.SPMaxWeight]; got != 0 {
+		t.Fatalf("SP_MAXWEIGHT = %d, want 0 until job_stats.yml is loaded", got)
+	}
+}
+
 func TestMapEnterRefusesABadAuthCode(t *testing.T) {
 	gs, chrs := newServer(t)
 	conn := dial(t, gs)
@@ -544,10 +651,20 @@ func TestMapEnterRefusesABadAuthCode(t *testing.T) {
 	write(t, conn, protocol.HeaderCZEnter, czEnter(testAccountID, testCharID, testAuthCode+1, 1))
 	opcode, body := readPacket(t, conn)
 	if opcode != protocol.HeaderZCRefuseEnter {
-		t.Fatalf("opcode = 0x%04X, want ZC_REFUSE_ENTER", opcode)
+		t.Fatalf("opcode = 0x%04X, want the 0x006A map-entry refusal", opcode)
+	}
+	// 23 bytes total: opcode, the error byte at offset 2, zeros after it
+	// (clif_parse_WantToConnection, src/map/clif.cpp:10688).
+	if got := len(body) + 2; got != protocol.RefuseEnterSize {
+		t.Fatalf("refusal = %d bytes, want %d", got, protocol.RefuseEnterSize)
 	}
 	if body[0] != refuseBadAccount {
 		t.Fatalf("error = %d, want %d", body[0], refuseBadAccount)
+	}
+	for i, b := range body[1:] {
+		if b != 0 {
+			t.Fatalf("refusal padding byte %d = %d, want 0", i+3, b)
+		}
 	}
 	if chrs.isOnline(testCharID) {
 		t.Fatal("a refused entry must not mark the character online")
@@ -1039,7 +1156,7 @@ func TestMapPacketsBeforeLoadEndAreDropped(t *testing.T) {
 	write(t, conn, protocol.HeaderCZEnter, czEnter(testAccountID, testCharID, testAuthCode, 1))
 	// accept + the fixed-length status burst
 	readPacket(t, conn)
-	for range 12 {
+	for range statusBurstSize {
 		readPacket(t, conn)
 	}
 

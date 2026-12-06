@@ -25,7 +25,7 @@ var outgoingLengths = map[uint16]int{
 
 	// Map server.
 	HeaderZCAcceptEnter:   13,
-	HeaderZCRefuseEnter:   3,
+	HeaderZCRefuseEnter:   23,
 	HeaderZCNotifyMove:    12,
 	HeaderZCChangeDir:     9,
 	HeaderZCNotifyVanish:  7,
@@ -38,6 +38,10 @@ var outgoingLengths = map[uint16]int{
 	// amount. PACKETVER_MAIN_NUM >= 20170906 declares no length field.
 	HeaderZCLongLongParChange: 12,
 	HeaderZCNotifyAct:         34,
+	// ZC_COUPLESTATUS is int16 opcode, uint32 statusType, int32 defaultStatus,
+	// int32 plusStatus: 14 bytes (PACKET_ZC_COUPLESTATUS, sizeof 14,
+	// src/map/packets_struct.hpp:390).
+	HeaderZCCoupleStatus: 14,
 	// ZC_NOTIFY_STANDENTRY11 and ZC_NOTIFY_MOVEENTRY11 carry their own
 	// length: 108 and 114 bytes of the packed unit structs.
 	HeaderZCNotifyStandEntry: -1,

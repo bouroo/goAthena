@@ -100,11 +100,33 @@ layout, the character list (the tool creates `E2EHero` on an empty account),
 burst count, the stand entry, `area: mob Poring at 53,113` (M5's spawn), and
 `walk: 53,111 -> 54,111`. Pass `-map ""` to stop after the character list.
 
-The compose stack mounts `third_party/rathenaThailand/db` at `/app/db` and sets
-`GOATHENA_MAP_DATA_DIR=/app/db/pre-re` and
-`GOATHENA_MAP_CACHE=/app/db/pre-re/map_cache.dat`, because the data tree is not
-in the image. A deployment without the mount still boots: walks are
-unvalidated and mobs use the packet defaults.
+The compose stack mounts `third_party/rathenaThailand` at
+`/app/third_party/rathenaThailand` and sets `GOATHENA_MAP_DATA_DIR` and
+`GOATHENA_MAP_CACHE` to the paths under it that `config.yaml` also names,
+because the data tree is not in the image. The same mount carries
+`npc/pre-re/mobs/fields/prontera.txt`, which is where the field spawns come
+from. A deployment without the mount still boots: walks are unvalidated and
+mobs use the packet defaults.
+
+The boot log names the mob count per served map,
+`map spawns loaded … mobs {"new_1-1": 1, "prt_fild08": 140}`, and warns
+`no spawn line covers this served map: it stays empty` for any served map the
+files do not mention. That is the check for the trap in §4: the fork's spawn
+scripts are named after a region, so `fields/prontera.txt` covers
+`prt_fild00`..`prt_fild09` and *not* the town map.
+
+To see the fork's own field spawns on the wire rather than the `new_1-1` stub,
+
+```sh
+docker run --rm --network goathena_default mariadb:11.4 mariadb -h mariadb \
+  -ugoathena -pgoathena ragnarok -N -e "UPDATE \`char\` SET \
+  last_map='prt_fild08', last_x=200, last_y=200 WHERE char_id=150000;"
+go run ./cmd/e2e -map 127.0.0.1:5121 …
+```
+
+`prt_fild08` is 400x400 with 140 mobs, so a single 29x29 view usually holds
+nothing; `area: 0 units in view` is the normal answer there, and the e2e
+prints the count for that reason.
 
 Service-backed tests need live dependencies:
 
@@ -273,6 +295,25 @@ channel variant) fields.
   12 bytes in `lengths_out.go`. `SP_BASEEXP`/`SP_JOBEXP` carry the stored
   totals; `SP_NEXTBASEEXP`/`SP_NEXTJOBEXP` need `job_exp.yml`, which no role
   loads yet, so they are M7's.
+- **The six attributes and the weight pair ride `ZC_COUPLESTATUS` (0x0141)**,
+  14 bytes: opcode, `statusType` u32, `defaultStatus` i32, `plusStatus` i32
+  (`PACKET_ZC_COUPLESTATUS`, `src/map/packets_struct.hpp:390`). Without it the
+  client's status window draws an empty STR..LUK panel, because it only ever
+  sees the `ZC_PAR_CHANGE` bare values. The map role sends one per attribute
+  (`SP_STR` 13 .. `SP_LUK` 18) with the stored value as `defaultStatus` and 0
+  as `plusStatus`, then `SP_WEIGHT` (24) and `SP_MAXWEIGHT` (25).
+  `SP_WEIGHT` is the inventory sum (`status.cpp:3665`); `SP_MAXWEIGHT` is **0**
+  until M7 loads `job_stats.yml` — the fork computes it as the job's
+  `MaxWeight` base plus `STR × 300` (`src/map/status.cpp:3663`), and only the
+  second half exists here.
+- **`ZC_STATUS` (0x00BD) is deferred to M7.** `clif_initialstatus`
+  (`src/map/clif.cpp:4125`) sends it first, with the six stats, the standard
+  cost of one point each, atk/matk/def/mdef, HIT/FLEE/CRIT and ASPD. Every one
+  of those beyond the stored stats is a derived formula (`pc_need_status_point`,
+  `pc_leftside_atk`, …) that needs the stat tables, so v1 sends the
+  `ZC_COUPLESTATUS` burst instead and leaves the panel's derived column at
+  zero until M7. The plan's M4 line asks for the full init burst; this is the
+  recorded gap.
 - **The char role sends `last_map`, not `save_map`** (`src/char/char_clif.cpp:907`
   sends `last_point`), because the map role places the character on
   `last_point` too (`pc_authok`). Sending the save point while the map server
@@ -297,6 +338,17 @@ channel variant) fields.
 
 ### World (M5)
 
+- **A refused `CZ_ENTER` is 0x006A, not `ZC_REFUSE_ENTER` 0x0074.**
+  rAthena hand-builds the refusal in `clif_parse_WantToConnection`
+  (`src/map/clif.cpp:10688`): `WFIFOW(fd,0)=0x6a; WFIFOB(fd,2)=err`, 23 bytes
+  from `packet(0x006a,23)` (`src/map/clif_packetdb.hpp:16`), zero elsewhere.
+  `clif_authrefuse` (`0x0074`, `src/map/clif.cpp:782`) has no call site at all,
+  and its codes mean mobile timeouts; M4 sent it, which a real client would
+  show as a time-out message. The codes are 2 invalid account, 3 invalid char
+  and 6 invalid sex (`clif_parse_WantToConnection_sub`). After the character
+  exists but auth fails the fork instead sends `SC_NOTIFY_BAN` 0x0081 and
+  closes (`clif_authfail_fd`, `src/map/clif.cpp:825`), which v1 does not reach:
+  every check here runs before a character is on the map.
 - **One goroutine owns the world.** `internal/world`'s shard (`state.go`) is
   the only writer of entity state, the AOI grid, the timers and the simulation
   clock; every handler post goes through `Shard.Call`/`Post`, and replies leave
@@ -323,6 +375,13 @@ channel variant) fields.
   entry is the same `packet_idle_unit` (0x09FF) the player entry is; the
   walking form is `packet_unit_walking` (0x09FD, sizeof 114). Both sizes were
   confirmed with a compiled `sizeof`/`offsetof` probe against the fork.
+- **The fork's spawn tree has no `npc/pre-re/mobs/prontera.txt`.** Spawn
+  scripts live in `npc/pre-re/mobs/fields/`, `dungeons/` and `cities/`, named
+  after the *region*; `fields/prontera.txt` covers `prt_fild00`..`prt_fild09`,
+  not the town map. A shard configured for `prontera` and nothing else spawns
+  nothing, so the shipped `config.yaml` serves `prt_fild08` (140 mobs from that
+  file) alongside `new_1-1`, and `loadSpawns` logs a warning naming the files
+  and maps when the loaded set is empty rather than staying silent.
 - **Spawn syntax is `monster` and `boss_monster` only.** The loader refuses
   every other command with `file:line`, because the fork's mob tree mixes spawn
   lines with `script` NPCs (niflheim, thor_v03, lhz_dun02) and a loose parser
@@ -452,4 +511,5 @@ no birthdate at all. The tests cover both modes
 | `a921c31` | Ignore `third_party/` |
 | `f32ead9` | `docs/handoff.md`; fix the character-delete key check |
 | this commit | M4: the map role (`internal/world`), the map wire packets, the config `map:` section, zone claims, and the `Characters.Create` column fix |
-| (M5) | World: the shard goroutine, AOI grid, 20 ms tick, spawn parser, mob spawn/respawn, hardcoded drop, pickup into the inventory, and the map packets they need |
+| `2854227` | M5: World: the shard goroutine, AOI grid, 20 ms tick, spawn parser, mob spawn/respawn, hardcoded drop, pickup into the inventory, and the map packets they need |
+| this commit | M5 follow-up, three M4 fixes: refuse `CZ_ENTER` with the fork's 0x006A instead of the uncalled 0x0074, fill the status window with `ZC_COUPLESTATUS` (and record the `ZC_STATUS` deferral), and spawn from the fork's region-named field scripts with an explicit empty-map warning; the AOI corner test now goes through the announce path |

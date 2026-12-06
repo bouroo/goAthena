@@ -13,7 +13,18 @@ const (
 	SPStatusPoint uint16 = 9
 	SPBaseLevel   uint16 = 11
 	SPSkillPoint  uint16 = 12
-	SPZeny        uint16 = 20
+	// The six stored attributes, in enum order (SP_STR 13 .. SP_LUK 18).
+	SPStr  uint16 = 13
+	SPAgi  uint16 = 14
+	SPVit  uint16 = 15
+	SPInt  uint16 = 16
+	SPDex  uint16 = 17
+	SPLuk  uint16 = 18
+	SPZeny uint16 = 20
+	// SPWeight and SPMaxWeight are the inventory load the status window shows
+	// (SP_WEIGHT 24, SP_MAXWEIGHT 25).
+	SPWeight    uint16 = 24
+	SPMaxWeight uint16 = 25
 	// SPNextBaseExp and SPNextJobExp are the requirement of the next level,
 	// not a stored value.
 	SPNextBaseExp uint16 = 22
