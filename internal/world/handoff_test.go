@@ -131,15 +131,29 @@ func TestHandoffReentersOnTheTargetShard(t *testing.T) {
 		t.Fatalf("player still on shard A at %d,%d after the redirect", x, y)
 	}
 
-	// A's disconnect is the redirect's, so it leaves B's row and online flag
-	// alone: the character is still saved on the destination map.
+	// A's disconnect is the redirect's, so it must leave B's row and online
+	// flag alone. Wait for the handler to settle, then assert both: a late
+	// SetOnline(false) or a save of the cell being left would arrive after
+	// the redirect and silently undo it, and only a re-read after the close
+	// catches that.
 	_ = connA.Close()
-	deadline := time.Now().Add(2 * time.Second)
-	for !chrs.isOnline(testCharID) && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitFor(t, func() bool {
+		saved, ok := chrs.lastSaved()
+		return ok && saved.LastMap == otherMap
+	}, "the destination row to be the last one saved")
+	// The close is asynchronous: give a stray disconnect handler time to run
+	// before asserting that it did nothing.
+	time.Sleep(200 * time.Millisecond)
+
 	if saved := chrs.get(testCharID); saved.LastMap != otherMap || saved.LastX != otherX || saved.LastY != otherY {
 		t.Fatalf("saved row = %q %d,%d, want %q %d,%d",
 			saved.LastMap, saved.LastX, saved.LastY, otherMap, otherX, otherY)
+	}
+	if !chrs.isOnline(testCharID) {
+		t.Fatal("the leaving shard cleared the online flag the target shard set")
+	}
+	if saved, ok := chrs.lastSaved(); ok && saved.LastMap != otherMap {
+		t.Fatalf("the leaving shard saved over the redirect: last row %q %d,%d",
+			saved.LastMap, saved.LastX, saved.LastY)
 	}
 }
