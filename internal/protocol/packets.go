@@ -671,6 +671,23 @@ func (p ZCLongParChange) Encode() ([]byte, error) {
 	return out, nil
 }
 
+// ZCLongLongParChange updates one 64-bit status value: experience is wider than
+// the 32-bit par change. Layout from PACKET_ZC_LONGLONGPAR_CHANGE at
+// PACKETVER_MAIN_NUM >= 20170906: opcode, varID u16, amount i64, so 12 bytes.
+type ZCLongLongParChange struct {
+	Var   uint16
+	Value int64
+}
+
+// Encode writes the packet including its 2-byte opcode.
+func (p ZCLongLongParChange) Encode() ([]byte, error) {
+	out := make([]byte, 12)
+	putLE16(out, HeaderZCLongLongParChange)
+	binary.LittleEndian.PutUint16(out[2:], p.Var)
+	binary.LittleEndian.PutUint64(out[4:], uint64(p.Value)) //nolint:gosec // two's complement by design
+	return out, nil
+}
+
 // ZCNotifyTime carries the server tick the client asked for.
 type ZCNotifyTime struct{ Time uint32 }
 

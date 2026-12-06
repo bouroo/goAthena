@@ -83,6 +83,9 @@ const (
 	HeaderZCNotifyVanish  uint16 = 0x0080
 	HeaderZCNpcAckMapMove uint16 = 0x0091
 	HeaderSCNotifyBan     uint16 = 0x0081
+	// HeaderZCLongLongParChange is the 64-bit status update, the only one
+	// wide enough for experience (clif_longlongpar_change).
+	HeaderZCLongLongParChange uint16 = 0x0ACB
 	// HeaderZCNotifyTime answers CZ_TICK_SEND (clif_notify_time).
 	HeaderZCNotifyTime uint16 = 0x007F
 	// HeaderZCParChange is the 32-bit status update (clif_par_change).

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"time"
 
 	"github.com/bouroo/goAthena/internal/mapcache"
@@ -237,10 +238,10 @@ func (s *Server) authenticate(ctx context.Context, enter protocol.CZEnter) (pers
 	return ch, 0, nil
 }
 
-// sendStatus is the initial status burst. The values are the ones v1 loads:
-// no item or skill derived stat exists yet, so this is what clif_updatestatus
-// would send from the stored row. EXP rides ZC_LONGLONGPAR_CHANGE (0x0ACB) and
-// is left for M6/M7, which own the exp tables.
+// sendStatus is the initial status burst. The values are the ones v1 loads: no
+// item or skill derived stat exists yet, so this is what clif_updatestatus
+// would send from the stored row. Experience rides ZC_LONGLONGPAR_CHANGE
+// (0x0ACB): the 32-bit par change would truncate it.
 func (s *Server) sendStatus(sess *gonet.Session, st *state) error {
 	ch := &st.char
 	speed := protocol.DefaultWalkSpeed
@@ -282,7 +283,28 @@ func (s *Server) sendStatus(sess *gonet.Session, st *state) error {
 	if err != nil {
 		return err
 	}
-	return sess.Send(zeny)
+	if err := sess.Send(zeny); err != nil {
+		return err
+	}
+
+	// Experience is 64-bit and rides ZC_LONGLONGPAR_CHANGE. The two NEXT*
+	// values need job_exp.yml, which nothing loads into this role yet (there
+	// is no data-directory setting and third_party/ is out of the image
+	// build context), so only the stored totals go out; M7 adds the table and
+	// the two requirement packets with it.
+	for _, p := range []protocol.ZCLongLongParChange{
+		{Var: protocol.SPBaseExp, Value: int64(min(ch.BaseExp, math.MaxInt64))}, //nolint:gosec // clamped above
+		{Var: protocol.SPJobExp, Value: int64(min(ch.JobExp, math.MaxInt64))},   //nolint:gosec // clamped above
+	} {
+		pkt, err := p.Encode()
+		if err != nil {
+			return err
+		}
+		if err := sess.Send(pkt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // standEntry is the ZC_NOTIFY_STANDENTRY11 that makes the character appear.

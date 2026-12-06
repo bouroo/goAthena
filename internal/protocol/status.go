@@ -14,6 +14,10 @@ const (
 	SPBaseLevel   uint16 = 11
 	SPSkillPoint  uint16 = 12
 	SPZeny        uint16 = 20
+	// SPNextBaseExp and SPNextJobExp are the requirement of the next level,
+	// not a stored value.
+	SPNextBaseExp uint16 = 22
+	SPNextJobExp  uint16 = 23
 	SPJobLevel    uint16 = 55
 )
 

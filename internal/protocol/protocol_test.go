@@ -390,6 +390,33 @@ func TestZCParChangeLayout(t *testing.T) {
 	}
 }
 
+func TestZCLongLongParChangeLayout(t *testing.T) {
+	b, err := ZCLongLongParChange{Var: SPBaseExp, Value: 1 << 40}.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if len(b) != 12 {
+		t.Fatalf("len = %d, want 12", len(b))
+	}
+	if got := binary.LittleEndian.Uint16(b); got != HeaderZCLongLongParChange {
+		t.Fatalf("opcode = 0x%04X, want 0x0ACB", got)
+	}
+	if got := binary.LittleEndian.Uint16(b[2:]); got != 1 {
+		t.Fatalf("varID = %d, want SP_BASEEXP=1", got)
+	}
+	if got := int64(binary.LittleEndian.Uint64(b[4:])); got != 1<<40 { //nolint:gosec // signed round-trip
+		t.Fatalf("amount = %d, want 2^40 (a 32-bit field would truncate it)", got)
+	}
+	// The negative case must survive too: the client reads an int64.
+	neg, err := ZCLongLongParChange{Var: SPJobExp, Value: -5}.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if got := int64(binary.LittleEndian.Uint64(neg[4:])); got != -5 { //nolint:gosec // signed round-trip
+		t.Fatalf("amount = %d, want -5", got)
+	}
+}
+
 func TestZCNotifyTimeLayout(t *testing.T) {
 	b, err := ZCNotifyTime{Time: 0x11223344}.Encode()
 	if err != nil {
@@ -665,6 +692,7 @@ func TestCriticalOpcodesMatchTable(t *testing.T) {
 		{"ZC_NOTIFY_TIME", HeaderZCNotifyTime, 6},
 		{"ZC_PAR_CHANGE", HeaderZCParChange, 8},
 		{"ZC_LONGPAR_CHANGE", HeaderZCLongParChange, 8},
+		{"ZC_LONGLONGPAR_CHANGE", HeaderZCLongLongParChange, 12},
 		{"ZC_NOTIFY_ACT", HeaderZCNotifyAct, 34},
 		{"ZC_NOTIFY_STANDENTRY11", HeaderZCNotifyStandEntry, -1},
 	}

@@ -260,13 +260,13 @@ func enterWalk(mapAddr string, aid, charID, authCode uint32, sex uint8, name str
 	dir := body[6] & 0x0f
 	fmt.Printf("map enter: %s at %d,%d dir %d\n", name, x, y, dir)
 
-	const burst = 10 // the fixed length of sendStatus
+	const burst = 12 // the fixed length of sendStatus: 10 par changes + 2 exp
 	for range burst {
 		opcode, body, err = readMapPacket(conn) //nolint:staticcheck // the last body is read, not used
 		if err != nil {
 			return fmt.Errorf("map packet: %w", err)
 		}
-		if opcode != 0x00B0 && opcode != 0x00B1 {
+		if opcode != 0x00B0 && opcode != 0x00B1 && opcode != 0x0ACB {
 			return fmt.Errorf("status burst: unexpected opcode 0x%04X", opcode)
 		}
 		_ = body
@@ -428,7 +428,7 @@ func readMapPacket(conn net.Conn) (uint16, []byte, error) {
 	// Fixed-size map packets, keyed by opcode; the variable-length stand
 	// entry carries its own length.
 	fixed := map[uint16]int{
-		0x02EB: 11, 0x0087: 10, 0x00B0: 6, 0x00B1: 6, 0x007F: 6,
+		0x02EB: 11, 0x0087: 10, 0x00B0: 6, 0x00B1: 6, 0x0ACB: 10, 0x007F: 6,
 		0x009C: 7, 0x08C8: 32, 0x0074: 1,
 	}
 	if n, ok := fixed[opcode]; ok {

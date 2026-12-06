@@ -259,6 +259,18 @@ channel variant) fields.
 - **Zeny rides `ZC_LONGPAR_CHANGE` (0x00B1)**, not `ZC_PAR_CHANGE`:
   `clif_updatestatus` routes `SP_ZENY` there. `ZC_PAR_CHANGE` (0x00B0) is 8
   bytes: opcode, `varID` u16, `count` i32.
+- **Experience rides `ZC_LONGLONGPAR_CHANGE` (0x0ACB)**, 12 bytes: opcode,
+  `varID` u16, `amount` i64. It is the *only* status packet wide enough for
+  exp (`clif.cpp:3744`); `ZC_LONGPAR_CHANGE` truncates it. The struct has no
+  length field at `PACKETVER_MAIN_NUM >= 20170906`, so the opcode is a fixed
+  12 bytes in `lengths_out.go`. `SP_BASEEXP`/`SP_JOBEXP` carry the stored
+  totals; `SP_NEXTBASEEXP`/`SP_NEXTJOBEXP` need `job_exp.yml`, which no role
+  loads yet, so they are M7's.
+- **The char role sends `last_map`, not `save_map`** (`src/char/char_clif.cpp:907`
+  sends `last_point`), because the map role places the character on
+  `last_point` too (`pc_authok`). Sending the save point while the map server
+  placed the character on the last point made the client load one map's tiles
+  and stand on another.
 - **The character appears on `CZ_NOTIFY_ACTORINIT` (0x007D), not on
   `ZC_ACCEPT_ENTER`.** The fork's dispatcher drops every client packet except
   `0x007D` until the character is on the map (`src/map/clif.cpp:25885`), and

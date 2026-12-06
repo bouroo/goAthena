@@ -212,6 +212,10 @@ func readPacket(t *testing.T, conn net.Conn) (uint16, []byte) {
 		rest := make([]byte, 6)
 		readFull(t, conn, rest)
 		return opcode, rest
+	case protocol.HeaderZCLongLongParChange:
+		rest := make([]byte, 10)
+		readFull(t, conn, rest)
+		return opcode, rest
 	case protocol.HeaderZCRefuseEnter:
 		rest := make([]byte, 1)
 		readFull(t, conn, rest)
@@ -255,11 +259,16 @@ func enter(t *testing.T, conn net.Conn) (accept, stand []byte, par map[uint16]in
 	}
 
 	par = make(map[uint16]int32)
-	for range 10 {
+	// 10 par changes (see sendStatus) plus the two 64-bit exp values.
+	for range 12 {
 		opcode, body := readPacket(t, conn)
 		switch opcode {
 		case protocol.HeaderZCParChange, protocol.HeaderZCLongParChange:
 			par[binary.LittleEndian.Uint16(body)] = int32(binary.LittleEndian.Uint32(body[2:])) //nolint:gosec // values round-trip
+		case protocol.HeaderZCLongLongParChange:
+			// Clamped to int32 here only to reuse the map; the exact bytes
+			// are asserted in TestMapStatusBurstSendsExperience.
+			par[binary.LittleEndian.Uint16(body)] = int32(binary.LittleEndian.Uint64(body[2:])) //nolint:gosec // values round-trip
 		default:
 			t.Fatalf("status burst: unexpected opcode 0x%04X", opcode)
 		}
@@ -345,6 +354,39 @@ func TestMapEnterPlacesTheCharacter(t *testing.T) {
 
 	if !chrs.isOnline(testCharID) {
 		t.Fatal("the character must be marked online")
+	}
+}
+
+// Experience is 64-bit on the wire: ZC_LONGLONGPAR_CHANGE is 12 bytes and
+// carries the stored totals unclamped.
+func TestMapStatusBurstSendsExperience(t *testing.T) {
+	gs, chrs := newServer(t)
+	chrs.chars[testCharID] = func() persistence.Character {
+		c := chrs.chars[testCharID]
+		c.BaseExp = 1 << 40 // wider than int32 on purpose
+		c.JobExp = 12345
+		return c
+	}()
+	conn := dial(t, gs)
+	write(t, conn, protocol.HeaderCZEnter, czEnter(testAccountID, testCharID, testAuthCode, 1))
+
+	readPacket(t, conn) // ZC_ACCEPT_ENTER
+	exp := make(map[uint16]int64)
+	for range 12 {
+		opcode, body := readPacket(t, conn)
+		if opcode != protocol.HeaderZCLongLongParChange {
+			continue
+		}
+		if len(body) != 10 {
+			t.Fatalf("ZC_LONGLONGPAR_CHANGE body = %d bytes, want 10", len(body))
+		}
+		exp[binary.LittleEndian.Uint16(body)] = int64(binary.LittleEndian.Uint64(body[2:])) //nolint:gosec // signed round-trip
+	}
+	if got := exp[protocol.SPBaseExp]; got != 1<<40 {
+		t.Fatalf("SP_BASEEXP = %d, want %d (must not truncate to int32)", got, int64(1)<<40)
+	}
+	if got := exp[protocol.SPJobExp]; got != 12345 {
+		t.Fatalf("SP_JOBEXP = %d, want 12345", got)
 	}
 }
 
@@ -553,7 +595,7 @@ func TestMapPacketsBeforeLoadEndAreDropped(t *testing.T) {
 	write(t, conn, protocol.HeaderCZEnter, czEnter(testAccountID, testCharID, testAuthCode, 1))
 	// accept + the fixed-length status burst
 	readPacket(t, conn)
-	for range 10 {
+	for range 12 {
 		readPacket(t, conn)
 	}
 

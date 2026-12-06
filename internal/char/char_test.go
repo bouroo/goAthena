@@ -108,7 +108,7 @@ func newServer(t *testing.T) (*gonet.Server, *fakeCharacters) {
 		Class: 0, BaseLevel: 1, JobLevel: 1, Str: 1, Agi: 1, Vit: 1, Int: 1, Dex: 1, Luk: 1,
 		HP: 40, MaxHP: 40, SP: 11, MaxSP: 11, Hair: 1, HairColor: 0,
 		LastMap: "new_1-1", LastX: 53, LastY: 111,
-		SaveMap: "new_1-1", SaveX: 53, SaveY: 111, Sex: "M",
+		SaveMap: "prontera", SaveX: 156, SaveY: 191, Sex: "M",
 	}
 
 	store := session.NewMemory()
@@ -341,8 +341,10 @@ func TestCharSelectSendsMapServer(t *testing.T) {
 	if got := binary.LittleEndian.Uint32(body[0:]); got != 150000 {
 		t.Fatalf("CID = %d, want 150000", got)
 	}
+	// last_map wins over save_map: the map server places the character on
+	// last_point too, so the two must agree.
 	if got := cString(body[4:20]); got != "new_1-1.gat" {
-		t.Fatalf("mapname = %q, want new_1-1.gat", got)
+		t.Fatalf("mapname = %q, want new_1-1.gat (the last point, not the save point)", got)
 	}
 	if !bytesEqual(body[20:24], []byte{10, 0, 0, 7}) {
 		t.Fatalf("ip = %v, want 10.0.0.7", body[20:24])

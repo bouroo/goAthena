@@ -250,9 +250,13 @@ func (s *Server) handleSelect(sess *gonet.Session, st *state, f protocol.Frame) 
 		return s.refuseEnter(sess)
 	}
 
-	mapName := ch.SaveMap
+	// The fork sends last_point, which the map server also places the
+	// character on (src/char/char_clif.cpp:907, pc_authok). Sending the save
+	// point when they differ would make the client load one map's tiles
+	// while the map server put it on another.
+	mapName := ch.LastMap
 	if mapName == "" {
-		mapName = ch.LastMap
+		mapName = ch.SaveMap
 	}
 	endpoint, found, err := s.Zones.Endpoint(ctx, mapName)
 	if err != nil {
