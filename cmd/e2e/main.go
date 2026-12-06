@@ -581,10 +581,11 @@ func maxAxis(dx, dy int) int {
 // it dropped.
 //
 // A v1 character is a level-1 Novice: 40 HP, one point per stat, no equipment,
-// so it cannot survive a Poring's three hits and deals 2 damage per swing. The
-// mob's HP persists across the player's death, so the loop dies, sends
-// CZ_RESTART, and goes back in — which is also the live proof of the death and
-// respawn path.
+// so it deals 2 a hit (DEX 1 plus batk 1) on an 80% hit rate and needs 25 hits
+// for a Poring's 50 HP, while the Poring's 7..9 (Attack..Attack2 with NO batk)
+// ends the 40 HP in five. The mob's HP persists across the player's death, so
+// the loop dies, sends CZ_RESTART, and goes back in — which is also the live
+// proof of the death and respawn path.
 //
 //nolint:gocyclo // one case per packet the fight produces
 func attackLoop(conn net.Conn, aid uint32, mob unit) error {

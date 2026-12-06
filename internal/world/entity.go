@@ -123,17 +123,19 @@ type stats struct {
 	// "Defense" sets, clif.cpp:5188's def), def2 its soft defence.
 	def1, def2 int32
 	// hit and flee are the finished status_calc_misc values, not the raw
-	// stats: a player's is level+DEX+175+..., a mob's level+DEX+150 (no
-	// player-only branches, status.cpp:2640).
+	// stats: the pre-renewal `#else` is level+DEX and level+AGI, with no
+	// +175/+150 constants (status.cpp:2704, :2708).
 	hit, flee int32
 	// cri is the critical chance in 1/1000, flee2 the lucky-dodge chance in
-	// 1/1000; both already scaled by the fork's enable_critical rule.
+	// 1/1000. Both are 0 for a mob: enable_critical and enable_perfect_flee
+	// name BL_PC (status.cpp:2724, :2737).
 	cri, flee2 int32
 	// atkMin/atkMax are the weapon attack range battle_calc_base_damage rolls
 	// (rhw.atk/rhw.atk2, battle.cpp:2545).
 	atkMin, atkMax int32
 	// batk is status_base_atk, added after the weapon roll
-	// (battle.cpp:2625, status.cpp:2424).
+	// (battle.cpp:2625, status.cpp:2424). A mob's is 0: enable_baseatk is
+	// BL_PC|BL_HOM (status.cpp:2432).
 	batk int32
 	// range is the weapon's attack range in cells.
 	rangeCells int32

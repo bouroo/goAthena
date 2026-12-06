@@ -196,10 +196,11 @@ func TestMobRetaliates(t *testing.T) {
 	if hpAfter >= hpBefore {
 		t.Fatalf("player HP = %d after 2000 ms, want it to have taken the mob's hit", hpAfter)
 	}
-	// The Poring's attack is 7..10 plus batk 7 = 14..17 raw, minus the
-	// player's DEF 0 and vitality roll 5, floored at 1: 9..12.
-	if dmg := hpBefore - hpAfter; dmg < 9 || dmg > 12 {
-		t.Fatalf("mob hit for %d, want 9..12 (14..17 raw - vitality 5)", dmg)
+	// The Poring's attack is 7..9 (rnd over Attack 7..Attack2 10) with batk 0
+	// (enable_baseatk excludes BL_MOB), minus the hero's DEF 0 and VIT 7
+	// vitality roll of 5, floored at 1: 2..4.
+	if dmg := hpBefore - hpAfter; dmg < 2 || dmg > 4 {
+		t.Fatalf("mob hit for %d, want 2..4 (7..9 raw - vitality 5)", dmg)
 	}
 }
 

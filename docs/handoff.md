@@ -23,7 +23,7 @@
 | **M3b** | Char role: `:6121`, char list, create/delete, select → map address | ✅ | `internal/char`; `internal/char/char_test.go` |
 | **M4** | Map role core: `:5121`, `CZ_ENTER` → `ZC_ACCEPT_ENTER`, init burst, movement | ✅ | `internal/world`; `go test ./internal/world`; `go run ./cmd/e2e -map 127.0.0.1:5121 …` enters the character's stored map, sends the status burst and the stand entry, and walks |
 | **M5** | World: entities, AOI, 50 Hz tick, spawns, drops, pickup | ✅ | `internal/world`; `go test -race ./internal/world` (AOI edge, deterministic tick, spawn parse with file:line rejections, two real TCP clients seeing and walking each other, drop + pickup); e2e prints the mob in the area burst |
-| **M6** | Combat: pre-renewal melee, damage, death/respawn, exp | ✅ | `internal/world/combat.go` + `attack.go`, `combat_test.go` + `fight_test.go`; `go test -race ./...`; e2e kills a Poring and prints the damage, the drop and the exp: `combat: you->mob hit 50`, `combat: Poring died at swing 1`, `combat: drop item 909 x1`, `combat: base exp total 2` |
+| **M6** | Combat: pre-renewal melee, damage, death/respawn, exp | ✅ | `internal/world/combat.go` + `attack.go`, `combat_test.go` + `fight_test.go`; `go test -race ./...`; e2e fights a Poring and prints the damage, the drop and the exp: `combat: you->mob hit …`, `combat: Poring died at swing …`, `combat: drop item 909 x1`, `combat: base exp total 2`. A level-1 Novice walks in with DEX 1 and batk 1, so a swing is 2 and the 40 HP lasts about five of a Poring's 7..9 (a mob has no `batk`); the seeded level-20 row kills in one swing for 50. |
 | **M7** | Inventory + equipment: containers, itemdb effects, zeny | 📋 | not started |
 | **M8** | NPC script subset: compiler, dialog packets, kafra, warps | 📋 | not started |
 | **M9** | Shard redirect + zone directory, cross-shard handoff | 🟡 partial | `internal/zone` resolves map → endpoint and the char role uses it; nothing moves a client *between* shards |
@@ -128,9 +128,9 @@ go run ./cmd/e2e -map 127.0.0.1:5121 …
 nothing; `area: 0 units in view` is the normal answer there, and the e2e
 prints the count for that reason. M6's e2e sweeps the field in 20-cell legs
 until a mob is in view, walks beside it, and fights; a level-1 Novice dies to a
-Poring (40 HP against 15 a hit), so the fight step also exercises death and
-`CZ_RESTART`. To watch the kill land on the first swing, give the test
-character a mid-game row first:
+Poring (40 HP against its 7..9, because VIT 1 gives no vitality defence and a
+mob has no `batk`), so the fight step also exercises death and `CZ_RESTART`. To
+watch the kill land on the first swing, give the test character a mid-game row:
 
 ```sh
 docker compose exec -T mariadb mariadb -ugoathena -pgoathena ragnarok -e \
@@ -512,14 +512,22 @@ channel variant) fields.
 - **A pre-renewal critical ignores DEF and soft DEF, and carries no 1.4×
   factor.** `attack_ignores_def` returns true for a critical in its
   `#ifndef RENEWAL` head (`src/map/battle.cpp:3335`), so the defence reduction
-  is skipped; the 1.4× multiplier exists only in the renewal blocks
-  (`battle.cpp:2630`, `:5646`) and is compiled out here. `resolveMelee` encodes
-  that: a critical takes `rhw.atk2` (unrolled) plus `batk` and bypasses
-  `defenseDamage`.
+  is skipped. The `*14/10` at `battle.cpp:2629-2632` and the `1.4f` block at
+  `:5636-5650` are both `#ifdef RENEWAL`; pre-renewal a critical is
+  `atkmax + batk` with no multiplier, and the only reason the number moves is
+  that DEF is skipped. `resolveMelee` encodes exactly that.
+- **A mob has no `batk` and no `cri`.** `battle.conf:13` sets
+  `enable_baseatk: 0x9` = `BL_PC|BL_HOM` and `battle.conf:21` sets
+  `enable_critical: 17` = `0x11` = `BL_PC|BL_MER` (`src/map/map.hpp:299-303`).
+  `status_base_atk` returns 0 outside the mask (`src/map/status.cpp:2432`) and
+  `status_calc_misc` zeroes `cri` outside it (`:2724`, `:2734`), so a `BL_MOB`
+  attacker rolls `rnd(atkmin, atkmax)` alone and never crits;
+  `mob_critical_rate: 100` (`battle.conf:24`) only scales a nonzero cri, so it
+  never applies to a mob. A player keeps both (`BL_PC` is in both masks).
 - **The weapon roll is `rnd(atkmin, atkmax) + batk`** (`src/map/battle.cpp:2515`,
   `:2625`). With no equipment a player's `atkmin = atkmax = DEX` (`:2569`) and
   `batk = STR + (STR/10)² + DEX/5 + LUK/5` (`src/map/status.cpp:2479`, the
-  `default` branch of `enable_baseatk`'s `#else`). M7's equipment fills the
+  `BL_PC` arm of `status_base_atk`'s pre-re switch). M7's equipment fills the
   weapon half.
 - **Attack speed is `amotion`, and a player's is the fist's 500 ms minus
   `aspd_base*(4*AGI+DEX)/1000`** (`src/map/status.cpp:2404`, the `#ifndef
@@ -634,6 +642,7 @@ no birthdate at all. The tests cover both modes
 | Rename | Low | `CH_REQ_IS_VALID_CHARNAME` (`0x028D`) and `CH_REQ_CHANGE_CHARNAME` (`0x08FC`) are not implemented. |
 | GRF→map-cache compile tool | Medium | `db/pre-re/map_cache.dat` holds eight maps (alberta, izlude, morocc, prontera, prt_church, prt_fild05, prt_fild08, prt_in) and no training ground, so `new_1-1` (rAthena's `start_point_pre`) is unplayable until a cache is compiled from GRF with `third_party/rathenaThailand/src/tool/mapcache.cpp`. The default start is `prontera` for that reason; compile the cache before pointing `char.start_map` back at `new_1-1`. |
 | Coverage gate | Low | The old handoff had a 60% floor. The rebuilt tree has no coverage gate yet. |
+| Plant / infinite defence | Low | The fork's plant rule is keyed on `MD_IGNOREMELEE`, not on `Race: Plant`: `infdef = is_infinite_defense(...)` (`src/map/battle.cpp:5452`, defined at `:2890`) gates the `battle_calc_attack_plant` branch (`:4951`), and the mode comes from a mob's `Modes: IgnoreMelee: true` (`src/map/mob.cpp:5543-5571`). Poring has `Ai: 02` and no `Modes` block (`db/pre-re/mob_db.yml:134-177`), so it correctly takes normal damage. 45 mobs in the shipped `mob_db.yml` carry `IgnoreMelee: true` and would wrongly take full damage today. The mode is not read by `internal/world`; this is a recorded gap, not an implemented rule. |
 
 ---
 

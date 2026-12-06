@@ -24,8 +24,12 @@ import (
 //	pre-re DEF cut     def1 cap 100, *(100-d)/100, -vit_def, floor 1
 //	                                             battle.cpp:4885 `#else` branch
 //	weapon roll        rnd(atkmin..atkmax)+batk   battle.cpp:2515, :2625
-//	critical           1.4x on the final damage   battle.cpp:5646 is much later:
-//	                                             see critMultiplier below
+//	critical           atkmax+batk, no multiplier  battle.cpp:3335, :2625
+//
+// Two battle.conf masks govern the derived values. enable_baseatk 0x9 is
+// BL_PC|BL_HOM and enable_critical 0x11 is BL_PC|BL_MER (map.hpp:299-303), so a
+// mob's batk and cri are both 0 (status.cpp:2432, :2734). mob_critical_rate only
+// scales a cri that is already nonzero, so it never reaches a mob.
 const (
 	// baseHitratePreRenewal is `hitrate = 80` (battle.cpp:3236, `#else`).
 	baseHitratePreRenewal int32 = 80
@@ -69,10 +73,11 @@ func isHit(attacker, target *stats, roll int32) bool {
 
 // isCritical is is_attack_critical's normal-attack path (battle.cpp:3017): the
 // attacker's CRIT in 1/1000 against one 1/1000 roll, after the target's LUK
-// subtracts. A mob's CRIT gains the fork's mob_critical_rate scaling
-// (battle.conf:100, applied in status_calc_misc, status.cpp:2750); both the
-// player and mob case land in `cri - tstatus->luk * 2` here because the fork
-// uses 3 only when a monster attacks a monster and 2 otherwise (battle.cpp:3085).
+// subtracts. Only BL_PC and BL_MER carry a nonzero CRIT: enable_critical 0x11
+// excludes BL_MOB, so status_calc_misc zeroes a mob's cri (status.cpp:2724,
+// :2734) and mob_critical_rate (:2750) scales a value that is already 0. Both
+// cases land in `cri - tstatus->luk * 2` because the fork uses 3 only when a
+// monster attacks a monster and 2 otherwise (battle.cpp:3085).
 func critChance(attacker, target *stats) int32 {
 	cri := attacker.cri - target.luk*2
 	if cri < 0 {
@@ -113,10 +118,10 @@ func weaponDamage(attacker *stats, critical bool, roll int32) int32 {
 			damage = attacker.atkMin
 		}
 	}
-	// The RENEWAL-only `if (flag&BDMG_CRIT) damage = damage*14/10` at
-	// battle.cpp:2630 is compiled out pre-renewal; critMultiplier adds the
-	// classic 1.4x later, on the post-defence damage, which is where the
-	// pre-renewal server applied it.
+	// No critical multiplier. A pre-renewal critical is atkmax + batk; the only
+	// reason the number looks bigger is that DEF and soft DEF are skipped
+	// (attack_ignores_def's `#ifndef RENEWAL`, battle.cpp:3335). The *14/10 at
+	// battle.cpp:2630 and the 1.4f block at :5636 are both `#ifdef RENEWAL`.
 	return damage + attacker.batk
 }
 
@@ -225,10 +230,10 @@ func resolveMelee(attacker, target *stats, rolls [4]int32) meleeAttack {
 //	hit  = level + dex        (`stat += level + status->dex`)
 //	flee = level + agi        (`stat += level + status->agi`)
 //	def2 = vit                (a player has no mob_db DEF2)
-//	cri  = 10 + luk*10/3  when the byte is in battle_config.enable_critical,
-//	       which is BL_PC by default (battle.cpp:8254)
-//	flee2= luk + 10       when battle_config.enable_perfect_flee, BL_PC|BL_PET
-//	batk = str + (str/10)^2 + dex/5 + luk/5   (battle.cpp:2479)
+//	cri  = 10 + luk*10/3  when BL_PC is in battle_config.enable_critical
+//	                       (battle.conf:21 is 0x11, BL_PC|BL_MER)
+//	flee2= luk + 10       when battle_config.enable_perfect_flee (BL_PC)
+//	batk = str + (str/10)^2 + dex/5 + luk/5   (status.cpp:2479 BL_PC arm)
 //	rhw.atk  = DEX  (atkmin: status->dex, battle.cpp:2569)
 //	rhw.atk2 = weapon ATK or STR+weapon (equipment is M7, so the weapon's own
 //	           attack is 0 and the roll is dex..dex)
@@ -274,9 +279,9 @@ func playerStats(ch persistence.Character) stats {
 //	hit  = level + dex
 //	flee = level + agi
 //	def2 = vit                  (mob_db has no DEF2 field; Vit is it)
-//	cri  = 10 + luk*10/3, then cap(cri*mob_critical_rate/100, 1, SHRT_MAX)
-//	flee2= 0                    (enable_perfect_flee is BL_PC|BL_PET only)
-//	batk = str + (str/10)^2 + dex/5 + luk/5
+//	cri  = 0         (enable_critical 0x11 is BL_PC|BL_MER, status.cpp:2734)
+//	flee2= 0         (enable_perfect_flee is BL_PC only)
+//	batk = 0         (enable_baseatk 0x9 is BL_PC|BL_HOM, status.cpp:2432)
 //	rhw.atk/atk2 = Attack/Attack2 (mob.cpp:5157, :5169)
 //
 // The fork's max_hp roll is not redone: mob_db's Hp is the max
@@ -300,22 +305,13 @@ func mobStats(m data.Mob) stats {
 		hit:        min32(level+dex, math.MaxInt16),
 		flee:       min32(level+agi, math.MaxInt16),
 		def2:       min32(vit, math.MaxInt16),
-		cri:        1,
+		cri:        0,
 		flee2:      0,
-		batk:       str + (str/10)*(str/10) + dex/5 + luk/5,
+		batk:       0,
 		atkMin:     int32(m.AttackMin()),            //nolint:gosec // a mob_db uint16
 		atkMax:     int32(m.AttackMax()),            //nolint:gosec // same
 		rangeCells: int32(maxInt(m.AttackRange, 1)), //nolint:gosec // a mob_db range is a uint16
 	}
-	// Critical: `stat += 10 + status->luk*10/3`, then the BL_MOB branch's
-	// mob_critical_rate scaling (status.cpp:2729, :2751). battle.conf leaves
-	// the rate at 100, so the roll is the raw value, and a zero still becomes
-	// the fork's floor of 10.
-	cri := 10 + luk*10/3
-	if cri < 1 {
-		cri = 1
-	}
-	s.cri = min32(cri, math.MaxInt16)
 	return s
 }
 

@@ -60,15 +60,15 @@ func TestPlayerStatsPreRenewal(t *testing.T) {
 }
 
 // TestMobStatsPreRenewal does the same for a mob. Poring's row
-// (db/pre-re/mob_db.yml:1002) is Level 1, Attack 7, Attack2 10, Dex 6, Luk 30,
+// (db/pre-re/mob_db.yml:134) is Level 1, Attack 7, Attack2 10, Dex 6, Luk 30,
 // Agi 1, Vit 1, no Str and no Defense:
 //
 //	hit  = level + dex   = 1 + 6  = 7
 //	flee = level + agi   = 1 + 1  = 2
 //	def2 = vit           = 1
-//	cri  = 10 + 30*10/3  = 110
-//	flee2= 0             (enable_perfect_flee is BL_PC|BL_PET, battle.cpp:8259)
-//	batk = 0 + 0 + 1 + 6 = 7   (Str 0, dex/5 = 1, luk/5 = 6)
+//	cri  = 0     (enable_critical 0x11 is BL_PC|BL_MER, status.cpp:2734)
+//	flee2= 0     (enable_perfect_flee is BL_PC only, status.cpp:2740)
+//	batk = 0     (enable_baseatk 0x9 is BL_PC|BL_HOM, status.cpp:2432)
 func TestMobStatsPreRenewal(t *testing.T) {
 	s := mobStats(data.Mob{Level: 1, Attack: 7, Attack2: 10, Dex: 6, Luk: 30, Agi: 1, Vit: 1})
 	cases := []struct {
@@ -78,9 +78,9 @@ func TestMobStatsPreRenewal(t *testing.T) {
 		{"hit = level+dex (status.cpp:2704 #else)", s.hit, 7},
 		{"flee = level+agi (status.cpp:2708 #else)", s.flee, 2},
 		{"def2 = vit (status.cpp:2712 #else)", s.def2, 1},
-		{"cri = 10+luk*10/3 (status.cpp:2729 #else)", s.cri, 110},
+		{"cri = 0, BL_MOB outside enable_critical (status.cpp:2734)", s.cri, 0},
 		{"flee2 = 0 for a mob (status.cpp:2740)", s.flee2, 0},
-		{"batk = str+(str/10)^2+dex/5+luk/5", s.batk, 7},
+		{"batk = 0, BL_MOB outside enable_baseatk (status.cpp:2432)", s.batk, 0},
 		{"atkmin = Attack (mob.cpp:5157)", s.atkMin, 7},
 		{"atkmax = Attack2 (mob.cpp:5169, pre-re)", s.atkMax, 10},
 		{"def1 = Defense", s.def1, 0},
@@ -214,23 +214,34 @@ func TestDefenseDamagePreRenewal(t *testing.T) {
 //
 //	damage = (atkmax>atkmin ? rnd()%(atkmax-atkmin) : 0) + atkmin
 //	damage += status->batk
-//	crit: damage = atkmax (no roll)
+//	crit: damage = atkmax (no roll), no multiplier
+//
+// A real Poring's batk is 0 (enable_baseatk excludes BL_MOB), so the batk term
+// is driven from an explicit matrix here and the Poring case proves the zero.
 func TestWeaponDamagePreRenewal(t *testing.T) {
-	poring := mobStats(data.Mob{Attack: 7, Attack2: 10, Dex: 6, Luk: 30, Agi: 1, Vit: 1})
-	// Batk is 7 (0 + 0 + 1 + 6), so the range is 14..16 over roll%3.
+	armed := stats{atkMin: 7, atkMax: 10, batk: 7}
+	// Batk 7, so the range is 14..16 over roll%3.
 	seen := map[int32]bool{}
 	for roll := int32(0); roll < 3; roll++ {
-		v := weaponDamage(&poring, false, roll)
-		seen[v] = true
+		seen[weaponDamage(&armed, false, roll)] = true
 	}
 	for _, want := range []int32{14, 15, 16} {
 		if !seen[want] {
 			t.Errorf("weaponDamage did not produce %d over rolls 0..2 (saw %v)", want, seen)
 		}
 	}
-	// A critical takes atkmax without the roll: 10 + batk 7 = 17.
-	if got := weaponDamage(&poring, true, 2); got != 17 {
+	// A critical takes atkmax without the roll and adds batk: 10 + 7 = 17.
+	if got := weaponDamage(&armed, true, 2); got != 17 {
 		t.Errorf("critical weapon damage = %d, want 17 (atkmax 10 + batk 7)", got)
+	}
+	// The Poring itself: batk 0, so the roll is 7..10 over roll%3 and a
+	// critical is atkmax 10. This is the enable_baseatk gate's whole effect.
+	poring := mobStats(data.Mob{Attack: 7, Attack2: 10, Dex: 6, Luk: 30, Agi: 1, Vit: 1})
+	if got := weaponDamage(&poring, false, 2); got != 9 {
+		t.Errorf("Poring weapon damage = %d, want 9 (roll 7+2, batk 0)", got)
+	}
+	if got := weaponDamage(&poring, true, 2); got != 10 {
+		t.Errorf("Poring critical weapon damage = %d, want 10 (atkmax, no batk)", got)
 	}
 	// A zero attack span is a fixed hit, not a division by zero.
 	fixed := stats{atkMin: 4, atkMax: 4, batk: 1}
@@ -242,8 +253,11 @@ func TestWeaponDamagePreRenewal(t *testing.T) {
 // TestResolveMeleeBranches drives every branch of resolveMelee with fixed rolls.
 //
 // A pre-renewal critical ignores DEF and soft DEF (attack_ignores_def's
-// `#ifndef RENEWAL` early return, battle.cpp:3335) and carries no 1.4x factor:
-// the multiplier exists only in the renewal blocks.
+// `#ifndef RENEWAL` early return, battle.cpp:3335) and carries no multiplier at
+// all: atkmax + batk is the whole value.
+//
+// Only a player can crit here. enable_critical is BL_PC|BL_MER, so the Poring's
+// cri is 0 and no roll of 1000 reaches the critical branch from a mob.
 //
 //nolint:gocyclo // one assertion per branch of resolveMelee
 func TestResolveMeleeBranches(t *testing.T) {
@@ -260,32 +274,37 @@ func TestResolveMeleeBranches(t *testing.T) {
 		t.Fatalf("flee2 10 vs roll 10 must not lucky-dodge, got %+v", got)
 	}
 
-	// A miss: no lucky dodge (the player's flee2 is 14, so roll 14), no
-	// critical (the Poring's cri chance against the player is 110 - 4*2 = 102,
-	// so roll 102), and a hit roll of 99 against 67%.
-	miss := resolveMelee(&poring, &player, [4]int32{14, 102, 99, 0})
+	// A mob never crits: cri 0, so even the lowest crit roll fails. Hand it a
+	// target whose LUK cannot subtract, and a plain hit still comes out.
+	noCrit := resolveMelee(&poring, &player, [4]int32{14, 0, 0, 0})
+	if noCrit.Critical {
+		t.Fatalf("a mob with cri 0 must never crit, got %+v", noCrit)
+	}
+
+	// A miss: no lucky dodge (the player's flee2 is 14, so roll 14) and a hit
+	// roll of 99 against 67%.
+	miss := resolveMelee(&poring, &player, [4]int32{14, 0, 99, 0})
 	if miss.Hit || miss.Lucky || miss.Critical || miss.Damage != 0 {
 		t.Fatalf("a miss must deal nothing, got %+v", miss)
 	}
 
-	// A critical ignores defence: the weapon roll takes atkmax 10 plus batk
-	// 7 = 17, and the player's DEF does not touch it. Give the player 50 DEF
-	// first: a non-critical hit halves, a critical does not.
-	armored := player
-	armored.def1 = 50
-	crit := resolveMelee(&poring, &armored, [4]int32{14, 0, 0, 0})
-	if !crit.Critical || !crit.Hit || crit.Damage != 17 {
-		t.Fatalf("critical must ignore DEF: got %+v, want damage 17 (atkmax 10 + batk 7)", crit)
+	// A player's critical ignores defence. Target a mob with LUK 0 and DEF 50
+	// so the player's CRIT 23 is uncontested: the roll takes atkmax 5 plus
+	// batk 10 = 15, and the mob's DEF does not touch it.
+	armored := mobStats(data.Mob{Attack: 7, Attack2: 10, Level: 1, Defense: 50})
+	crit := resolveMelee(&player, &armored, [4]int32{14, 0, 0, 0})
+	if !crit.Critical || !crit.Hit || crit.Damage != 15 {
+		t.Fatalf("critical must ignore DEF: got %+v, want damage 15 (atkmax 5 + batk 10)", crit)
 	}
-	// The same swing without a critical: 14*50/100 = 7, minus the armour's
-	// VIT 7 vitality roll of 5, floored at 1 -> 2.
-	plain := resolveMelee(&poring, &armored, [4]int32{14, 102, 0, 0})
-	if plain.Critical || !plain.Hit || plain.Damage != 2 {
-		t.Fatalf("non-critical against DEF 50: got %+v, want 14*50/100-5 = 2", plain)
+	// The same swing without a critical: 15*50/100 = 7, and the mob's VIT 0
+	// vitality roll subtracts nothing.
+	plain := resolveMelee(&player, &armored, [4]int32{14, 199, 0, 0})
+	if plain.Critical || !plain.Hit || plain.Damage != 7 {
+		t.Fatalf("non-critical against DEF 50: got %+v, want 15*50/100 = 7", plain)
 	}
 
 	// A critical never misses, even when the hit roll would fail.
-	alwaysHits := resolveMelee(&poring, &player, [4]int32{14, 0, 199, 0})
+	alwaysHits := resolveMelee(&player, &armored, [4]int32{14, 0, 199, 0})
 	if !alwaysHits.Critical || !alwaysHits.Hit {
 		t.Fatalf("a critical must hit regardless of the hit roll, got %+v", alwaysHits)
 	}
