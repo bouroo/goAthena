@@ -3,16 +3,20 @@ package net
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/bouroo/goAthena/internal/protocol"
 )
 
-// echoHandler answers every frame with the same bytes, on the map table.
+// echoHandler answers every frame with the same bytes, on the map table. The
+// channels are optional so the same type serves both the scripted tests and the
+// throughput one.
 type echoHandler struct {
 	handled chan protocol.Frame
 	closed  chan struct{}
@@ -23,11 +27,17 @@ func newEcho() *echoHandler {
 }
 
 func (h *echoHandler) Handle(s *Session, f protocol.Frame) error {
-	h.handled <- f
+	if h.handled != nil {
+		h.handled <- f
+	}
 	return s.Send(append([]byte{0x87, 0x00}, f.Body...))
 }
 
-func (h *echoHandler) Closed(*Session) { h.closed <- struct{}{} }
+func (h *echoHandler) Closed(*Session) {
+	if h.closed != nil {
+		h.closed <- struct{}{}
+	}
+}
 
 func startServer(t *testing.T, h Handler, table protocol.Table) *Server {
 	t.Helper()
@@ -138,13 +148,12 @@ func TestServerWritesReply(t *testing.T) {
 }
 
 func TestSessionSendDropsSlowClient(t *testing.T) {
-	sess := &Session{Out: make(chan []byte, 1), done: make(chan struct{}), Conn: nil}
+	// No gnet connection: a session with a full queue and no socket is exactly
+	// the state Send has to handle when the shard pushes to a dead client.
+	sess := &Session{Out: make(chan []byte, 1), done: make(chan struct{})}
 	if err := sess.Send([]byte{1}); err != nil {
 		t.Fatalf("first Send: %v", err)
 	}
-	// The queue is full and Close touches Conn, so give it a stub that cannot
-	// panic on a nil interface.
-	sess.Conn = nopConn{}
 	if err := sess.Send([]byte{2}); err == nil {
 		t.Fatal("Send: want an error once the queue is full")
 	}
@@ -155,10 +164,6 @@ func TestSessionSendDropsSlowClient(t *testing.T) {
 	}
 }
 
-type nopConn struct{ net.Conn }
-
-func (nopConn) Close() error { return nil }
-
 func TestIsCleanClose(t *testing.T) {
 	if !isCleanClose(io.EOF) {
 		t.Fatal("io.EOF must count as a clean close")
@@ -168,5 +173,130 @@ func TestIsCleanClose(t *testing.T) {
 	}
 	if isCleanClose(errors.New("boom")) {
 		t.Fatal("an arbitrary error must not count as a clean close")
+	}
+}
+
+// TestServerManyConnectionsInterleave is the check the stdlib server did not
+// need: under Multicore, gnet pins each connection to one event loop and runs
+// several loops at once, so N clients pushing frames concurrently must each get
+// their own replies, in their own order, with no cross-connection bleed. Run
+// with -race, this is the proof that per-connection state survives multicore.
+func TestServerManyConnectionsInterleave(t *testing.T) {
+	// A dedicated handler: echoHandler reports through a small channel that
+	// this test would have to drain, and a blocked Handle now stalls the event
+	// loop it runs on, not just one connection.
+	srv := startServer(t, &echoHandler{}, protocol.TableMap)
+
+	const clients = 16
+	const frames = 40
+
+	var wg sync.WaitGroup
+	errs := make(chan error, clients)
+	for i := range clients {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			conn, err := net.Dial("tcp", srv.BoundAddr())
+			if err != nil {
+				errs <- fmt.Errorf("client %d dial: %w", id, err)
+				return
+			}
+			defer func() { _ = conn.Close() }()
+
+			// Each frame carries the client id and its sequence number; the
+			// echo server returns the body, so a reply that belongs to another
+			// connection or arrives out of order is visible.
+			go func() {
+				for seq := range frames {
+					pkt := []byte{0x63, 0x03, byte(id), byte(seq), 0, 0}
+					if _, err := conn.Write(pkt); err != nil {
+						return
+					}
+				}
+			}()
+
+			reply := make([]byte, 6)
+			for seq := range frames {
+				if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+					errs <- err
+					return
+				}
+				if _, err := io.ReadFull(conn, reply); err != nil {
+					errs <- fmt.Errorf("client %d seq %d: %w", id, seq, err)
+					return
+				}
+				if reply[2] != byte(id) || reply[3] != byte(seq) {
+					errs <- fmt.Errorf("client %d seq %d: got client %d seq %d",
+						id, seq, reply[2], reply[3])
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
+// TestServerReleasesPortOnClose proves the Bind probe listener does not squat
+// the port: Serve hands it to gnet, and Close frees it again so the address can
+// be rebound.
+func TestServerReleasesPortOnClose(t *testing.T) {
+	h := newEcho()
+	srv := startServer(t, h, protocol.TableMap)
+	addr := srv.BoundAddr()
+	srv.Close()
+
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("the port stayed bound after Close: %v", err)
+	}
+	_ = ln.Close()
+}
+
+// TestGnetAddrKeepsTheWildcardDualStack pins the address handed to gnet. The
+// resolved form "[::]:5121" makes gnet bind its tcp6 socket with IPV6_V6ONLY
+// (pkg/socket.GetTCPSockAddr), which refuses every IPv4 client — the container
+// listens on ":5121", so without this every role would be unreachable. A
+// concrete host is passed through unchanged.
+func TestGnetAddrKeepsTheWildcardDualStack(t *testing.T) {
+	cases := map[string]string{
+		"[::]:5121":        ":5121",
+		"0.0.0.0:6900":     ":6900",
+		"[::]:0":           ":0",
+		"127.0.0.1:6121":   "127.0.0.1:6121",
+		"[::1]:6121":       "[::1]:6121",
+		"192.168.1.5:6900": "192.168.1.5:6900",
+	}
+	for in, want := range cases {
+		if got := gnetAddr(in); got != want {
+			t.Fatalf("gnetAddr(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TestServerWildcardAcceptsIPv4 is the end-to-end form of that rule: a server on
+// ":0" must answer a client that dials 127.0.0.1.
+func TestServerWildcardAcceptsIPv4(t *testing.T) {
+	h := newEcho()
+	srv := startServer(t, h, protocol.TableMap)
+	if _, _, err := net.SplitHostPort(srv.BoundAddr()); err != nil {
+		t.Fatalf("bound address %q is not host:port: %v", srv.BoundAddr(), err)
+	}
+	conn := dial(t, srv)
+	if _, err := conn.Write([]byte{0x63, 0x03, 9, 9, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, 6)
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		t.Fatalf("an IPv4 client on a wildcard listener got no reply: %v", err)
+	}
+	if reply[2] != 9 || reply[3] != 9 {
+		t.Fatalf("echo mismatch: %v", reply)
 	}
 }

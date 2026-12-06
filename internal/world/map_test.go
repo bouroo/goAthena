@@ -64,6 +64,20 @@ func (f *fakeCharacters) SetOnline(_ context.Context, charID uint32, online bool
 	return nil
 }
 
+// put seeds or rewrites a character. It takes the lock because a server started
+// by the test may already be serving connections on another goroutine.
+func (f *fakeCharacters) put(ch persistence.Character) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.chars[ch.CharID] = ch
+}
+
+func (f *fakeCharacters) get(charID uint32) persistence.Character {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.chars[charID]
+}
+
 func (f *fakeCharacters) isOnline(charID uint32) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -584,12 +598,10 @@ func TestMapEnterPlacesTheCharacter(t *testing.T) {
 // carries the stored totals unclamped.
 func TestMapStatusBurstSendsExperience(t *testing.T) {
 	gs, chrs := newServer(t)
-	chrs.chars[testCharID] = func() persistence.Character {
-		c := chrs.chars[testCharID]
-		c.BaseExp = 1 << 40 // wider than int32 on purpose
-		c.JobExp = 12345
-		return c
-	}()
+	ch := chrs.get(testCharID)
+	ch.BaseExp = 1 << 40 // wider than int32 on purpose
+	ch.JobExp = 12345
+	chrs.put(ch)
 	conn := dial(t, gs)
 	write(t, conn, protocol.HeaderCZEnter, czEnter(testAccountID, testCharID, testAuthCode, 1))
 

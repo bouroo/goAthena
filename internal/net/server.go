@@ -1,5 +1,17 @@
-// Package net owns the game client TCP endpoints: accept loop, per-connection
-// framing over the protocol codec, and graceful shutdown.
+// Package net owns the game client TCP endpoints: gnet event loops, framing
+// over the protocol codec, and graceful shutdown.
+//
+// Concurrency: gnet runs one event loop per core (Multicore, the default), and
+// every callback for a connection runs on the loop that owns it — never two at
+// once for the same session, and always the same goroutine for that session's
+// lifetime. Different connections run on different loops concurrently, which
+// matches what the stdlib goroutine-per-connection server gave the roles: the
+// auth and char handlers keep per-connection state in Session.State and see
+// only their own session, and the world role marshals shared state onto its
+// shard goroutine. Session.Send is the one method callable from any goroutine
+// (the shard answers from its own loop); it hands the packet to the session's
+// bounded queue and wakes the owning loop to flush it, so the write itself
+// stays on one goroutine and per-connection order is preserved.
 package net
 
 import (
@@ -9,13 +21,16 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	gnet "github.com/panjf2000/gnet/v2"
 
 	"github.com/bouroo/goAthena/internal/protocol"
 )
 
 // Handler serves one decoded frame. Returning an error closes the connection.
-// Implementations are called from the connection's own goroutine, never
+// Implementations are called from the connection's own event loop, never
 // concurrently for the same session.
 type Handler interface {
 	// Handle processes one client frame.
@@ -26,38 +41,54 @@ type Handler interface {
 
 // Session is one client connection.
 type Session struct {
-	Conn net.Conn
 	// Remote is the client's address, resolving IPv6 forms.
 	Remote net.Addr
 
-	// Out queues a packet for the write loop. It never blocks: a client that
+	// Out queues a packet for the write path. It never blocks: a client that
 	// cannot keep up is dropped rather than allowed to stall its server.
 	Out chan []byte
 
 	// State is per-connection application state, owned by the handler.
 	State any
 
+	conn      gnet.Conn
+	dec       protocol.Decoder
+	pending   []byte
 	closeOnce sync.Once
 	done      chan struct{}
 }
 
 // Send queues a packet, dropping the connection when the client is too slow.
+// Safe from any goroutine: the queue is the only shared state, the write itself
+// happens on the session's event loop.
 func (s *Session) Send(packet []byte) error {
 	select {
 	case s.Out <- packet:
-		return nil
+	case <-s.done:
+		return errors.New("net: session closed")
 	default:
+		// Full queue: drop the client instead of blocking the caller (the
+		// world shard must never stall on a slow socket).
 		s.Close()
 		return errors.New("net: client write queue full")
 	}
+	if s.conn != nil {
+		// Ask the owning loop to flush. Not concurrency-safe elsewhere is
+		// fine: Wake is documented as safe from any goroutine, and the flush
+		// still runs on that loop.
+		_ = s.conn.Wake(nil)
+	}
+	return nil
 }
 
-// Close shuts the connection down once. The queued packets are still
-// delivered: the write loop owns the connection and closes it after the last
-// packet is flushed.
+// Close shuts the connection down once. Packets already queued are flushed by
+// gnet before the socket closes.
 func (s *Session) Close() {
 	s.closeOnce.Do(func() {
 		close(s.done)
+		if s.conn != nil {
+			_ = s.conn.Close()
+		}
 	})
 }
 
@@ -65,7 +96,7 @@ func (s *Session) Close() {
 func (s *Session) Done() <-chan struct{} { return s.done }
 
 // Server accepts client connections on one address and drives them with a
-// Handler.
+// Handler. One Server is one gnet engine, i.e. one role listener.
 type Server struct {
 	// Addr is the address to bind, e.g. ":6900".
 	Addr    string
@@ -74,139 +105,229 @@ type Server struct {
 	Handler Handler
 	Log     *slog.Logger
 
-	// ReadTimeout bounds a single read; IdleTimeout bounds an idle session.
+	// IdleTimeout bounds an idle session. gnet has no per-connection read
+	// deadline (Conn.SetReadDeadline returns ErrUnsupportedOp), so it is
+	// enforced by a reaper that closes quiet sessions.
 	IdleTimeout time.Duration
+
 	// WriteQueue is the per-session outbound buffer depth.
 	WriteQueue int
 
-	ln net.Listener
-	wg sync.WaitGroup
+	probe     net.Listener
+	addr      string
+	closing   atomic.Bool
+	booted    chan struct{}
+	bootOnce  sync.Once
+	closed    chan struct{}
+	serveDone chan struct{}
+	serveOnce sync.Once
+	// evMu guards ev: Serve installs it, Close may run before, during or after.
+	evMu sync.Mutex
+	ev   *events
+	once sync.Once
 }
 
-// Bind binds the address so a bind failure surfaces before serving.
+// Bind reserves the address so a bind failure surfaces before serving, and
+// records the real one for BoundAddr when the config asked for :0. gnet builds
+// its own socket from the address string, so the probe listener is closed again
+// in Serve.
 func (s *Server) Bind() error {
 	ln, err := net.Listen("tcp", s.Addr)
 	if err != nil {
 		return fmt.Errorf("net: listen %s: %w", s.Addr, err)
 	}
-	s.ln = ln
+	s.probe = ln
+	s.addr = ln.Addr().String()
+	s.booted = make(chan struct{})
+	s.closed = make(chan struct{})
+	s.serveDone = make(chan struct{})
+	return nil
+}
+
+// probeFailure reports and clears a probe listener that never became a server:
+// gnet has to own the socket, so a probe that fails here would leave the port
+// bound for the process lifetime.
+func (s *Server) probeFailure() error {
+	if s.probe == nil {
+		return nil
+	}
+	err := s.probe.Close()
+	s.probe = nil
+	s.markBooted()
+	if err != nil {
+		return fmt.Errorf("net: release probe listener: %w", err)
+	}
 	return nil
 }
 
 // BoundAddr returns the bound address (useful when the config asked for :0).
+//
+// gnet cannot adopt a socket it did not create, so Bind's probe listener is
+// closed when Serve starts and gnet binds the same port itself. Until the engine
+// boots (OnBoot) nothing is listening on that port, which makes "dial the bound
+// address right after starting Serve" racy. This waits up to a second for the
+// engine to come up, so that pattern is reliable, and returns the address
+// anyway when the server is closed, the boot failed, or Serve was never called.
 func (s *Server) BoundAddr() string {
-	if s.ln == nil {
-		return ""
+	if s.booted != nil {
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case <-s.booted:
+		case <-s.closed:
+		case <-timer.C:
+		}
 	}
-	return s.ln.Addr().String()
+	return s.addr
 }
 
-// Serve accepts connections until ctx is cancelled, then closes the listener.
+// Serve runs the engine until ctx is cancelled or the engine stops.
 func (s *Server) Serve(ctx context.Context) error {
-	if s.ln == nil {
+	defer s.markServed()
+	if s.probe == nil {
 		if err := s.Bind(); err != nil {
 			return err
 		}
 	}
+	if s.closing.Load() {
+		// Close ran before Serve: do not start an engine nobody will stop.
+		_ = s.probeFailure()
+		return nil
+	}
+	addr := s.addr
 	if s.WriteQueue <= 0 {
 		s.WriteQueue = 64
 	}
+	ev := newEvents(s, s.booted)
+	s.evMu.Lock()
+	s.ev = ev
+	s.evMu.Unlock()
+	if s.closing.Load() {
+		// Close raced past the check above; stop before Rotate blocks.
+		ev.stop()
+		return nil
+	}
+	// Free the port for gnet, which cannot adopt an existing listener.
+	if err := s.probe.Close(); err != nil {
+		return fmt.Errorf("net: release probe listener: %w", err)
+	}
+	s.probe = nil
 
 	go func() {
-		<-ctx.Done()
-		_ = s.ln.Close()
+		select {
+		case <-ctx.Done():
+			s.Close()
+		case <-ev.stopped:
+		}
 	}()
 
-	for {
-		conn, err := s.ln.Accept()
-		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-				return nil
-			}
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				continue
-			}
-			return fmt.Errorf("net: accept: %w", err)
-		}
-		s.wg.Add(1)
-		go s.serveConn(conn)
+	err := gnet.Rotate(ev, []string{"tcp://" + gnetAddr(addr)}, s.options()...)
+	// A failed boot never signals readiness; release any BoundAddr waiter.
+	s.markBooted()
+	if ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+// options are the gnet settings a game listener needs.
+func (s *Server) options() []gnet.Option {
+	return []gnet.Option{
+		// One loop per core. A single loop would put every role's traffic on
+		// one core, and the handlers are already serialized per connection.
+		gnet.WithMulticore(true),
+		gnet.WithReuseAddr(true),
+		gnet.WithTCPNoDelay(gnet.TCPNoDelay),
+		gnet.WithLogger(gnetLogger{s.log()}),
 	}
 }
 
-// Close stops the listener and waits for every session goroutine to finish.
+// Close stops the engine and waits for it: gnet closes every connection and
+// runs its OnClose before Stop returns, so handlers finish their disconnect
+// work (the world role saves the character there). Close is sticky: a Close
+// that arrives before or during Serve prevents the engine from running at all.
 func (s *Server) Close() {
-	if s.ln != nil {
-		_ = s.ln.Close()
-	}
-	s.wg.Wait()
-}
-
-func (s *Server) serveConn(conn net.Conn) {
-	defer s.wg.Done()
-
-	sess := &Session{
-		Conn:   conn,
-		Remote: conn.RemoteAddr(),
-		Out:    make(chan []byte, s.WriteQueue),
-		done:   make(chan struct{}),
-	}
-	log := s.Log.With("server", s.Name, "remote", sess.Remote.String())
-	log.Debug("session opened")
-
-	defer func() {
-		sess.Close()
-		s.Handler.Closed(sess)
-		log.Debug("session closed")
-	}()
-
-	writeErr := make(chan error, 1)
-	go writeLoop(sess, writeErr)
-
-	if err := s.readLoop(sess, log); err != nil {
-		log.Debug("session ended", "err", err)
-	}
-	sess.Close()
-	if err := <-writeErr; err != nil {
-		log.Debug("write loop ended", "err", err)
+	s.closing.Store(true)
+	s.once.Do(func() {
+		if s.closed != nil {
+			close(s.closed)
+		}
+		s.evMu.Lock()
+		ev := s.ev
+		s.evMu.Unlock()
+		if ev != nil {
+			ev.stop()
+		}
+	})
+	// When the engine was still booting, Stop had nothing to stop: wait for
+	// Serve to unwind, which is what actually releases the port.
+	if s.serveDone != nil {
+		if s.engineBooted() {
+			return
+		}
+		select {
+		case <-s.serveDone:
+		case <-time.After(5 * time.Second):
+			s.log().Warn("engine did not stop in 5s", "server", s.Name)
+		}
 	}
 }
 
-// readLoop frames client packets and hands each to the handler. It returns nil
-// on a clean client close.
-func (s *Server) readLoop(sess *Session, log *slog.Logger) error {
-	dec := protocol.DecoderFor(s.Table)
-	buf := make([]byte, 0, 4096)
-	chunk := make([]byte, 8192)
+// engineBooted reports whether the engine got far enough to be stoppable.
+func (s *Server) engineBooted() bool {
+	s.evMu.Lock()
+	ev := s.ev
+	s.evMu.Unlock()
+	return ev != nil && ev.bootedEngine()
+}
 
+// gnetAddr turns the bound address into the string gnet binds.
+//
+// The wildcard case matters: gnet resolves an explicit "[::]" to its "tcp6"
+// socket and sets IPV6_V6ONLY on it (pkg/socket.GetTCPSockAddr), so passing the
+// resolved address would refuse every IPv4 client. The bare ":port" form
+// resolves to a nil IP and stays dual-stack, which is what
+// net.Listen("tcp", ":port") gave the roles before the gnet move.
+func gnetAddr(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	if host == "" || host == "::" || host == "0.0.0.0" {
+		return ":" + port
+	}
+	return net.JoinHostPort(host, port)
+}
+
+// markServed records that Serve has returned, releasing Close.
+func (s *Server) markServed() {
+	if s.serveDone == nil {
+		return
+	}
+	s.serveOnce.Do(func() { close(s.serveDone) })
+}
+
+// markBooted releases BoundAddr waiters once, whether the engine came up or
+// failed to.
+func (s *Server) markBooted() {
+	if s.booted == nil {
+		return
+	}
+	s.bootOnce.Do(func() { close(s.booted) })
+}
+
+func (s *Server) log() *slog.Logger {
+	if s.Log != nil {
+		return s.Log
+	}
+	return slog.Default()
+}
+
+// drain decodes every whole frame in buf and returns what is left over. It is
+// the only decode path in the package.
+func (s *Server) drain(sess *Session, buf []byte, log *slog.Logger) ([]byte, error) {
 	for {
-		if s.IdleTimeout > 0 {
-			if err := sess.Conn.SetReadDeadline(time.Now().Add(s.IdleTimeout)); err != nil {
-				return err
-			}
-		}
-		n, err := sess.Conn.Read(chunk)
-		if n > 0 {
-			buf = append(buf, chunk[:n]...)
-			var ferr error
-			buf, ferr = s.drain(sess, dec, buf, log)
-			if ferr != nil {
-				return ferr
-			}
-		}
-		if err != nil {
-			if isCleanClose(err) {
-				return nil
-			}
-			return err
-		}
-	}
-}
-
-// drain decodes every whole frame in buf and returns what is left over.
-func (s *Server) drain(sess *Session, dec protocol.Decoder, buf []byte, log *slog.Logger) ([]byte, error) {
-	for {
-		frame, rest, err := dec.ReadFrame(buf)
+		frame, rest, err := sess.dec.ReadFrame(buf)
 		if errors.Is(err, protocol.ErrShortFrame) {
 			return buf, nil
 		}
@@ -227,42 +348,18 @@ func (s *Server) drain(sess *Session, dec protocol.Decoder, buf []byte, log *slo
 	}
 }
 
-func writeLoop(sess *Session, errc chan<- error) {
-	var err error
-	defer func() {
-		// The write loop owns the connection: it closes it once the last
-		// queued packet has been flushed, so a refusal still reaches the
-		// client.
-		_ = sess.Conn.Close()
-		errc <- err
-	}()
-	for {
-		select {
-		case pkt := <-sess.Out:
-			if _, werr := sess.Conn.Write(pkt); werr != nil {
-				err = werr
-				return
-			}
-		case <-sess.done:
-			// Flush anything already queued before leaving.
-			for {
-				select {
-				case pkt := <-sess.Out:
-					if _, werr := sess.Conn.Write(pkt); werr != nil {
-						err = werr
-						return
-					}
-				default:
-					return
-				}
-			}
-		}
-	}
+// isCleanClose reports whether err is an ordinary disconnect rather than a
+// protocol violation, so the log stays quiet for clients that just leave.
+func isCleanClose(err error) bool {
+	return errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) || err.Error() == "EOF"
 }
 
-func isCleanClose(err error) bool {
-	return errors.Is(err, net.ErrClosed) ||
-		errors.Is(err, context.Canceled) ||
-		// A client that disconnects mid-read surfaces as EOF.
-		err.Error() == "EOF"
-}
+// gnetLogger routes gnet's own messages into the server log instead of letting
+// it install a second, zap-backed logger.
+type gnetLogger struct{ l *slog.Logger }
+
+func (g gnetLogger) Debugf(format string, args ...any) { g.l.Debug(fmt.Sprintf(format, args...)) }
+func (g gnetLogger) Infof(format string, args ...any)  { g.l.Info(fmt.Sprintf(format, args...)) }
+func (g gnetLogger) Warnf(format string, args ...any)  { g.l.Warn(fmt.Sprintf(format, args...)) }
+func (g gnetLogger) Errorf(format string, args ...any) { g.l.Error(fmt.Sprintf(format, args...)) }
+func (g gnetLogger) Fatalf(format string, args ...any) { g.l.Error(fmt.Sprintf(format, args...)) }

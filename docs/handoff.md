@@ -43,7 +43,7 @@ cmd/healthcheck     container/orchestrator probe
 cmd/e2e             manual login→char→map drive against a running server
 spawns/            the deployment's spawn files (M5: one new_1-1 Poring)
 internal/protocol   opcode tables, frame codec, packet bodies  (pure, no I/O)
-internal/net        TCP listeners, per-role framing, write queue
+internal/net        gnet v2 event loops, per-role framing, session write queue
 internal/auth       login role
 internal/char       char role
 internal/world      map role: enter, status burst, shard (entities, AOI, tick, spawns, drops)
@@ -336,6 +336,42 @@ channel variant) fields.
   `ZC_NOTIFY_PLAYERMOVE` (0x0087); the area gets `ZC_NOTIFY_MOVEENTRY11`
   (0x09FD).
 
+### Network (gnet v2)
+
+- **`internal/net` runs one gnet engine per role listener**, gnet v2.10.0,
+  `Multicore: true` (one event loop per core, gnet's default). A connection is
+  pinned to one loop for its lifetime and its `OnTraffic` callbacks never run
+  concurrently for the same session, which is the guarantee the stdlib
+  goroutine-per-connection server gave the roles; different connections run on
+  different loops concurrently, exactly as before. `Session.Send` is the only
+  cross-goroutine entry (the world shard answers from its own loop): it appends
+  to the session's bounded `Out` channel and calls `Conn.Wake`, so the write
+  still happens on the owning loop and per-connection byte order is preserved.
+  `TestServerManyConnectionsInterleave` drives 16 clients × 40 frames under
+  `-race` and asserts every reply carries its own client id and sequence.
+- **A blocked handler now blocks its whole event loop**, not just one
+  connection. Under the stdlib server a blocked `Handle` stalled one goroutine
+  and one client; under gnet it stalls every connection assigned to that loop.
+  The roles were already written to do bounded work per frame (the world role
+  marshals to the shard with `Call`/`Post` instead of doing the work inline),
+  so this is a constraint to keep, not a bug.
+- **`Bind` probes the address, `Serve` hands it to gnet.** gnet's `Run`/`Rotate`
+  build their own socket from an address string — there is no
+  `net.Listener` option — so `Bind` listens and closes only to surface a bind
+  error early and to learn the port for `:0`. `Serve` closes that probe and
+  gives gnet `tcp://<addr>`. `BoundAddr` therefore waits up to 1 s for OnBoot
+  before returning, because between the two the port is momentarily unbound;
+  measured wait is ~1 ms. A server closed before or during `Serve` never starts
+  an engine (Close is sticky), and `Close` waits for `Serve` to unwind so the
+  port is free when it returns.
+- **gnet has no per-connection read deadline** (`Conn.SetReadDeadline` returns
+  `ErrUnsupportedOp`), so `IdleTimeout` is enforced by a reaper goroutine that
+  closes sessions whose last-traffic stamp is older than the timeout.
+- **Shutdown**: `Engine.Stop` closes every connection and runs its `OnClose`
+  before returning, so `Handler.Closed` (the world role's character save) still
+  runs on disconnect, and `Serve` returns nil once the context is cancelled.
+  `cmd/goathena` is unchanged: it still calls `Bind`, `Serve(ctx)`, `Close`.
+
 ### World (M5)
 
 - **A refused `CZ_ENTER` is 0x006A, not `ZC_REFUSE_ENTER` 0x0074.**
@@ -439,9 +475,12 @@ remembering.
 **1. Queued packets were dropped on close.** `internal/net`'s `Session.Close`
 closed the connection while the write loop still owned it, so a refusal never
 reached the client — the connection died with the packet still in the queue.
-The write loop now owns the connection and closes it after the last flush
-(`internal/net/server.go`). The net package's own tests did not catch this;
-the char end-to-end did.
+Under the stdlib server the write loop owned the connection and closed it after
+the last flush; under gnet the same guarantee comes from the engine, which
+flushes a connection's outbound buffer before it closes the socket
+(`eventloop.close` in gnet), and from `OnTraffic` flushing the session queue
+before it answers `gnet.Close`. The net package's own tests did not catch the
+original bug; the char end-to-end did.
 
 **2. The e2e tool wrote a length prefix on a fixed-size packet.** `CA_LOGIN`
 is 55 bytes with no length field; adding one made the server close the

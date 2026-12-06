@@ -6,19 +6,25 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/bouroo/goAthena/internal/persistence"
 )
 
-// fakeAccounts is an in-memory account table.
+// fakeAccounts is an in-memory account table. The mutex matters: the login
+// handler runs on a gnet event loop, so TouchLogin writes while the test
+// goroutine reads.
 type fakeAccounts struct {
+	mu       sync.Mutex
 	byUserID map[string]persistence.Account
 	touched  []uint32
 }
 
 func (f *fakeAccounts) ByUserID(_ context.Context, userID string) (persistence.Account, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	acc, ok := f.byUserID[userID]
 	if !ok {
 		return persistence.Account{}, fmt.Errorf("%w: account %q", persistence.ErrNotFound, userID)
@@ -27,8 +33,17 @@ func (f *fakeAccounts) ByUserID(_ context.Context, userID string) (persistence.A
 }
 
 func (f *fakeAccounts) TouchLogin(_ context.Context, accountID uint32, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.touched = append(f.touched, accountID)
 	return nil
+}
+
+// touchCount is a locked read of the TouchLogin calls.
+func (f *fakeAccounts) touchCount() []uint32 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]uint32(nil), f.touched...)
 }
 
 func md5Of(s string) string {

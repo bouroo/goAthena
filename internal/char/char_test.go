@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,10 +19,28 @@ import (
 	"github.com/bouroo/goAthena/internal/zone"
 )
 
-// fakeCharacters is an in-memory character table.
+// fakeCharacters is an in-memory character table. The mutex is not optional:
+// gnet serves each connection on an event-loop goroutine, so the handler writes
+// this map while the test goroutine reads it.
 type fakeCharacters struct {
+	mu     sync.Mutex
 	chars  map[uint32]persistence.Character
 	nextID uint32
+}
+
+// put seeds a character before Serve starts.
+func (f *fakeCharacters) put(ch persistence.Character) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.chars[ch.CharID] = ch
+}
+
+// has reports whether a character id is stored.
+func (f *fakeCharacters) has(charID uint32) (persistence.Character, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.chars[charID]
+	return c, ok
 }
 
 func newFakeCharacters() *fakeCharacters {
@@ -29,6 +48,8 @@ func newFakeCharacters() *fakeCharacters {
 }
 
 func (f *fakeCharacters) ListByAccount(_ context.Context, accountID uint32) ([]persistence.Character, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	var out []persistence.Character
 	for _, c := range f.chars {
 		if c.AccountID == accountID && c.DeleteDate == 0 {
@@ -39,6 +60,8 @@ func (f *fakeCharacters) ListByAccount(_ context.Context, accountID uint32) ([]p
 }
 
 func (f *fakeCharacters) ByID(_ context.Context, charID uint32) (persistence.Character, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	c, ok := f.chars[charID]
 	if !ok {
 		return persistence.Character{}, fmt.Errorf("%w: character %d", persistence.ErrNotFound, charID)
@@ -47,6 +70,8 @@ func (f *fakeCharacters) ByID(_ context.Context, charID uint32) (persistence.Cha
 }
 
 func (f *fakeCharacters) BySlot(_ context.Context, accountID uint32, slot uint8) (persistence.Character, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, c := range f.chars {
 		if c.AccountID == accountID && c.Slot == slot && c.DeleteDate == 0 {
 			return c, nil
@@ -56,6 +81,8 @@ func (f *fakeCharacters) BySlot(_ context.Context, accountID uint32, slot uint8)
 }
 
 func (f *fakeCharacters) NameTaken(_ context.Context, name string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, c := range f.chars {
 		if c.Name == name {
 			return true, nil
@@ -65,6 +92,8 @@ func (f *fakeCharacters) NameTaken(_ context.Context, name string) (bool, error)
 }
 
 func (f *fakeCharacters) Create(_ context.Context, ch persistence.Character) (uint32, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.nextID++
 	ch.CharID = f.nextID
 	f.chars[ch.CharID] = ch
@@ -72,6 +101,8 @@ func (f *fakeCharacters) Create(_ context.Context, ch persistence.Character) (ui
 }
 
 func (f *fakeCharacters) MarkDeleted(_ context.Context, charID uint32, when uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	c, ok := f.chars[charID]
 	if !ok {
 		return fmt.Errorf("%w: character %d", persistence.ErrNotFound, charID)
@@ -101,15 +132,23 @@ const (
 // character.
 func newServer(t *testing.T) (*gonet.Server, *fakeCharacters) {
 	t.Helper()
+	return newServerWithDelete(t, deleteByBirthdate)
+}
+
+// newServerWithDelete is newServer with the char_del_option the server reads
+// per delete request. The mode is fixed before Serve starts: the handler is
+// then only read from the event loop, never written after boot.
+func newServerWithDelete(t *testing.T, mode uint8) (*gonet.Server, *fakeCharacters) {
+	t.Helper()
 
 	chrs := newFakeCharacters()
-	chrs.chars[150000] = persistence.Character{
+	chrs.put(persistence.Character{
 		CharID: 150000, AccountID: testAccountID, Slot: 0, Name: "Hero",
 		Class: 0, BaseLevel: 1, JobLevel: 1, Str: 1, Agi: 1, Vit: 1, Int: 1, Dex: 1, Luk: 1,
 		HP: 40, MaxHP: 40, SP: 11, MaxSP: 11, Hair: 1, HairColor: 0,
 		LastMap: "new_1-1", LastX: 53, LastY: 111,
 		SaveMap: "prontera", SaveX: 156, SaveY: 191, Sex: "M",
-	}
+	})
 
 	store := session.NewMemory()
 	if err := store.Put(context.Background(), session.Session{
@@ -134,7 +173,8 @@ func newServer(t *testing.T) (*gonet.Server, *fakeCharacters) {
 		Zones: zone.New(map[string]zone.Endpoint{
 			"new_1-1": {IP: "10.0.0.7", Port: 5121},
 		}, zone.Endpoint{IP: "127.0.0.1", Port: 5121}),
-		Log: slog.New(slog.DiscardHandler),
+		Log:          slog.New(slog.DiscardHandler),
+		DeleteOption: mode,
 	}
 
 	gs := &gonet.Server{
@@ -389,8 +429,8 @@ func TestCharMakeCreatesCharacter(t *testing.T) {
 	if got := resp[138]; got != 1 {
 		t.Fatalf("slot = %d, want 1", got)
 	}
-	if _, ok := chrs.chars[150001]; !ok {
-		t.Fatalf("the character was not stored: %+v", chrs.chars)
+	if _, ok := chrs.has(150001); !ok {
+		t.Fatal("the character was not stored")
 	}
 }
 
@@ -467,8 +507,7 @@ func TestCharDeleteAcceptsBirthdate(t *testing.T) {
 
 // The e-mail mode is selected by the server's char_del_option.
 func TestCharDeleteAcceptsAccountEmailInEmailMode(t *testing.T) {
-	gs, _ := newServer(t)
-	gs.Handler.(*Server).DeleteOption = deleteByEmail
+	gs, _ := newServerWithDelete(t, deleteByEmail)
 	conn := dial(t, gs)
 
 	connectAndDrain(t, conn)

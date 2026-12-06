@@ -168,8 +168,8 @@ func TestLoginAcceptsAndMintsSession(t *testing.T) {
 	if record.Sex != 1 {
 		t.Fatalf("session sex = %d, want 1", record.Sex)
 	}
-	if len(accs.touched) != 1 || accs.touched[0] != 2000001 {
-		t.Fatalf("TouchLogin calls = %v", accs.touched)
+	if touched := accs.touchCount(); len(touched) != 1 || touched[0] != 2000001 {
+		t.Fatalf("TouchLogin calls = %v", touched)
 	}
 }
 

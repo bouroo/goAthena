@@ -26,17 +26,18 @@ func main() {
 	charAddr := flag.String("char", "127.0.0.1:6121", "char server address")
 	mapAddr := flag.String("map", "127.0.0.1:5121", "map server address (empty skips the map leg)")
 	user := flag.String("user", "e2e", "account name")
+	charName := flag.String("name", "E2EHero", "character to create when the account has none")
 	pass := flag.String("pass", "secret", "account password")
 	flag.Parse()
 
-	if err := run(*loginAddr, *charAddr, *mapAddr, *user, *pass); err != nil {
+	if err := run(*loginAddr, *charAddr, *mapAddr, *user, *pass, *charName); err != nil {
 		fmt.Fprintln(os.Stderr, "e2e:", err)
 		os.Exit(1)
 	}
 }
 
 //nolint:gocyclo // a linear script: each step is one protocol exchange
-func run(loginAddr, charAddr, mapAddr, user, pass string) error {
+func run(loginAddr, charAddr, mapAddr, user, pass, charName string) error {
 	login, err := net.Dial("tcp", loginAddr)
 	if err != nil {
 		return fmt.Errorf("dial login: %w", err)
@@ -144,7 +145,7 @@ func run(loginAddr, charAddr, mapAddr, user, pass string) error {
 				name string
 			}
 			if len(list) == 0 {
-				created, err := createCharacter(charConn)
+				created, err := createCharacter(charConn, charName)
 				if err != nil {
 					return err
 				}
@@ -163,7 +164,7 @@ func run(loginAddr, charAddr, mapAddr, user, pass string) error {
 
 // createCharacter makes the first character on an empty account, the way the
 // char role expects it: name, slot, hair colour, hair style, job and sex.
-func createCharacter(conn net.Conn) (struct {
+func createCharacter(conn net.Conn, name string) (struct {
 	id   uint32
 	slot uint8
 	name string
@@ -174,7 +175,6 @@ func createCharacter(conn net.Conn) (struct {
 		slot uint8
 		name string
 	}{}
-	const name = "E2EHero"
 	body := make([]byte, 34)
 	copy(body[0:], name)
 	body[24] = 0 // slot
@@ -357,12 +357,24 @@ func walkOne(conn net.Conn, x, y uint16) error {
 	if err := writeFrame(conn, 0x0881, walk); err != nil {
 		return fmt.Errorf("map walk: %w", err)
 	}
-	opcode, body, err := readMapPacket(conn)
-	if err != nil {
-		return fmt.Errorf("map walk reply: %w", err)
-	}
-	if opcode != 0x0087 {
-		return fmt.Errorf("map walk reply opcode = 0x%04X, want 0x0087 (a blocked cell answers nothing)", opcode)
+	// Skip the area burst: with a second client connected the shard also sends
+	// that client's unit entries and moves before the walk reply.
+	var (
+		opcode uint16
+		body   []byte
+		err    error
+	)
+	for {
+		opcode, body, err = readMapPacket(conn)
+		if err != nil {
+			return fmt.Errorf("map walk reply: %w", err)
+		}
+		if opcode == 0x0087 {
+			break
+		}
+		if len(body) < 9 {
+			return fmt.Errorf("map walk reply: opcode 0x%04X while waiting for 0x0087", opcode)
+		}
 	}
 	fx := uint16(body[4])<<2 | uint16(body[5])>>6
 	fy := uint16(body[5]&0x3f)<<4 | uint16(body[6])>>4
@@ -489,6 +501,11 @@ func readMapPacket(conn net.Conn) (uint16, []byte, error) {
 	fixed := map[uint16]int{
 		0x02EB: 11, 0x0087: 10, 0x00B0: 6, 0x00B1: 6, 0x0ACB: 10, 0x007F: 6,
 		0x009C: 7, 0x08C8: 32, 0x006A: 21, 0x0141: 12,
+		// ZC_NOTIFY_MOVEENTRY11: another player walking through the area.
+		0x09FD: 112,
+		// ZC_ITEM_ENTRY and ZC_ITEM_DISAPPEAR, so a third client's drop does
+		// not abort this one.
+		0x009D: 17, 0x00A1: 4,
 	}
 	if n, ok := fixed[opcode]; ok {
 		body := make([]byte, n)
