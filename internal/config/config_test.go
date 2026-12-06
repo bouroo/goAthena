@@ -138,6 +138,55 @@ func TestValidateRejectsBadZoneAndServers(t *testing.T) {
 	}
 }
 
+func TestValidateMapSection(t *testing.T) {
+	cfg := Default()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("an empty map section must be valid: %v", err)
+	}
+
+	cfg.Map.Maps = []string{"prontera", ""}
+	cfg.Map.SpawnX = 156
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate: want errors, got nil")
+	}
+	for _, want := range []string{"map.maps[1]", "map.spawn_x and map.spawn_y"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("Validate error = %q, want mention of %q", err, want)
+		}
+	}
+
+	cfg.Map.SpawnY = 191
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "map.maps[1]") {
+		t.Fatalf("Validate error = %q, want only the empty map name", err)
+	}
+}
+
+func TestLoadReadsTheMapSection(t *testing.T) {
+	clearEnv(t)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	body := "role: map\nmap:\n  maps: [prontera, izlude]\n  map_cache: /data/map_cache.dat\n  spawn_map: prontera\n  spawn_x: 156\n  spawn_y: 191\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Map.Maps) != 2 || cfg.Map.Maps[0] != "prontera" || cfg.Map.Maps[1] != "izlude" {
+		t.Fatalf("map.maps = %v", cfg.Map.Maps)
+	}
+	if cfg.Map.Cache != "/data/map_cache.dat" || cfg.Map.SpawnMap != "prontera" {
+		t.Fatalf("map = %+v", cfg.Map)
+	}
+	if cfg.Map.SpawnX != 156 || cfg.Map.SpawnY != 191 {
+		t.Fatalf("spawn = %d,%d", cfg.Map.SpawnX, cfg.Map.SpawnY)
+	}
+	if cfg.Role != RoleMap {
+		t.Fatalf("role = %q", cfg.Role)
+	}
+}
+
 // clearEnv drops every GOATHENA_* variable the config reads so tests are not
 // steered by the developer's shell.
 func clearEnv(t *testing.T) {
@@ -146,6 +195,7 @@ func clearEnv(t *testing.T) {
 		"ROLE", "LOG_LEVEL", "LOG_FORMAT", "HTTP_ADDR",
 		"TELEMETRY_SERVICE_NAME", "TELEMETRY_OTLP_ENDPOINT", "TELEMETRY_INSECURE",
 		"DATABASE_DSN", "LISTEN_LOGIN", "LISTEN_CHAR", "LISTEN_MAP",
+		"MAP_CACHE", "MAP_SPAWN_MAP",
 		"VALKEY_ADDR", "VALKEY_PASSWORD",
 		"AUTH_MD5_PASSWORDS", "AUTH_IP_BAN", "AUTH_SESSION_TTL",
 	} {

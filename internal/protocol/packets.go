@@ -521,11 +521,12 @@ func DecodeCZActionRequest(body []byte) (CZActionRequest, error) {
 	return CZActionRequest{TargetID: binary.LittleEndian.Uint32(body[0:]), Action: body[4]}, nil
 }
 
-// ZCAcceptEnter places the client on the map.
+// ZCAcceptEnter places the client on the map. X, Y and Dir ride the 3-byte
+// PosDir field, packed by WBUFPOS in clif_authok.
 type ZCAcceptEnter struct {
 	StartTime uint32
-	X         uint8
-	Y         uint8
+	X         uint16
+	Y         uint16
 	Dir       uint8
 	Font      uint16
 }
@@ -535,11 +536,9 @@ func (p ZCAcceptEnter) Encode() ([]byte, error) {
 	out := make([]byte, 13)
 	putLE16(out, HeaderZCAcceptEnter)
 	binary.LittleEndian.PutUint32(out[2:], p.StartTime)
-	out[6] = p.X
-	out[7] = p.Y
-	out[8] = p.Dir
-	out[9] = 16 // xSize: the client's default grid
-	out[10] = 16
+	PackPosDir(out[6:9], p.X, p.Y, p.Dir)
+	out[9] = 5 // xSize: the fork writes 5 and the client ignores it
+	out[10] = 5
 	binary.LittleEndian.PutUint16(out[11:], p.Font)
 	return out, nil
 }
@@ -598,6 +597,217 @@ func (p ZCNotifyVanish) Encode() ([]byte, error) {
 	binary.LittleEndian.PutUint32(out[2:], p.ID)
 	out[6] = p.Type
 	return out, nil
+}
+
+// PackPosDir writes the 3-byte PosDir field: 10-bit x, 10-bit y, 4-bit dir.
+// It is WBUFPOS from src/map/clif.cpp:175, bit for bit.
+//
+//nolint:gosec // G115: every conversion drops the bits the field does not carry
+func PackPosDir(dst []byte, x, y uint16, dir uint8) {
+	dst[0] = byte(x >> 2)
+	dst[1] = byte(x<<6) | byte((y>>4)&0x3f)
+	dst[2] = byte(y<<4) | dir&0x0f
+}
+
+// UnpackPosDir is the inverse of PackPosDir (RBUFPOS in clif.cpp).
+func UnpackPosDir(src []byte) (x, y uint16, dir uint8) {
+	x = uint16(src[0])<<2 | uint16(src[1])>>6
+	y = uint16(src[1]&0x3f)<<4 | uint16(src[2])>>4
+	return x, y, src[2] & 0x0f
+}
+
+// PackMoveData writes the 6-byte moveData field of ZC_NOTIFY_PLAYERMOVE: the
+// walker's cell, the destination cell, and the per-axis step nibbles. It is
+// WBUFPOS2 from src/map/clif.cpp:182, bit for bit.
+//
+//nolint:gosec // G115: every conversion drops the bits the field does not carry
+func PackMoveData(dst []byte, x0, y0, x1, y1 uint16, sx0, sy0 uint8) {
+	dst[0] = byte(x0 >> 2)
+	dst[1] = byte(x0<<6) | byte((y0>>4)&0x3f)
+	dst[2] = byte(y0<<4) | byte((x1>>6)&0x0f)
+	dst[3] = byte(x1<<2) | byte((y1>>8)&0x03)
+	dst[4] = byte(y1)
+	dst[5] = sx0<<4 | sy0&0x0f
+}
+
+// UnpackMoveData is the inverse of PackMoveData: the source cell, the
+// destination cell and the two step nibbles.
+func UnpackMoveData(src []byte) (x0, y0, x1, y1 uint16, sx0, sy0 uint8) {
+	x0 = uint16(src[0])<<2 | uint16(src[1])>>6
+	y0 = uint16(src[1]&0x3f)<<4 | uint16(src[2])>>4
+	x1 = uint16(src[2]&0x0f)<<6 | uint16(src[3])>>2
+	y1 = uint16(src[3]&0x03)<<8 | uint16(src[4])
+	return x0, y0, x1, y1, src[5] >> 4, src[5] & 0x0f
+}
+
+// ZCParChange updates one 32-bit status value.
+type ZCParChange struct {
+	Var   uint16
+	Value int32
+}
+
+// Encode writes the packet including its 2-byte opcode.
+func (p ZCParChange) Encode() ([]byte, error) {
+	out := make([]byte, 8)
+	putLE16(out, HeaderZCParChange)
+	binary.LittleEndian.PutUint16(out[2:], p.Var)
+	binary.LittleEndian.PutUint32(out[4:], uint32(p.Value)) //nolint:gosec // two's complement by design
+	return out, nil
+}
+
+// ZCLongParChange updates one 32-bit status value that ZC_PAR_CHANGE cannot
+// carry: clif_updatestatus sends Zeny with it.
+type ZCLongParChange struct {
+	Var   uint16
+	Value int32
+}
+
+// Encode writes the packet including its 2-byte opcode.
+func (p ZCLongParChange) Encode() ([]byte, error) {
+	out := make([]byte, 8)
+	putLE16(out, HeaderZCLongParChange)
+	binary.LittleEndian.PutUint16(out[2:], p.Var)
+	binary.LittleEndian.PutUint32(out[4:], uint32(p.Value)) //nolint:gosec // two's complement by design
+	return out, nil
+}
+
+// ZCNotifyTime carries the server tick the client asked for.
+type ZCNotifyTime struct{ Time uint32 }
+
+// Encode writes the packet including its 2-byte opcode.
+func (p ZCNotifyTime) Encode() ([]byte, error) {
+	out := make([]byte, 6)
+	putLE16(out, HeaderZCNotifyTime)
+	binary.LittleEndian.PutUint32(out[2:], p.Time)
+	return out, nil
+}
+
+// The ZC_NOTIFY_ACT type values clif_sitting and clif_standing use.
+const (
+	ActSitDown uint8 = 2
+	ActStandUp uint8 = 3
+)
+
+// ZCNotifyAct is the 34-byte PACKET_ZC_NOTIFY_ACT. The sit/stand notification
+// fills only SrcID and Type; every other field stays zero.
+type ZCNotifyAct struct {
+	SrcID      uint32
+	TargetID   uint32
+	ServerTick int32
+	SrcSpeed   int32
+	DmgSpeed   int32
+	Damage     int32
+	IsSPDamage int8
+	Div        uint16
+	Type       uint8
+	Damage2    int32
+}
+
+// Encode writes the packet including its 2-byte opcode.
+func (p ZCNotifyAct) Encode() ([]byte, error) {
+	out := make([]byte, 34)
+	putLE16(out, HeaderZCNotifyAct)
+	binary.LittleEndian.PutUint32(out[2:], p.SrcID)
+	binary.LittleEndian.PutUint32(out[6:], p.TargetID)
+	binary.LittleEndian.PutUint32(out[10:], uint32(p.ServerTick)) //nolint:gosec // two's complement by design
+	binary.LittleEndian.PutUint32(out[14:], uint32(p.SrcSpeed))   //nolint:gosec // same
+	binary.LittleEndian.PutUint32(out[18:], uint32(p.DmgSpeed))   //nolint:gosec // same
+	binary.LittleEndian.PutUint32(out[22:], uint32(p.Damage))     //nolint:gosec // same
+	out[26] = byte(p.IsSPDamage)                                  //nolint:gosec // one byte on the wire
+	binary.LittleEndian.PutUint16(out[27:], p.Div)
+	out[29] = p.Type
+	binary.LittleEndian.PutUint32(out[30:], uint32(p.Damage2)) //nolint:gosec // same
+	return out, nil
+}
+
+// ZCStandEntry is ZC_NOTIFY_STANDENTRY11 (packet_idle_unit). Offsets below are
+// from the packed struct at PACKETVER 20250604: AID@5 GID@9 speed@13
+// bodyState@15 healthState@17 effectState@19 job@23 head@25 weapon@27 shield@31
+// accessory@35 accessory2@37 accessory3@39 headpalette@41 bodypalette@43
+// headDir@45 robe@47 GUID@49 GEmblemVer@53 honor@55 virtue@57 isPKModeON@61
+// sex@62 PosDir@63 xSize@66 ySize@67 state@68 clevel@69 font@71 maxHP@73 HP@77
+// isBoss@81 body@82 name@84, sizeof 108.
+type ZCStandEntry struct {
+	ID          uint32 // AID, the entity id
+	GID         uint32 // char id for a player
+	Speed       uint16
+	BodyState   uint16
+	HealthState uint16
+	EffectState int32
+	Job         uint16
+	Head        uint16
+	Weapon      uint32
+	Shield      uint32
+	Accessory   uint16
+	Accessory2  uint16
+	Accessory3  uint16
+	HeadPalette uint16
+	BodyPalette uint16
+	HeadDir     uint16
+	Robe        uint16
+	GuildID     uint32
+	GEmblemVer  uint16
+	Honor       uint16
+	Virtue      int32
+	IsPKModeOn  uint8
+	Sex         uint8
+	X           uint16
+	Y           uint16
+	Dir         uint8
+	XSize       uint8
+	YSize       uint8
+	State       uint8
+	Level       uint16
+	Font        uint16
+	MaxHP       int32
+	HP          int32
+	IsBoss      uint8
+	Body        uint16
+	Name        string
+}
+
+// StandEntrySize is sizeof(packet_idle_unit) at PACKETVER 20250604.
+const StandEntrySize = 108
+
+// Encode writes the packet including its 2-byte opcode and the length prefix.
+func (p ZCStandEntry) Encode() ([]byte, error) {
+	body := make([]byte, StandEntrySize-4)
+	body[0] = 0 // objecttype: PC_TYPE
+	binary.LittleEndian.PutUint32(body[1:], p.ID)
+	binary.LittleEndian.PutUint32(body[5:], p.GID)
+	binary.LittleEndian.PutUint16(body[9:], p.Speed)
+	binary.LittleEndian.PutUint16(body[11:], p.BodyState)
+	binary.LittleEndian.PutUint16(body[13:], p.HealthState)
+	binary.LittleEndian.PutUint32(body[15:], uint32(p.EffectState)) //nolint:gosec // two's complement by design
+	binary.LittleEndian.PutUint16(body[19:], p.Job)
+	binary.LittleEndian.PutUint16(body[21:], p.Head)
+	binary.LittleEndian.PutUint32(body[23:], p.Weapon)
+	binary.LittleEndian.PutUint32(body[27:], p.Shield)
+	binary.LittleEndian.PutUint16(body[31:], p.Accessory)
+	binary.LittleEndian.PutUint16(body[33:], p.Accessory2)
+	binary.LittleEndian.PutUint16(body[35:], p.Accessory3)
+	binary.LittleEndian.PutUint16(body[37:], p.HeadPalette)
+	binary.LittleEndian.PutUint16(body[39:], p.BodyPalette)
+	binary.LittleEndian.PutUint16(body[41:], p.HeadDir)
+	binary.LittleEndian.PutUint16(body[43:], p.Robe)
+	binary.LittleEndian.PutUint32(body[45:], p.GuildID)
+	binary.LittleEndian.PutUint16(body[49:], p.GEmblemVer)
+	binary.LittleEndian.PutUint16(body[51:], p.Honor)
+	binary.LittleEndian.PutUint32(body[53:], uint32(p.Virtue)) //nolint:gosec // two's complement by design
+	body[57] = p.IsPKModeOn
+	body[58] = p.Sex
+	PackPosDir(body[59:62], p.X, p.Y, p.Dir)
+	body[62] = p.XSize
+	body[63] = p.YSize
+	body[64] = p.State
+	binary.LittleEndian.PutUint16(body[65:], p.Level)
+	binary.LittleEndian.PutUint16(body[67:], p.Font)
+	binary.LittleEndian.PutUint32(body[69:], uint32(p.MaxHP)) //nolint:gosec // two's complement by design
+	binary.LittleEndian.PutUint32(body[73:], uint32(p.HP))    //nolint:gosec // same
+	body[77] = p.IsBoss
+	binary.LittleEndian.PutUint16(body[78:], p.Body)
+	putCString(body[80:80+NameLength], p.Name)
+	return EncodeFrame(HeaderZCNotifyStandEntry, body)
 }
 
 // HCACceptEnter2 tells the client how the character slots are laid out. It

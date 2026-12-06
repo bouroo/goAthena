@@ -83,4 +83,17 @@ const (
 	HeaderZCNotifyVanish  uint16 = 0x0080
 	HeaderZCNpcAckMapMove uint16 = 0x0091
 	HeaderSCNotifyBan     uint16 = 0x0081
+	// HeaderZCNotifyTime answers CZ_TICK_SEND (clif_notify_time).
+	HeaderZCNotifyTime uint16 = 0x007F
+	// HeaderZCParChange is the 32-bit status update (clif_par_change).
+	HeaderZCParChange uint16 = 0x00B0
+	// HeaderZCLongParChange carries Zeny, which does not fit a
+	// ZC_PAR_CHANGE count (clif_updatestatus, case SP_ZENY).
+	HeaderZCLongParChange uint16 = 0x00B1
+	// HeaderZCNotifyStandEntry is ZC_NOTIFY_STANDENTRY11 (packet_idle_unit),
+	// a variable-length packet.
+	HeaderZCNotifyStandEntry uint16 = 0x09FF
+	// HeaderZCNotifyAct carries the sit/stand notification (clif_sitting and
+	// clif_standing use it with type 2 and 3).
+	HeaderZCNotifyAct uint16 = 0x08C8
 )

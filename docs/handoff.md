@@ -21,7 +21,7 @@
 | **M2** | Persistence + game data: legacy schema, repositories, YAML loaders, map-cache reader | ✅ | `internal/persistence`, `internal/data`, `internal/mapcache` |
 | **M3** | Login role: `:6900`, `CA_LOGIN` → `AC_ACCEPT_LOGIN`, session mint, IP ban | ✅ | `internal/auth`; `internal/auth/login_test.go` |
 | **M3b** | Char role: `:6121`, char list, create/delete, select → map address | ✅ | `internal/char`; `internal/char/char_test.go` |
-| **M4** | Map role core: `:5121`, `CZ_ENTER` → `ZC_ACCEPT_ENTER`, init burst, movement | 📋 | not started |
+| **M4** | Map role core: `:5121`, `CZ_ENTER` → `ZC_ACCEPT_ENTER`, init burst, movement | ✅ | `internal/world`; `go test ./internal/world`; `go run ./cmd/e2e -map 127.0.0.1:5121 …` enters the character's stored map, sends the status burst and the stand entry, and walks |
 | **M5** | World: entities, AOI, 50 Hz tick, spawns, drops, pickup | 📋 | not started |
 | **M6** | Combat: pre-renewal melee, damage, death/respawn, exp | 📋 | not started |
 | **M7** | Inventory + equipment: containers, itemdb effects, zeny | 📋 | not started |
@@ -45,6 +45,7 @@ internal/protocol   opcode tables, frame codec, packet bodies  (pure, no I/O)
 internal/net        TCP listeners, per-role framing, write queue
 internal/auth       login role
 internal/char       char role
+internal/world      map role: enter, status burst, movement, sit/stand
 internal/session    login↔char handoff (memory or Valkey)
 internal/zone       map name → map-server endpoint
 internal/persistence  legacy schema, migrator, repositories
@@ -88,11 +89,15 @@ docker compose exec -T mariadb mariadb -ugoathena -pgoathena ragnarok \
   -e "INSERT INTO login (userid, user_pass, sex, email, character_slots)
       VALUES ('e2e','secret','M','e2e@example.com',15);"
 
-go run ./cmd/e2e -addr 127.0.0.1:6900 -char 127.0.0.1:6121 -user e2e -pass secret
+go run ./cmd/e2e -addr 127.0.0.1:6900 -char 127.0.0.1:6121 -map 127.0.0.1:5121 \
+  -user e2e -pass secret
 ```
 
 Expected output: a salt, `accepted: account … login ids …/… sex 1`, the slot
-layout, and the character count.
+layout, the character list (the tool creates `E2EHero` on an empty account),
+`map handoff: new_1-1.gat …`, `map enter: E2EHero at 53,111 dir 0`, the status
+burst count, the stand entry, and `walk: 53,111 -> 54,111`. Pass `-map ""` to
+stop after the character list.
 
 Service-backed tests need live dependencies:
 
@@ -230,6 +235,52 @@ channel variant) fields.
   (`src/char/char.cpp:1518` inserts them into `inventory`); the default for
   the first job is item `1201`, the Knife (`src/char/char.cpp:2795`).
 
+### Map behaviour (M4)
+
+- **`ZC_ACCEPT_ENTER` packs `posDir` with `WBUFPOS`** (`src/map/clif.cpp:175`),
+  not with raw x/y bytes: `x>>2`, `(x<<6)|((y>>4)&0x3f)`, `(y<<4)|dir`. The
+  pre-M4 encoder wrote raw bytes, which a real client reads as a different
+  cell; `internal/protocol.PackPosDir` is now the only writer and
+  `TestPackingMatchesClifMacros` pins the bit patterns the C macros produce.
+- **`ZC_NOTIFY_PLAYERMOVE` uses `WBUFPOS2`** (`src/map/clif.cpp:182`): source
+  cell, destination cell, then two step nibbles. `clif_walkok` always passes
+  8/8.
+- **The stand entry is `ZC_NOTIFY_STANDENTRY11` (0x09FF)**, `packet_idle_unit`
+  at this PACKETVER: `sizeof` 108, `AID@5 GID@9 speed@13 … state@68 clevel@69
+  font@71 maxHP@73 HP@77 isBoss@81 body@82 name@84`. `objecttype` is 0
+  (`PC_TYPE`). `maxHP` and `HP` are `-1`: `clif_set_unit_idle` fills real
+  vitals only for a mob with the HP-bar config on, and `isBoss` is 0
+  (`BOSSTYPE_NONE`).
+- **Sit/stand is `ZC_NOTIFY_ACT` (0x08C8, 34 bytes) with `type` 2 and 3**
+  (`clif_sitting`/`clif_standing`). `div` stays 0; the field layout is
+  `srcID@2 targetID@6 serverTick@10 srcSpeed@14 dmgSpeed@18 damage@22
+  isSPDamage@26 div@27 type@29 damage2@30`. The fork echoes the state even
+  when the client is already in it.
+- **Zeny rides `ZC_LONGPAR_CHANGE` (0x00B1)**, not `ZC_PAR_CHANGE`:
+  `clif_updatestatus` routes `SP_ZENY` there. `ZC_PAR_CHANGE` (0x00B0) is 8
+  bytes: opcode, `varID` u16, `count` i32.
+- **The character appears on `CZ_NOTIFY_ACTORINIT` (0x007D), not on
+  `ZC_ACCEPT_ENTER`.** The fork's dispatcher drops every client packet except
+  `0x007D` until the character is on the map (`src/map/clif.cpp:25885`), and
+  `clif_parse_LoadEndAck` is where `clif_spawn` runs. The map role sends
+  `ZC_ACCEPT_ENTER` and the status burst on `CZ_ENTER`, then
+  `ZC_NOTIFY_STANDENTRY11` on `CZ_LOAD_END_ACK`; no reply is needed to
+  `0x007D` itself, and any other packet in between is dropped.
+- **`ZC_NOTIFY_TIME` (0x007F)** answers `CZ_TICK_SEND` with the server tick.
+- **Walk validation is cell-based in M4.** rAthena runs `unit_walktoxy` with a
+  path search and a speed check; v1 checks the destination cell against
+  `map_cache.dat` and drops a blocked request, which is what a client can
+  observe until M5 adds the tick.
+- **The map role arrives at the character through the database**, where
+  rAthena asks the char server over the inter-server socket. `CZ_ENTER` gives
+  account id, char id, `login_id1` and sex; the role checks a live session in
+  `internal/session` for `login_id1` and requires the character row's
+  `account_id` to match, then saves the position and clears `online` on
+  disconnect.
+- **`Characters.Create` had one value too many** for its 31-column list, so
+  every character creation failed with `Error 1136`. Found by the M4 e2e; the
+  repository tests skipped because they need a live DSN.
+
 ### Data
 
 - **`db/pre-re/` is authoritative.** Thai Classic is non-renewal, so the
@@ -273,8 +324,7 @@ no birthdate at all. The tests cover both modes
 
 | Item | Priority | Notes |
 |---|---|---|
-| Map role `:5121` (M4) | High | The next milestone. `CZ_ENTER` → `ZC_ACCEPT_ENTER`, the init burst (stats, inventory, equipment, skills), movement, sit/stand. The char role already hands the client a map endpoint, so the map listener is the missing half of that handshake. |
-| World, combat, inventory (M5–M7) | High | In plan order. The plan's effort note: the script VM, skills and combat dominate — the protocol work is small. |
+| World, combat, inventory (M5–M7) | High | In plan order. M4's map role is single-actor: no other entities, no AOI, no tick; a walk updates the position and answers `ZC_NOTIFY_PLAYERMOVE`, but nothing plays the path or stops it early. The plan's effort note: the script VM, skills and combat dominate — the protocol work is small. |
 | NPC script subset (M8) | Medium | The plan's v1 script subset is deliberately strict: `mes/next/select/input/close/warp`. The fork's `script.cpp` is ~29k LOC; the v1 subset must not grow into it. |
 | Cross-shard redirect (M9) | Medium | `internal/zone` resolves map → endpoint and the char role uses it. The client-facing redirect and the session re-handoff are not wired. |
 | `CA_LOGIN_PCBANG` / `CA_LOGIN_CHANNEL` | Medium | Both are in the opcode table (`0x0277`, `0x02B0`) but the login role does not handle them. Their bodies are the `CA_LOGIN` shape plus `ip[16]`/`mac[13]` (and `is_gravity` for the channel variant), so the clear-text path can be extended to cover them. |
@@ -284,7 +334,6 @@ no birthdate at all. The tests cover both modes
 | `char_del_option` is not configurable | Low | The char role honours `Server.DeleteOption`, but nothing sets it from the configuration; the fork's `char_athena.conf` value (2, the birthdate) is the default. |
 | `HC_NOTIFY_ACCESSIBLE_MAPNAME` | Low | rAthena lets the player pick a map when the character's own map has no server (`src/char/char_clif.cpp:1093`). The char role refuses instead. |
 | Rename | Low | `CH_REQ_IS_VALID_CHARNAME` (`0x028D`) and `CH_REQ_CHANGE_CHARNAME` (`0x08FC`) are not implemented. |
-| Zone registration | Low | A map shard is meant to register the maps it serves in the shared store (`zone.Directory.Register`). No map role exists yet to call it. |
 | GRF→map-cache compile tool | Low | The fork ships `db/pre-re/map_cache.dat` and `internal/mapcache` reads it, so the tool is optional. `third_party/rathenaThailand/src/tool/mapcache.cpp` is the reference if it is ever needed. |
 | Coverage gate | Low | The old handoff had a 60% floor. The rebuilt tree has no coverage gate yet. |
 
@@ -321,4 +370,5 @@ no birthdate at all. The tests cover both modes
 | `55bf98f` | Ignore the e2e binary |
 | `3e0010b` | Remove the v1 history archive |
 | `a921c31` | Ignore `third_party/` |
-| this commit | `docs/handoff.md`; fix the character-delete key check |
+| `f32ead9` | `docs/handoff.md`; fix the character-delete key check |
+| this commit | M4: the map role (`internal/world`), the map wire packets, the config `map:` section, zone claims, and the `Characters.Create` column fix |

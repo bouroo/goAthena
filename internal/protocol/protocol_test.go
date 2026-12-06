@@ -309,11 +309,201 @@ func TestZCAcceptEnterLayout(t *testing.T) {
 	if got := binary.LittleEndian.Uint32(b[2:]); got != 0x01020304 {
 		t.Fatalf("startTime = %#x", got)
 	}
-	if b[6] != 150 || b[7] != 160 || b[8] != 4 {
-		t.Fatalf("posDir = %v, want 150/160/4", b[6:9])
+	// clif_authok packs PosDir with WBUFPOS; a raw x/y byte pair would be a
+	// silent teleport on a real client.
+	if !bytes.Equal(b[6:9], []byte{37, 138, 4}) {
+		t.Fatalf("posDir = %v, want {37 138 4} (x=150 y=160 dir=4)", b[6:9])
 	}
-	if b[9] != 16 || b[10] != 16 {
-		t.Fatalf("xSize/ySize = %d/%d", b[9], b[10])
+	if x, y, dir := UnpackPosDir(b[6:9]); x != 150 || y != 160 || dir != 4 {
+		t.Fatalf("UnpackPosDir = %d/%d/%d, want 150/160/4", x, y, dir)
+	}
+	if b[9] != 5 || b[10] != 5 {
+		t.Fatalf("xSize/ySize = %d/%d, want 5/5", b[9], b[10])
+	}
+	if got := binary.LittleEndian.Uint16(b[11:]); got != 0 {
+		t.Fatalf("font = %d", got)
+	}
+}
+
+// The bit patterns below were produced by compiling WBUFPOS/WBUFPOS2 out of
+// src/map/clif.cpp and running them on the same inputs.
+func TestPackingMatchesClifMacros(t *testing.T) {
+	cases := []struct {
+		x, y uint16
+		dir  uint8
+		want [3]byte
+	}{
+		{100, 200, 7, [3]byte{25, 12, 135}},
+		{53, 111, 0, [3]byte{13, 70, 240}},
+		{300, 350, 15, [3]byte{75, 21, 239}},
+	}
+	for _, c := range cases {
+		var got [3]byte
+		PackPosDir(got[:], c.x, c.y, c.dir)
+		if got != c.want {
+			t.Fatalf("WBUFPOS(%d,%d,%d) = %v, want %v", c.x, c.y, c.dir, got, c.want)
+		}
+		x, y, dir := UnpackPosDir(got[:])
+		if x != c.x || y != c.y || dir != c.dir {
+			t.Fatalf("RBUFPOS(%v) = %d/%d/%d", got, x, y, dir)
+		}
+	}
+
+	var move [6]byte
+	PackMoveData(move[:], 100, 200, 107, 203, 8, 8)
+	if want := [6]byte{25, 12, 129, 172, 203, 136}; move != want {
+		t.Fatalf("WBUFPOS2 = %v, want %v", move, want)
+	}
+	x0, y0, x1, y1, sx0, sy0 := UnpackMoveData(move[:])
+	if x0 != 100 || y0 != 200 || x1 != 107 || y1 != 203 || sx0 != 8 || sy0 != 8 {
+		t.Fatalf("UnpackMoveData = %d,%d -> %d,%d steps %d,%d", x0, y0, x1, y1, sx0, sy0)
+	}
+}
+
+func TestZCParChangeLayout(t *testing.T) {
+	b, err := ZCParChange{Var: SPMaxHP, Value: -3}.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if len(b) != 8 || binary.LittleEndian.Uint16(b) != HeaderZCParChange {
+		t.Fatalf("header = %v", b)
+	}
+	if got := binary.LittleEndian.Uint16(b[2:]); got != 6 {
+		t.Fatalf("varID = %d, want SP_MAXHP=6", got)
+	}
+	if got := int32(binary.LittleEndian.Uint32(b[4:])); got != -3 { //nolint:gosec // signed round-trip
+		t.Fatalf("count = %d, want -3", got)
+	}
+
+	long, err := ZCLongParChange{Var: SPZeny, Value: 123456}.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if len(long) != 8 || binary.LittleEndian.Uint16(long) != HeaderZCLongParChange {
+		t.Fatalf("longpar header = %v", long)
+	}
+	if got := binary.LittleEndian.Uint16(long[2:]); got != 20 {
+		t.Fatalf("varID = %d, want SP_ZENY=20", got)
+	}
+	if got := int32(binary.LittleEndian.Uint32(long[4:])); got != 123456 { //nolint:gosec // signed round-trip
+		t.Fatalf("amount = %d", got)
+	}
+}
+
+func TestZCNotifyTimeLayout(t *testing.T) {
+	b, err := ZCNotifyTime{Time: 0x11223344}.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if len(b) != 6 || binary.LittleEndian.Uint16(b) != HeaderZCNotifyTime {
+		t.Fatalf("header = %v", b)
+	}
+	if got := binary.LittleEndian.Uint32(b[2:]); got != 0x11223344 {
+		t.Fatalf("time = %#x", got)
+	}
+}
+
+func TestZCNotifyActLayout(t *testing.T) {
+	b, err := ZCNotifyAct{SrcID: 2000001, Type: ActSitDown}.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if len(b) != 34 {
+		t.Fatalf("len = %d, want 34", len(b))
+	}
+	if got := binary.LittleEndian.Uint16(b); got != HeaderZCNotifyAct {
+		t.Fatalf("opcode = 0x%04X", got)
+	}
+	if got := binary.LittleEndian.Uint32(b[2:]); got != 2000001 {
+		t.Fatalf("srcID = %d", got)
+	}
+	// Every field between srcID and type is zero for a sit/stand notification.
+	if b[6] != 0 || b[10] != 0 || b[26] != 0 || b[27] != 0 || b[28] != 0 {
+		t.Fatalf("sit/stand must leave target/tick/damage/div zero: %v", b[6:29])
+	}
+	if b[29] != 2 {
+		t.Fatalf("type = %d, want DMG_SIT_DOWN=2", b[29])
+	}
+	if b[30] != 0 || b[33] != 0 {
+		t.Fatalf("damage2 must stay zero: %v", b[30:34])
+	}
+}
+
+// TestZCStandEntryLayout pins every offset of packet_idle_unit at PACKETVER
+// 20250604. The offsets were read from the packed struct with offsetof.
+func TestZCStandEntryLayout(t *testing.T) {
+	p := ZCStandEntry{
+		ID: 1, GID: 2, Speed: 3, BodyState: 4, HealthState: 5, EffectState: 6,
+		Job: 7, Head: 8, Weapon: 9, Shield: 10, Accessory: 11, Accessory2: 12,
+		Accessory3: 13, HeadPalette: 14, BodyPalette: 15, HeadDir: 16, Robe: 17,
+		GuildID: 18, GEmblemVer: 19, Honor: 20, Virtue: 21, IsPKModeOn: 22, Sex: 1,
+		X: 150, Y: 160, Dir: 3, XSize: 5, YSize: 5, State: 2, Level: 23, Font: 24,
+		MaxHP: 25, HP: 26, IsBoss: 27, Body: 28, Name: "Hero",
+	}
+	b, err := p.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if len(b) != StandEntrySize {
+		t.Fatalf("len = %d, want %d", len(b), StandEntrySize)
+	}
+	if got := binary.LittleEndian.Uint16(b); got != HeaderZCNotifyStandEntry {
+		t.Fatalf("opcode = 0x%04X", got)
+	}
+	if got := binary.LittleEndian.Uint16(b[2:]); got != uint16(len(b)) {
+		t.Fatalf("packetLength = %d, want %d", got, len(b))
+	}
+	body := b[4:]
+	checks := []struct {
+		name string
+		off  int
+		got  uint64
+		want uint64
+	}{
+		{"objecttype", 0, uint64(body[0]), 0},
+		{"AID", 1, uint64(binary.LittleEndian.Uint32(body[1:])), 1},
+		{"GID", 5, uint64(binary.LittleEndian.Uint32(body[5:])), 2},
+		{"speed", 9, uint64(binary.LittleEndian.Uint16(body[9:])), 3},
+		{"bodyState", 11, uint64(binary.LittleEndian.Uint16(body[11:])), 4},
+		{"healthState", 13, uint64(binary.LittleEndian.Uint16(body[13:])), 5},
+		{"effectState", 15, uint64(binary.LittleEndian.Uint32(body[15:])), 6},
+		{"job", 19, uint64(binary.LittleEndian.Uint16(body[19:])), 7},
+		{"head", 21, uint64(binary.LittleEndian.Uint16(body[21:])), 8},
+		{"weapon", 23, uint64(binary.LittleEndian.Uint32(body[23:])), 9},
+		{"shield", 27, uint64(binary.LittleEndian.Uint32(body[27:])), 10},
+		{"accessory", 31, uint64(binary.LittleEndian.Uint16(body[31:])), 11},
+		{"accessory2", 33, uint64(binary.LittleEndian.Uint16(body[33:])), 12},
+		{"accessory3", 35, uint64(binary.LittleEndian.Uint16(body[35:])), 13},
+		{"headpalette", 37, uint64(binary.LittleEndian.Uint16(body[37:])), 14},
+		{"bodypalette", 39, uint64(binary.LittleEndian.Uint16(body[39:])), 15},
+		{"headDir", 41, uint64(binary.LittleEndian.Uint16(body[41:])), 16},
+		{"robe", 43, uint64(binary.LittleEndian.Uint16(body[43:])), 17},
+		{"GUID", 45, uint64(binary.LittleEndian.Uint32(body[45:])), 18},
+		{"GEmblemVer", 49, uint64(binary.LittleEndian.Uint16(body[49:])), 19},
+		{"honor", 51, uint64(binary.LittleEndian.Uint16(body[51:])), 20},
+		{"virtue", 53, uint64(binary.LittleEndian.Uint32(body[53:])), 21},
+		{"isPKModeON", 57, uint64(body[57]), 22},
+		{"sex", 58, uint64(body[58]), 1},
+		{"xSize", 62, uint64(body[62]), 5},
+		{"ySize", 63, uint64(body[63]), 5},
+		{"state", 64, uint64(body[64]), 2},
+		{"clevel", 65, uint64(binary.LittleEndian.Uint16(body[65:])), 23},
+		{"font", 67, uint64(binary.LittleEndian.Uint16(body[67:])), 24},
+		{"maxHP", 69, uint64(binary.LittleEndian.Uint32(body[69:])), 25},
+		{"HP", 73, uint64(binary.LittleEndian.Uint32(body[73:])), 26},
+		{"isBoss", 77, uint64(body[77]), 27},
+		{"body", 78, uint64(binary.LittleEndian.Uint16(body[78:])), 28},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Fatalf("%s at %d = %d, want %d", c.name, c.off, c.got, c.want)
+		}
+	}
+	if x, y, dir := UnpackPosDir(body[59:62]); x != 150 || y != 160 || dir != 3 {
+		t.Fatalf("PosDir = %d/%d/%d, want 150/160/3", x, y, dir)
+	}
+	if got := cString(body[80:104]); got != "Hero" {
+		t.Fatalf("name = %q at offset 84 (80 after the opcode)", got)
 	}
 }
 
@@ -472,6 +662,11 @@ func TestCriticalOpcodesMatchTable(t *testing.T) {
 		{"ZC_NOTIFY_VANISH", HeaderZCNotifyVanish, 7},
 		{"ZC_NPCACK_MAPMOVE", HeaderZCNpcAckMapMove, 22},
 		{"SC_NOTIFY_BAN", HeaderSCNotifyBan, 3},
+		{"ZC_NOTIFY_TIME", HeaderZCNotifyTime, 6},
+		{"ZC_PAR_CHANGE", HeaderZCParChange, 8},
+		{"ZC_LONGPAR_CHANGE", HeaderZCLongParChange, 8},
+		{"ZC_NOTIFY_ACT", HeaderZCNotifyAct, 34},
+		{"ZC_NOTIFY_STANDENTRY11", HeaderZCNotifyStandEntry, -1},
 	}
 
 	check := func(label string, table map[uint16]int, rows []row) {

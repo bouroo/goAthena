@@ -44,6 +44,7 @@ type Config struct {
 	Valkey    Valkey    `yaml:"valkey"`
 	Auth      Auth      `yaml:"auth"`
 	Zone      Zone      `yaml:"zone"`
+	Map       Map       `yaml:"map"`
 	Listen    Listen    `yaml:"listen"`
 }
 
@@ -87,6 +88,24 @@ type Zone struct {
 	// Maps are the endpoints of the maps this deployment serves. A map shard
 	// registers itself in the shared store; this table is the fallback.
 	Maps map[string]Server `yaml:"maps"`
+}
+
+// Map configures the map role.
+type Map struct {
+	// Maps are the map names this shard serves. The shard registers each one
+	// in the zone directory at its own listener address. An empty list is
+	// valid: the role still boots, it just claims no map, which is what the
+	// single-node "all" role needs before a map set is configured.
+	Maps []string `yaml:"maps"`
+	// Cache is the path to db/pre-re/map_cache.dat. An empty path serves the
+	// maps without cell validation.
+	Cache string `yaml:"map_cache" env:"MAP_CACHE"`
+	// SpawnMap and SpawnX/SpawnY are where a character without a stored
+	// position starts. An empty map name means rAthena's prontera 156,191;
+	// a zero coordinate means the middle of the map rAthena warps to.
+	SpawnMap string `yaml:"spawn_map" env:"MAP_SPAWN_MAP"`
+	SpawnX   uint16 `yaml:"spawn_x"`
+	SpawnY   uint16 `yaml:"spawn_y"`
 }
 
 // Log configures the slog handler.
@@ -168,6 +187,7 @@ func (c Config) Validate() error {
 	errs = append(errs, c.validateHTTP()...)
 	errs = append(errs, c.validateAuth()...)
 	errs = append(errs, c.validateZone()...)
+	errs = append(errs, c.validateMap()...)
 	return errors.Join(errs...)
 }
 
@@ -232,6 +252,19 @@ func (c Config) validateZone() []error {
 		if net.ParseIP(s.IP) == nil {
 			errs = append(errs, fmt.Errorf("zone.maps[%q].ip: %q is not an ip address", name, s.IP))
 		}
+	}
+	return errs
+}
+
+func (c Config) validateMap() []error {
+	var errs []error
+	for i, name := range c.Map.Maps {
+		if name == "" {
+			errs = append(errs, fmt.Errorf("map.maps[%d]: must not be empty", i))
+		}
+	}
+	if (c.Map.SpawnX == 0) != (c.Map.SpawnY == 0) {
+		errs = append(errs, errors.New("map.spawn_x and map.spawn_y: set both or neither"))
 	}
 	return errs
 }

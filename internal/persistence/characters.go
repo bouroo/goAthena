@@ -79,7 +79,7 @@ func (c Characters) Create(ctx context.Context, ch Character) (uint32, error) {
 		" hair, hair_color, clothes_color, `body`, last_map, last_x, last_y, save_map, save_x," +
 		" save_y, sex, base_exp, job_exp, zeny, hp, max_hp, sp, max_sp, str, agi, vit, `int`, dex, luk," +
 		" status_point)" +
-		" VALUES (?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+		" VALUES (?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 	res, err := c.DB.ExecContext(ctx, q,
 		ch.AccountID, ch.Slot, ch.Name, ch.Class,
 		ch.Hair, ch.HairColor, ch.ClothesColor, ch.Body,

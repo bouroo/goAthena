@@ -1,10 +1,10 @@
-// Command e2e drives the login→char spine against a running server: it
-// creates an account, logs in over TCP, claims the session at the char server
-// and reads the character list.
+// Command e2e drives the login→char→map spine against a running server: it logs
+// in over TCP, claims the session at the char server, reads the character list,
+// selects the first character, enters the map and walks one cell.
 //
 // It is a manual tool, not a test: it needs a server and a database.
 //
-//	go run ./cmd/e2e -addr 127.0.0.1:6900 -char 127.0.0.1:6121 -user e2e -pass secret
+//	go run ./cmd/e2e -addr 127.0.0.1:6900 -char 127.0.0.1:6121 -map 127.0.0.1:5121 -user e2e -pass secret
 package main
 
 import (
@@ -17,23 +17,26 @@ import (
 	"net"
 	"os"
 	"time"
+
+	"github.com/bouroo/goAthena/internal/protocol"
 )
 
 func main() {
 	loginAddr := flag.String("addr", "127.0.0.1:6900", "login server address")
 	charAddr := flag.String("char", "127.0.0.1:6121", "char server address")
+	mapAddr := flag.String("map", "127.0.0.1:5121", "map server address (empty skips the map leg)")
 	user := flag.String("user", "e2e", "account name")
 	pass := flag.String("pass", "secret", "account password")
 	flag.Parse()
 
-	if err := run(*loginAddr, *charAddr, *user, *pass); err != nil {
+	if err := run(*loginAddr, *charAddr, *mapAddr, *user, *pass); err != nil {
 		fmt.Fprintln(os.Stderr, "e2e:", err)
 		os.Exit(1)
 	}
 }
 
 //nolint:gocyclo // a linear script: each step is one protocol exchange
-func run(loginAddr, charAddr, user, pass string) error {
+func run(loginAddr, charAddr, mapAddr, user, pass string) error {
 	login, err := net.Dial("tcp", loginAddr)
 	if err != nil {
 		return fmt.Errorf("dial login: %w", err)
@@ -97,6 +100,13 @@ func run(loginAddr, charAddr, user, pass string) error {
 		return fmt.Errorf("char echoed account %d, want %d", got, aid)
 	}
 
+	// The char server sends the slot layout, the list, the page count and the
+	// blocked list; the map leg starts only once the whole burst is read.
+	var list []struct {
+		id   uint32
+		slot uint8
+		name string
+	}
 	for {
 		opcode, body, err := readCharPacket(charConn)
 		if err != nil {
@@ -108,17 +118,199 @@ func run(loginAddr, charAddr, user, pass string) error {
 		case 0x006B:
 			count := (len(body) - 23) / 175
 			fmt.Printf("character list: %d characters\n", count)
+			var chars []struct {
+				id   uint32
+				slot uint8
+				name string
+			}
 			for i := range count {
 				info := body[23+i*175:]
-				fmt.Printf("  %s\n", cString(info[108:132]))
+				chars = append(chars, struct {
+					id   uint32
+					slot uint8
+					name string
+				}{binary.LittleEndian.Uint32(info), info[138], cString(info[108:132])})
+				fmt.Printf("  %s (slot %d)\n", chars[i].name, chars[i].slot)
 			}
-			return nil
+			list = chars
+		case 0x020D:
+			// Last packet of the burst.
+			if mapAddr == "" {
+				return nil
+			}
+			var first struct {
+				id   uint32
+				slot uint8
+				name string
+			}
+			if len(list) == 0 {
+				created, err := createCharacter(charConn)
+				if err != nil {
+					return err
+				}
+				first = created
+			} else {
+				first = list[0]
+			}
+			return enterMap(charConn, mapAddr, aid, loginID1, sex, first.id, first.slot, first.name)
 		case 0x006C:
 			return fmt.Errorf("char server refused the session")
 		default:
 			fmt.Printf("packet 0x%04X (%d bytes)\n", opcode, len(body))
 		}
 	}
+}
+
+// createCharacter makes the first character on an empty account, the way the
+// char role expects it: name, slot, hair colour, hair style, job and sex.
+func createCharacter(conn net.Conn) (struct {
+	id   uint32
+	slot uint8
+	name string
+}, error,
+) {
+	out := struct {
+		id   uint32
+		slot uint8
+		name string
+	}{}
+	const name = "E2EHero"
+	body := make([]byte, 34)
+	copy(body[0:], name)
+	body[24] = 0 // slot
+	binary.LittleEndian.PutUint16(body[25:], 0)
+	binary.LittleEndian.PutUint16(body[27:], 1)
+	binary.LittleEndian.PutUint32(body[29:], 0) // novice
+	body[33] = 1
+	if err := writeFrame(conn, 0x0A39, body); err != nil {
+		return out, fmt.Errorf("create character: %w", err)
+	}
+	opcode, resp, err := readCharPacket(conn)
+	if err != nil {
+		return out, fmt.Errorf("create reply: %w", err)
+	}
+	if opcode != 0x0B6F {
+		if opcode == 0x006E {
+			return out, fmt.Errorf("char server refused the creation with code %d", resp[0])
+		}
+		return out, fmt.Errorf("create reply opcode = 0x%04X, want 0x0B6F", opcode)
+	}
+	out.id = binary.LittleEndian.Uint32(resp)
+	out.slot = resp[138]
+	out.name = name
+	fmt.Printf("created character: %s (slot %d, id %d)\n", out.name, out.slot, out.id)
+	return out, nil
+}
+
+// enterMap selects the character on the open char connection, then enters the
+// map it hands out and walks one cell east.
+func enterMap(conn net.Conn, mapAddr string, aid, loginID1 uint32, sex uint8, charID uint32, slot uint8, name string) error {
+	if err := writeFrame(conn, 0x0066, []byte{slot}); err != nil {
+		return fmt.Errorf("char select: %w", err)
+	}
+	opcode, body, err := readCharPacket(conn)
+	if err != nil {
+		return fmt.Errorf("char select reply: %w", err)
+	}
+	if opcode != 0x0AC5 {
+		return fmt.Errorf("char select reply opcode = 0x%04X, want 0x0AC5", opcode)
+	}
+	if got := binary.LittleEndian.Uint32(body); got != charID {
+		return fmt.Errorf("char select CID = %d, want %d", got, charID)
+	}
+	fmt.Printf("map handoff: %s %d.%d.%d.%d:%d\n", cString(body[4:20]),
+		body[20], body[21], body[22], body[23], binary.LittleEndian.Uint16(body[24:]))
+
+	// The fork hands the client the map address; the flag keeps the test
+	// pointing at the address it was given, so a NAT'd compose stack works.
+	return enterWalk(mapAddr, aid, charID, loginID1, sex, name)
+}
+
+// enterWalk enters the map, reads the accept reply, the status burst and the
+// stand entry, then walks one cell east.
+func enterWalk(mapAddr string, aid, charID, authCode uint32, sex uint8, name string) error {
+	conn, err := net.Dial("tcp", mapAddr)
+	if err != nil {
+		return fmt.Errorf("dial map: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	enter := make([]byte, 17)
+	binary.LittleEndian.PutUint32(enter[0:], aid)
+	binary.LittleEndian.PutUint32(enter[4:], charID)
+	binary.LittleEndian.PutUint32(enter[8:], authCode)
+	binary.LittleEndian.PutUint32(enter[12:], 1)
+	enter[16] = sex
+	if err := writeFrame(conn, 0x0888, enter); err != nil {
+		return fmt.Errorf("map enter: %w", err)
+	}
+
+	opcode, body, err := readMapPacket(conn)
+	if err != nil {
+		return fmt.Errorf("map enter reply: %w", err)
+	}
+	if opcode != 0x02EB {
+		if opcode == 0x0074 {
+			return fmt.Errorf("map refused the entry with code %d", body[0])
+		}
+		return fmt.Errorf("map enter reply opcode = 0x%04X, want 0x02EB", opcode)
+	}
+	x := uint16(body[4])<<2 | uint16(body[5])>>6
+	y := uint16(body[5]&0x3f)<<4 | uint16(body[6])>>4
+	dir := body[6] & 0x0f
+	fmt.Printf("map enter: %s at %d,%d dir %d\n", name, x, y, dir)
+
+	const burst = 10 // the fixed length of sendStatus
+	for range burst {
+		opcode, body, err = readMapPacket(conn) //nolint:staticcheck // the last body is read, not used
+		if err != nil {
+			return fmt.Errorf("map packet: %w", err)
+		}
+		if opcode != 0x00B0 && opcode != 0x00B1 {
+			return fmt.Errorf("status burst: unexpected opcode 0x%04X", opcode)
+		}
+		_ = body
+	}
+	fmt.Printf("status burst: %d packets\n", burst)
+
+	// The character appears when the client says the map finished loading.
+	if err := writeFrame(conn, 0x007D, nil); err != nil {
+		return fmt.Errorf("map load end: %w", err)
+	}
+	if opcode, body, err = readMapPacket(conn); err != nil {
+		return fmt.Errorf("stand entry: %w", err)
+	}
+	if opcode != 0x09FF {
+		return fmt.Errorf("after CZ_LOAD_END_ACK: opcode = 0x%04X, want 0x09FF", opcode)
+	}
+	fmt.Printf("stand entry: %s at %d,%d (%d bytes)\n", cString(body[80:104]),
+		uint16(body[59])<<2|uint16(body[60])>>6,
+		uint16(body[60]&0x3f)<<4|uint16(body[61])>>4, len(body))
+
+	// One cell east, packed the way the client packs RBUFPOS.
+	return walkOne(conn, x, y)
+}
+
+// walkOne requests the cell east of x,y and prints the move notification.
+func walkOne(conn net.Conn, x, y uint16) error {
+	walk := make([]byte, 3)
+	protocol.PackPosDir(walk, x+1, y, 0)
+	if err := writeFrame(conn, 0x0881, walk); err != nil {
+		return fmt.Errorf("map walk: %w", err)
+	}
+	opcode, body, err := readMapPacket(conn)
+	if err != nil {
+		return fmt.Errorf("map walk reply: %w", err)
+	}
+	if opcode != 0x0087 {
+		return fmt.Errorf("map walk reply opcode = 0x%04X, want 0x0087 (a blocked cell answers nothing)", opcode)
+	}
+	fx := uint16(body[4])<<2 | uint16(body[5])>>6
+	fy := uint16(body[5]&0x3f)<<4 | uint16(body[6])>>4
+	tx := uint16(body[6]&0x0f)<<6 | uint16(body[7])>>2
+	ty := uint16(body[7]&0x03)<<8 | uint16(body[8])
+	fmt.Printf("walk: %d,%d -> %d,%d\n", fx, fy, tx, ty)
+	return nil
 }
 
 // caLogin builds the 53-byte CA_LOGIN body.
@@ -166,32 +358,34 @@ func readCharPacket(conn net.Conn) (uint16, []byte, error) {
 		return 0, nil, err
 	}
 	opcode := binary.LittleEndian.Uint16(head)
-	switch opcode {
-	case 0x082D:
-		body := make([]byte, 27)
+
+	// Fixed-size replies, keyed by opcode body length. HC_ACCEPT_ENTER2's
+	// body starts with its packetLength, which is stripped below.
+	fixed := map[uint16]int{
+		0x0AC5: 154, 0x0B6F: 175, 0x09A0: 4,
+		0x006C: 1, 0x006E: 1, 0x0070: 1,
+	}
+	if n, ok := fixed[opcode]; ok {
+		body := make([]byte, n)
 		if err := readFull(conn, body); err != nil {
 			return 0, nil, err
 		}
-		return opcode, body[2:], nil
-	case 0x006B, 0x020D:
+		return opcode, body, nil
+	}
+
+	switch opcode {
+	case 0x082D: // 29 bytes: opcode + packetLength + the layout
+		rest := make([]byte, 27)
+		if err := readFull(conn, rest); err != nil {
+			return 0, nil, err
+		}
+		return opcode, rest[2:], nil
+	case 0x006B, 0x020D: // variable length
 		lenBuf := make([]byte, 2)
 		if err := readFull(conn, lenBuf); err != nil {
 			return 0, nil, err
 		}
-		length := int(binary.LittleEndian.Uint16(lenBuf))
-		body := make([]byte, length-4)
-		if err := readFull(conn, body); err != nil {
-			return 0, nil, err
-		}
-		return opcode, body, nil
-	case 0x09A0:
-		body := make([]byte, 4)
-		if err := readFull(conn, body); err != nil {
-			return 0, nil, err
-		}
-		return opcode, body, nil
-	case 0x006C, 0x006E, 0x0070:
-		body := make([]byte, 1)
+		body := make([]byte, int(binary.LittleEndian.Uint16(lenBuf))-4)
 		if err := readFull(conn, body); err != nil {
 			return 0, nil, err
 		}
@@ -221,4 +415,42 @@ func cString(b []byte) string {
 		return string(b[:i])
 	}
 	return string(b)
+}
+
+// readMapPacket reads one map-server packet, honouring the framing of each
+// opcode.
+func readMapPacket(conn net.Conn) (uint16, []byte, error) {
+	head := make([]byte, 2)
+	if err := readFull(conn, head); err != nil {
+		return 0, nil, err
+	}
+	opcode := binary.LittleEndian.Uint16(head)
+	// Fixed-size map packets, keyed by opcode; the variable-length stand
+	// entry carries its own length.
+	fixed := map[uint16]int{
+		0x02EB: 11, 0x0087: 10, 0x00B0: 6, 0x00B1: 6, 0x007F: 6,
+		0x009C: 7, 0x08C8: 32, 0x0074: 1,
+	}
+	if n, ok := fixed[opcode]; ok {
+		body := make([]byte, n)
+		if err := readFull(conn, body); err != nil {
+			return 0, nil, err
+		}
+		return opcode, body, nil
+	}
+	switch opcode {
+	case 0x09FF:
+		lenBuf := make([]byte, 2)
+		if err := readFull(conn, lenBuf); err != nil {
+			return 0, nil, err
+		}
+		length := int(binary.LittleEndian.Uint16(lenBuf))
+		body := make([]byte, length-4)
+		if err := readFull(conn, body); err != nil {
+			return 0, nil, err
+		}
+		return opcode, body, nil
+	default:
+		return 0, nil, fmt.Errorf("unexpected map opcode 0x%04X", opcode)
+	}
 }

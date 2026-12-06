@@ -20,6 +20,7 @@ import (
 	"github.com/bouroo/goAthena/internal/auth"
 	"github.com/bouroo/goAthena/internal/char"
 	"github.com/bouroo/goAthena/internal/config"
+	"github.com/bouroo/goAthena/internal/mapcache"
 	gonet "github.com/bouroo/goAthena/internal/net"
 	"github.com/bouroo/goAthena/internal/persistence"
 	"github.com/bouroo/goAthena/internal/platform/health"
@@ -27,6 +28,7 @@ import (
 	"github.com/bouroo/goAthena/internal/platform/telemetry"
 	"github.com/bouroo/goAthena/internal/protocol"
 	"github.com/bouroo/goAthena/internal/session"
+	"github.com/bouroo/goAthena/internal/world"
 	"github.com/bouroo/goAthena/internal/zone"
 	"github.com/valkey-io/valkey-go"
 )
@@ -223,7 +225,116 @@ func buildGameServers(
 		})
 	}
 
+	if cfg.Role == config.RoleAll || cfg.Role == config.RoleMap {
+		mapSrv, err := newMapServer(ctx, cfg, db, shared, log)
+		if err != nil {
+			return nil, err
+		}
+		servers = append(servers, &gonet.Server{
+			Addr:        cfg.Listen.Map,
+			Name:        "map",
+			Table:       protocol.TableMap,
+			Handler:     mapSrv,
+			Log:         log,
+			IdleTimeout: time.Minute,
+		})
+	}
+
 	return servers, nil
+}
+
+// newMapServer builds the map role and claims the maps it serves in the zone
+// directory, renewing the claim until the context ends.
+func newMapServer(
+	ctx context.Context,
+	cfg config.Config,
+	db *sql.DB,
+	shared *stores,
+	log *slog.Logger,
+) (*world.Server, error) {
+	grids := make(map[string]*mapcache.Map)
+	if cfg.Map.Cache != "" {
+		cache, err := mapcache.Open(cfg.Map.Cache)
+		if err != nil {
+			return nil, fmt.Errorf("map: open cache %s: %w", cfg.Map.Cache, err)
+		}
+		// Only the served maps are inflated: a cache holds every map of the
+		// client, and this shard answers for its own list. A served map the
+		// cache lacks is not fatal, because the shipped db/pre-re cache holds
+		// eight town maps and not the training ground: it is served without
+		// cell validation, and the warning says so.
+		for _, name := range cfg.Map.Maps {
+			if !cache.Has(name) {
+				log.Warn("map not in the cache: its walks are not validated", "map", name, "cache", cfg.Map.Cache)
+				continue
+			}
+			grid, err := cache.Load(name)
+			if err != nil {
+				return nil, fmt.Errorf("map: load %q from cache: %w", name, err)
+			}
+			grids[name] = grid
+		}
+		log.Info("map cache loaded", "path", cfg.Map.Cache, "maps", len(grids))
+	} else if len(cfg.Map.Maps) > 0 {
+		log.Warn("map.map_cache is empty: walk requests are not validated against a grid")
+	}
+
+	advertiseMap(ctx, cfg, shared.zones, log)
+	return &world.Server{
+		Characters: persistence.Characters{DB: db},
+		Sessions:   shared.sessions,
+		Grids:      grids,
+		Spawn:      world.Spawn{Map: cfg.Map.SpawnMap, X: cfg.Map.SpawnX, Y: cfg.Map.SpawnY},
+		Context:    ctx,
+		Log:        log,
+	}, nil
+}
+
+// advertiseMap claims every configured map at this shard's listener address,
+// then renews the claims until ctx ends: the directory entries carry a TTL, so
+// a shard that dies stops being resolvable. Without a shared store the zone
+// directory is static and the claims come from zone.maps instead.
+func advertiseMap(ctx context.Context, cfg config.Config, zones *zone.Directory, log *slog.Logger) {
+	if len(cfg.Map.Maps) == 0 {
+		return
+	}
+	ip := cfg.Zone.Default.IP
+	if net.ParseIP(ip) == nil {
+		// zone.default is only validated when it carries a port, and an
+		// unparsable address would make the char role refuse the handoff.
+		ip = "127.0.0.1"
+	}
+	port := portOf(cfg.Listen.Map)
+	if port == 0 {
+		log.Error("map: the listener address has no port, cannot claim maps", "addr", cfg.Listen.Map)
+		return
+	}
+	endpoint := zone.Endpoint{IP: ip, Port: port}
+
+	claim := func() {
+		for _, name := range cfg.Map.Maps {
+			if err := zones.Register(ctx, name, endpoint); err != nil {
+				if errors.Is(err, zone.ErrNoStore) {
+					return
+				}
+				log.Error("map: claim failed", "map", name, "endpoint", endpoint.Addr(), "err", err)
+			}
+		}
+	}
+	claim()
+	go func() {
+		ticker := time.NewTicker(zoneTTL / 3)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				claim()
+			}
+		}
+	}()
+	log.Info("maps claimed", "maps", cfg.Map.Maps, "endpoint", endpoint.Addr())
 }
 
 // stores holds the state the roles share through the shared store.

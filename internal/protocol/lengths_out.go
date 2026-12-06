@@ -31,4 +31,11 @@ var outgoingLengths = map[uint16]int{
 	HeaderZCNotifyVanish:  7,
 	HeaderZCNpcAckMapMove: 22,
 	HeaderSCNotifyBan:     3,
+	HeaderZCNotifyTime:    6,
+	HeaderZCParChange:     8,
+	HeaderZCLongParChange: 8,
+	HeaderZCNotifyAct:     34,
+	// ZC_NOTIFY_STANDENTRY11 carries its own length. Its body is the packed
+	// packet_idle_unit, 108 bytes of fixed fields plus name[24].
+	HeaderZCNotifyStandEntry: -1,
 }

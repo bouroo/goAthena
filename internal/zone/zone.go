@@ -18,6 +18,10 @@ import (
 	"github.com/valkey-io/valkey-go"
 )
 
+// ErrNoStore means the directory has no shared store, so it can only read its
+// static table.
+var ErrNoStore = errors.New("zone: no shared store configured")
+
 // keyPrefix namespaces the zone entries in the shared store.
 const keyPrefix = "goathena:zone:"
 
@@ -99,7 +103,7 @@ func (d *Directory) Endpoint(ctx context.Context, mapName string) (Endpoint, boo
 // Register publishes the endpoint of a map shard.
 func (d *Directory) Register(ctx context.Context, mapName string, e Endpoint) error {
 	if d.client == nil {
-		return errors.New("zone: no shared store configured")
+		return ErrNoStore
 	}
 	body, err := json.Marshal(e)
 	if err != nil {
@@ -120,7 +124,7 @@ func (d *Directory) Register(ctx context.Context, mapName string, e Endpoint) er
 // Unregister removes a map from the directory.
 func (d *Directory) Unregister(ctx context.Context, mapName string) error {
 	if d.client == nil {
-		return errors.New("zone: no shared store configured")
+		return ErrNoStore
 	}
 	if err := d.client.Do(ctx, d.client.B().Del().Key(keyPrefix+mapName).Build()).Error(); err != nil {
 		return fmt.Errorf("zone: unregister %q: %w", mapName, err)

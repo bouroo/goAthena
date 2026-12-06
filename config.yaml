@@ -47,6 +47,20 @@ zone:
   # itself in the shared store; this table is the fallback.
   maps: {}
 
+map:
+  # The maps this shard serves. The shard registers each one in the zone
+  # directory at its own listener address. Empty is valid: the role still
+  # boots and the char role falls back to zone.default.
+  maps: []
+  # db/pre-re/map_cache.dat. Empty serves the maps without cell validation,
+  # which is the single-node default: the cache ships inside third_party.
+  map_cache: ""
+  # Where a character without a stored position starts. Empty means rAthena's
+  # prontera 156,191.
+  spawn_map: ""
+  spawn_x: 0
+  spawn_y: 0
+
 listen:
   login: ":6900"
   char: ":6121"

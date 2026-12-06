@@ -1,0 +1,577 @@
+// Package world serves the map role: the client enters here with CZ_ENTER
+// after the char role hands it the map endpoint, receives ZC_ACCEPT_ENTER and
+// the initial status burst, then walks, turns and sits.
+//
+// M4 is the single-actor slice of the map server: no other entities, no area
+// of interest and no tick loop (M5), no combat (M6). Everything M4 answers is
+// addressed to the one client on the connection.
+package world
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/bouroo/goAthena/internal/mapcache"
+	gonet "github.com/bouroo/goAthena/internal/net"
+	"github.com/bouroo/goAthena/internal/persistence"
+	"github.com/bouroo/goAthena/internal/protocol"
+	"github.com/bouroo/goAthena/internal/session"
+)
+
+// ZC_REFUSE_ENTER error codes, from clif_parse_WantToConnection_sub.
+const (
+	refuseBadAccount uint8 = 2
+	refuseBadChar    uint8 = 3
+	refuseBadSex     uint8 = 6
+)
+
+// ACCEPT_ENTER / spawn defaults. rAthena writes xSize=ySize=5 for a player and
+// ignores both in the client.
+const clientGrid = 5
+
+// Characters is the character repository the role needs.
+type Characters interface {
+	ByID(ctx context.Context, charID uint32) (persistence.Character, error)
+	Save(ctx context.Context, ch persistence.Character) error
+	SetOnline(ctx context.Context, charID uint32, online bool) error
+}
+
+// Server serves the map role.
+type Server struct {
+	// Characters reads and writes the character's persistent state.
+	Characters Characters
+	// Sessions holds the login sessions the login role minted. CZ_ENTER
+	// carries only the login_id1 the client kept from AC_ACCEPT_LOGIN.
+	Sessions session.Store
+	// Grids are the walkable grids of the maps this shard serves. A map
+	// absent here is served without cell validation, which is the single-node
+	// fallback: no map_cache.dat configured.
+	Grids map[string]*mapcache.Map
+	// Spawn is where a character without a stored position starts. A zero
+	// value falls back to rAthena's prontera 156,191.
+	Spawn Spawn
+	// Context bounds the work done for one client.
+	Context context.Context
+	// Log receives the server's own events.
+	Log *slog.Logger
+}
+
+// Spawn is a map position.
+type Spawn struct {
+	Map  string
+	X, Y uint16
+}
+
+// state is the per-connection state of the map role.
+type state struct {
+	accountID uint32
+	charID    uint32
+	authed    bool
+	char      persistence.Character
+	mapName   string
+	grid      *mapcache.Map
+	x, y      uint16
+	dir       uint8
+	headDir   uint16
+	sitting   bool
+	spawned   bool
+}
+
+// Handle serves one decoded client frame.
+func (s *Server) Handle(sess *gonet.Session, f protocol.Frame) error {
+	st, ok := sess.State.(*state)
+	if !ok {
+		st = &state{}
+		sess.State = st
+	}
+
+	// Until the client says the map finished loading, the fork's dispatcher
+	// drops every packet except CZ_ENTER and CZ_NOTIFY_ACTORINIT
+	// (src/map/clif.cpp:25885), so the role does the same.
+	if st.authed && !st.spawned && f.Opcode != protocol.HeaderCZLoadEndAck {
+		return nil
+	}
+
+	switch f.Opcode {
+	case protocol.HeaderCZEnter:
+		return s.handleEnter(sess, st, f)
+	case protocol.HeaderCZLoadEndAck:
+		return s.handleLoadEnd(sess, st)
+	case protocol.HeaderCZRequestWalk:
+		return s.handleWalk(sess, st, f)
+	case protocol.HeaderCZChangeDir:
+		return s.handleChangeDir(sess, st, f)
+	case protocol.HeaderCZActionRequest:
+		return s.handleAction(sess, st, f)
+	case protocol.HeaderCZTickSend:
+		return s.handleTick(sess, st)
+	case protocol.HeaderPing:
+		return nil
+	default:
+		return fmt.Errorf("world: unexpected opcode 0x%04X", f.Opcode)
+	}
+}
+
+// Closed saves the character and clears the online flag. The session goroutine
+// is already finished, so this runs once per connection.
+func (s *Server) Closed(sess *gonet.Session) {
+	st, ok := sess.State.(*state)
+	if !ok || !st.authed {
+		return
+	}
+	ctx := s.context()
+	if err := s.save(ctx, st); err != nil {
+		s.log().Error("save character on disconnect", "account", st.accountID, "char", st.charID, "err", err)
+	}
+	if err := s.Characters.SetOnline(ctx, st.charID, false); err != nil {
+		s.log().Error("clear online flag", "char", st.charID, "err", err)
+	}
+}
+
+// handleEnter authenticates the client against the session the login role
+// minted, loads the character and places it on the map.
+//
+// rAthena's map server normally learns the character from the char server over
+// the inter-server socket (chrif_authok). This tree hands that data round
+// through the database and the session store instead, so the checks are the
+// same three the fork makes: a live auth record, a character that belongs to
+// the account, and a sane sex byte.
+func (s *Server) handleEnter(sess *gonet.Session, st *state, f protocol.Frame) error {
+	if st.authed {
+		return errors.New("world: character already entered")
+	}
+	enter, err := protocol.DecodeCZEnter(f.Body)
+	if err != nil {
+		return err
+	}
+	ctx := s.context()
+
+	ch, code, err := s.authenticate(ctx, enter)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return s.refuse(sess, code)
+	}
+
+	st.accountID, st.charID = enter.AccountID, enter.CharID
+	st.char, st.authed = ch, true
+	s.place(st)
+
+	if err := s.Characters.SetOnline(ctx, ch.CharID, true); err != nil {
+		return err
+	}
+
+	accept, err := protocol.ZCAcceptEnter{
+		StartTime: s.now(),
+		X:         st.x,
+		Y:         st.y,
+		Dir:       st.dir,
+	}.Encode()
+	if err != nil {
+		return err
+	}
+	if err := sess.Send(accept); err != nil {
+		return err
+	}
+	if err := s.sendStatus(sess, st); err != nil {
+		return err
+	}
+	s.log().Info("character entered", "account", st.accountID, "char", st.charID,
+		"map", st.mapName, "x", st.x, "y", st.y)
+	return nil
+}
+
+// handleLoadEnd spawns the character. The client sends CZ_NOTIFY_ACTORINIT
+// (0x007D) once the map finished loading, and the fork makes the character
+// appear only then: clif_parse_LoadEndAck ends in clif_spawn, and the packet
+// dispatcher drops every other client packet until that has happened
+// (src/map/clif.cpp:25885). Sending the stand entry any earlier is a packet the
+// client may discard, which would leave the character invisible.
+func (s *Server) handleLoadEnd(sess *gonet.Session, st *state) error {
+	if !st.authed || st.spawned {
+		return nil
+	}
+	spawn, err := s.standEntry(st)
+	if err != nil {
+		return err
+	}
+	if err := sess.Send(spawn); err != nil {
+		return err
+	}
+	st.spawned = true
+	return nil
+}
+
+// authenticate applies the fork's entry checks: the account and char id must be
+// set, the sex byte sane, a live session must carry this login_id1, and the
+// character must belong to the account. A non-zero code is the ZC_REFUSE_ENTER
+// value to send.
+func (s *Server) authenticate(ctx context.Context, enter protocol.CZEnter) (persistence.Character, uint8, error) {
+	switch {
+	case enter.AccountID == 0:
+		return persistence.Character{}, refuseBadAccount, nil
+	case enter.CharID == 0:
+		return persistence.Character{}, refuseBadChar, nil
+	case enter.Sex > 1:
+		return persistence.Character{}, refuseBadSex, nil
+	}
+
+	record, found, err := s.Sessions.Get(ctx, enter.AccountID)
+	if err != nil {
+		return persistence.Character{}, 0, err
+	}
+	if !found || record.LoginID1 != enter.AuthCode {
+		s.log().Warn("map session refused", "account", enter.AccountID)
+		return persistence.Character{}, refuseBadAccount, nil
+	}
+
+	ch, err := s.Characters.ByID(ctx, enter.CharID)
+	if err != nil || ch.AccountID != enter.AccountID {
+		s.log().Warn("map character refused", "account", enter.AccountID, "char", enter.CharID, "err", err)
+		return persistence.Character{}, refuseBadChar, nil
+	}
+	return ch, 0, nil
+}
+
+// sendStatus is the initial status burst. The values are the ones v1 loads:
+// no item or skill derived stat exists yet, so this is what clif_updatestatus
+// would send from the stored row. EXP rides ZC_LONGLONGPAR_CHANGE (0x0ACB) and
+// is left for M6/M7, which own the exp tables.
+func (s *Server) sendStatus(sess *gonet.Session, st *state) error {
+	ch := &st.char
+	speed := protocol.DefaultWalkSpeed
+	// The legacy schema bounds the vitals to smallint/uint32 ranges a client
+	// reads as int32.
+	hp := int32(ch.HP)       //nolint:gosec // see above
+	maxHP := int32(ch.MaxHP) //nolint:gosec // see above
+	if hp == 0 {
+		// clif_updatestatus never lets a live client see 0 HP.
+		if maxHP == 0 {
+			maxHP = 1
+		}
+		hp = maxHP / 2
+	}
+	par := []protocol.ZCParChange{
+		{Var: protocol.SPSpeed, Value: int32(speed)},
+		{Var: protocol.SPMaxHP, Value: maxHP},
+		{Var: protocol.SPHP, Value: hp},
+		{Var: protocol.SPMaxSP, Value: int32(ch.MaxSP)}, //nolint:gosec // see above
+		{Var: protocol.SPSP, Value: int32(ch.SP)},       //nolint:gosec // see above
+		{Var: protocol.SPBaseLevel, Value: int32(ch.BaseLevel)},
+		{Var: protocol.SPJobLevel, Value: int32(ch.JobLevel)},
+		{Var: protocol.SPStatusPoint, Value: int32(ch.StatusPoint)}, //nolint:gosec // see above
+		{Var: protocol.SPSkillPoint, Value: int32(ch.SkillPoint)},   //nolint:gosec // see above
+	}
+	for _, p := range par {
+		pkt, err := p.Encode()
+		if err != nil {
+			return err
+		}
+		if err := sess.Send(pkt); err != nil {
+			return err
+		}
+	}
+	// Zeny goes through ZC_LONGPAR_CHANGE: clif_updatestatus routes SP_ZENY
+	// there because a par change count is signed 32-bit and the wire value is
+	// read as a 32-bit amount by the client either way.
+	zeny, err := protocol.ZCLongParChange{Var: protocol.SPZeny, Value: int32(ch.Zeny)}.Encode() //nolint:gosec // zeny is bounded by the schema
+	if err != nil {
+		return err
+	}
+	return sess.Send(zeny)
+}
+
+// standEntry is the ZC_NOTIFY_STANDENTRY11 that makes the character appear.
+func (s *Server) standEntry(st *state) ([]byte, error) {
+	ch := &st.char
+	sitting := uint8(0)
+	if st.sitting {
+		sitting = 2
+	}
+	sex := uint8(1)
+	if ch.Sex == "F" {
+		sex = 0
+	}
+	return protocol.ZCStandEntry{
+		ID:          st.accountID,
+		GID:         st.charID,
+		Speed:       protocol.DefaultWalkSpeed,
+		Job:         ch.Class,
+		Head:        uint16(ch.Hair),
+		Weapon:      uint32(ch.Weapon),
+		Shield:      uint32(ch.Shield),
+		Accessory:   ch.HeadBottom,
+		Accessory2:  ch.HeadTop,
+		Accessory3:  ch.HeadMid,
+		HeadPalette: ch.HairColor,
+		BodyPalette: ch.ClothesColor,
+		HeadDir:     st.headDir,
+		Robe:        ch.Robe,
+		Sex:         sex,
+		X:           st.x,
+		Y:           st.y,
+		Dir:         st.dir,
+		XSize:       clientGrid,
+		YSize:       clientGrid,
+		State:       sitting,
+		Level:       ch.BaseLevel,
+		// clif_set_unit_idle sends -1 for both unless the actor is a mob with
+		// the HP-bar config on; a player always gets -1.
+		MaxHP: -1,
+		HP:    -1,
+		Body:  ch.Body,
+		Name:  ch.Name,
+	}.Encode()
+}
+
+// handleWalk moves the character. rAthena validates the destination through
+// unit_walktoxy and drops a request the path cannot reach; v1 checks the cell
+// only, because the path and the tick that plays it belong to M5.
+func (s *Server) handleWalk(sess *gonet.Session, st *state, f protocol.Frame) error {
+	if !st.authed {
+		return errors.New("world: not entered")
+	}
+	walk, err := protocol.DecodeCZRequestWalk(f.Body)
+	if err != nil {
+		return err
+	}
+	if st.sitting {
+		return nil // pc_cant_act while sitting
+	}
+	if st.grid != nil && !st.grid.Walkable(int(walk.X), int(walk.Y)) {
+		s.log().Debug("walk refused", "map", st.mapName, "x", walk.X, "y", walk.Y)
+		return nil
+	}
+
+	fromX, fromY := st.x, st.y
+	// clif_parse_WalkToXY ignores the packet's direction nibble and derives
+	// the facing from the step.
+	st.dir = calcDir(fromX, fromY, walk.X, walk.Y, st.dir)
+	st.x, st.y = walk.X, walk.Y
+
+	move := protocol.ZCNotifyMove{MoveStartTime: s.now()}
+	protocol.PackMoveData(move.Path[:], fromX, fromY, st.x, st.y, 8, 8)
+	pkt, err := move.Encode()
+	if err != nil {
+		return err
+	}
+	return sess.Send(pkt)
+}
+
+// handleChangeDir stores the facing and echoes it, as clif_parse_ChangeDir ->
+// clif_changed_dir does (the echo is self-only here: no other player exists).
+func (s *Server) handleChangeDir(sess *gonet.Session, st *state, f protocol.Frame) error {
+	if !st.authed {
+		return errors.New("world: not entered")
+	}
+	dir, err := protocol.DecodeCZChangeDir(f.Body)
+	if err != nil {
+		return err
+	}
+	if dir.Dir > 7 {
+		return nil
+	}
+	st.dir = dir.Dir
+	st.headDir = dir.HeadDir
+	pkt, err := protocol.ZCChangeDir{ID: st.accountID, HeadDir: dir.HeadDir, Dir: dir.Dir}.Encode()
+	if err != nil {
+		return err
+	}
+	return sess.Send(pkt)
+}
+
+// handleAction answers sit and stand. The fork echoes the new state with
+// ZC_NOTIFY_ACT even when the client is already in that state ("bugged client?
+// just refresh them"), so no state machine is needed. Attack (action 0/7) and
+// pickup (1) are M6/M7 and are ignored for now.
+func (s *Server) handleAction(sess *gonet.Session, st *state, f protocol.Frame) error {
+	if !st.authed {
+		return errors.New("world: not entered")
+	}
+	act, err := protocol.DecodeCZActionRequest(f.Body)
+	if err != nil {
+		return err
+	}
+	var typ uint8
+	switch act.Action {
+	case protocol.ActSitDown:
+		st.sitting = true
+		typ = protocol.ActSitDown
+	case protocol.ActStandUp:
+		st.sitting = false
+		typ = protocol.ActStandUp
+	default:
+		return nil // combat and pickup: M6/M7
+	}
+	pkt, err := protocol.ZCNotifyAct{SrcID: st.accountID, Type: typ}.Encode()
+	if err != nil {
+		return err
+	}
+	return sess.Send(pkt)
+}
+
+// handleTick answers CZ_TICK_SEND the way clif_parse_TickSend does: remember
+// the client's clock and send the server's.
+func (s *Server) handleTick(sess *gonet.Session, st *state) error {
+	if !st.authed {
+		return nil
+	}
+	pkt, err := protocol.ZCNotifyTime{Time: s.now()}.Encode()
+	if err != nil {
+		return err
+	}
+	return sess.Send(pkt)
+}
+
+// place picks the login cell: the stored position, else the stored save point,
+// else the configured spawn. A blocked cell falls back the same way, which is
+// rAthena's pc_lastpoint_special behaviour.
+func (s *Server) place(st *state) {
+	candidates := []Spawn{
+		{Map: st.char.LastMap, X: st.char.LastX, Y: st.char.LastY},
+		{Map: st.char.SaveMap, X: st.char.SaveX, Y: st.char.SaveY},
+	}
+	if g := s.Spawn; g.Map != "" {
+		candidates = append(candidates, g)
+	} else {
+		candidates = append(candidates, Spawn{Map: "prontera", X: 156, Y: 191})
+	}
+	for _, p := range candidates {
+		if p.Map == "" || p.X == 0 || p.Y == 0 {
+			continue
+		}
+		grid := s.Grids[p.Map]
+		if grid != nil && !grid.Walkable(int(p.X), int(p.Y)) {
+			continue
+		}
+		st.mapName, st.x, st.y, st.grid = p.Map, p.X, p.Y, grid
+		break
+	}
+	if st.mapName == "" {
+		// Every candidate was blocked: enter on the last one rather than
+		// strand the client, which is what rAthena's fallback warp does.
+		last := candidates[len(candidates)-1]
+		st.mapName, st.x, st.y, st.grid = last.Map, last.X, last.Y, s.Grids[last.Map]
+	}
+	st.dir = st.char.BaseDirection & 7
+	st.headDir = 0
+}
+
+func (s *Server) save(ctx context.Context, st *state) error {
+	ch := st.char
+	ch.LastMap, ch.LastX, ch.LastY = st.mapName, st.x, st.y
+	ch.BaseDirection = st.dir
+	if err := s.Characters.Save(ctx, ch); err != nil {
+		return err
+	}
+	st.char = ch
+	return nil
+}
+
+func (s *Server) refuse(sess *gonet.Session, code uint8) error {
+	pkt, err := protocol.ZCRefuseEnter{Error: code}.Encode()
+	if err != nil {
+		return err
+	}
+	if err := sess.Send(pkt); err != nil {
+		return err
+	}
+	return fmt.Errorf("world: entry refused with code %d", code)
+}
+
+// now is the millisecond tick the client's clocks are relative to. rAthena
+// sends its uptime tick; time since process start is the same thing, and a
+// wrap every 49 days is what rAthena does too.
+func (s *Server) now() uint32 {
+	return uint32(time.Since(start).Milliseconds()) //nolint:gosec // intentional truncation, see above
+}
+
+var start = time.Now()
+
+// The eight-way facing values, from src/map/path.hpp enum directions.
+const (
+	dirNorth     uint8 = 0
+	dirNorthWest uint8 = 1
+	dirWest      uint8 = 2
+	dirSouthWest uint8 = 3
+	dirSouth     uint8 = 4
+	dirSouthEast uint8 = 5
+	dirEast      uint8 = 6
+	dirNorthEast uint8 = 7
+)
+
+// calcDir is map_calc_dir_xy from src/map/map.cpp. The fork compares the two
+// axis deltas as thirds; keeping its two branches (east side and west side)
+// apart preserves the strict/non-strict boundary on each.
+func calcDir(srcX, srcY, x, y uint16, srcDir uint8) uint8 {
+	dx := int(x) - int(srcX)
+	dy := int(y) - int(srcY)
+	switch {
+	case dx == 0 && dy == 0:
+		return srcDir // knockback_left is off in the fork's config
+	case dx > 0:
+		return calcDirEast(dx, dy)
+	default:
+		return calcDirWest(dx, dy)
+	}
+}
+
+func calcDirEast(dx, dy int) uint8 {
+	if dy >= 0 {
+		switch {
+		case dx >= dy*3:
+			return dirEast
+		case dx*3 < dy:
+			return dirNorth
+		default:
+			return dirNorthEast
+		}
+	}
+	switch {
+	case dx >= -dy*3:
+		return dirEast
+	case dx*3 < -dy:
+		return dirSouth
+	default:
+		return dirSouthEast
+	}
+}
+
+func calcDirWest(dx, dy int) uint8 {
+	if dy <= 0 {
+		switch {
+		case dx*3 >= dy:
+			return dirSouth
+		case dx < dy*3:
+			return dirWest
+		default:
+			return dirSouthWest
+		}
+	}
+	switch {
+	case -dx*3 <= dy:
+		return dirNorth
+	case -dx > dy*3:
+		return dirWest
+	default:
+		return dirNorthWest
+	}
+}
+
+func (s *Server) context() context.Context {
+	if s.Context != nil {
+		return s.Context
+	}
+	return context.Background()
+}
+
+func (s *Server) log() *slog.Logger {
+	if s.Log != nil {
+		return s.Log
+	}
+	return slog.Default()
+}
