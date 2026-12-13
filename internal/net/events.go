@@ -67,6 +67,7 @@ func (e *events) OnOpen(c gnet.Conn) ([]byte, gnet.Action) {
 	}
 	c.SetContext(sess)
 	e.idle.Store(sess, time.Now().UnixNano())
+	e.server.recordConnection(1)
 	e.server.log().Debug("session opened", "remote", sess.Remote.String())
 	return nil, gnet.None
 }
@@ -80,6 +81,7 @@ func (e *events) OnClose(c gnet.Conn, err error) gnet.Action {
 	}
 	e.idle.Delete(sess)
 	sess.Close()
+	e.server.recordConnection(-1)
 	e.server.Handler.Closed(sess)
 	if err != nil && !isCleanClose(err) {
 		e.server.log().Debug("session ended", "remote", sess.Remote.String(), "err", err)
@@ -106,7 +108,6 @@ func (e *events) OnTraffic(c gnet.Conn) gnet.Action {
 	if !ok {
 		return gnet.Close
 	}
-	e.idle.Store(sess, time.Now().UnixNano())
 
 	if c.InboundBuffered() > 0 && e.read(c, sess) != gnet.None {
 		// A refused frame still has to reach the client: the handler queued
@@ -133,12 +134,31 @@ func (e *events) read(c gnet.Conn, sess *Session) gnet.Action {
 	if err != nil {
 		return gnet.Close
 	}
-	sess.pending = append(sess.pending, chunk...)
-	rest, derr := e.server.drain(sess, sess.pending, e.server.log())
-	sess.pending = rest
+	pending := append(sess.pending, chunk...)
+	// The cap applies to bytes not yet forming a complete frame, so legal
+	// pipelined frames in the pre-drain buffer must not count against it: the
+	// pre-drain bound is only the cap plus the largest legal frame, so a
+	// client cannot grow the process buffer without limit while one read
+	// event can still carry the cap plus a full frame.
+	if limit := e.server.MaxPendingBytes; limit > 0 && len(pending) > limit+protocol.MaxFrameSize {
+		e.server.log().Warn("pending buffer overflow", "remote", sess.Remote.String())
+		return gnet.Close
+	}
+	rest, derr := e.server.drain(sess, pending, e.server.log())
 	if derr != nil {
 		return gnet.Close
 	}
+	// Bound the undecoded remainder drain hands back: bytes still waiting to
+	// form a frame, never bytes of frames already decoded in this event.
+	if limit := e.server.MaxPendingBytes; limit > 0 && len(rest) > limit {
+		e.server.log().Warn("pending buffer overflow", "remote", sess.Remote.String())
+		return gnet.Close
+	}
+	sess.pending = rest
+	// The idle stamp moves only on a decoded frame, not on raw bytes: a client
+	// dribbling one byte at a time never completes a frame and must still be
+	// reaped by IdleTimeout.
+	e.idle.Store(sess, time.Now().UnixNano())
 	return gnet.None
 }
 

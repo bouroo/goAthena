@@ -1,0 +1,26 @@
+# OPTIONAL: the rAthena game-data volume for map shards. The image ships
+# without the third_party tree (Containerfile/.dockerignore), so an operator
+# must populate this claim with the third_party/rathenaThailand submodule
+# content (at least db/pre-re/map_cache.dat, db/pre-re/mob_db.yml and
+# npc/pre-re/mobs/...). Shards boot without it: walks go unvalidated and mobs
+# fall back to packet defaults (README "Game data").
+#
+# After the claim is populated, uncomment the gamedata volume, volumeMount
+# and GOATHENA_MAP_* env vars in statefulset-map.yaml.
+#
+# The size and storageClassName are placeholders: pick what the cluster
+# provides. Read-only access control (fsGroup etc.) is unnecessary — the
+# content is operator-published and the shard only reads.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: goathena-gamedata
+  namespace: goathena
+spec:
+  accessModes:
+    - ReadOnlyMany
+  # storageClassName: leave to the cluster default; set explicitly if the
+  # cluster has no default class.
+  resources:
+    requests:
+      storage: 5Gi

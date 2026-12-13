@@ -106,3 +106,22 @@ listen:
   login: ":6900"
   char: ":6121"
   map: ":5121"
+
+net:
+  # Per-connection limits every game listener enforces.
+  # How long a connection may go without delivering a complete frame. The
+  # stamp only moves on decoded frames, so a client dribbling partial bytes
+  # never stays alive. <= 0 disables the reaper.
+  idle_timeout: 1m
+  # Sustained inbound frames per second per connection; a token bucket
+  # refills at this rate and an empty bucket drops the connection.
+  # <= 0 disables the limit.
+  frame_rate: 200
+  # Bucket capacity: how many frames a connection may send at once.
+  # <= 0 means twice frame_rate.
+  frame_burst: 400
+  # Bytes received but not yet forming a complete frame, per connection.
+  # Must be at least 32768 (the total wire length of the biggest legal frame, opcode and length prefix included).
+  max_pending_bytes: 65536
+  # Per-session outbound buffer depth. <= 0 keeps the default of 64.
+  write_queue: 64

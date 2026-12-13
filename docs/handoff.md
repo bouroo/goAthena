@@ -27,7 +27,7 @@
 | **M7** | Inventory + equipment: containers, itemdb effects, zeny | ✅ | `internal/world/equip.go`; `internal/protocol` gained `CZ_USE_ITEM` 0x0439, `CZ_REQ_WEAR_EQUIP_V5` 0x0998, `CZ_REQ_TAKEOFF_EQUIP` 0x00AB and their three acks, plus `ZC_STATUS` 0x00BD; `go test -race ./...`; e2e prints `unequip: Knife index 2 flag 0 (0 = ok)`, the bare-hand status `atk 2..2 … aspd 498`, `equip: Knife index 2 location 0x2 result 0 (0 = ok)`, the armed status `atk 19..19 … aspd 647`, `inventory: atk 2 -> 19 with the Knife` and `heal: use item 501 amount 9 result 1` / `heal: HP 34 -> 40 (+6)`. The start kit is `char.start_items` (`1201,1,2:2301,1,16`), seeded by the char role on creation. |
 | **M8** | NPC script subset: compiler, dialog packets, kafra, warps | ✅ | `internal/world/npc.go` (parser + compiler), `dialog.go` (state machine, warp), `kafra.go` (storage moves); `internal/protocol/npc.go`; `go test -race ./...`; e2e prints `dialog: Welcome to the Kafra Corporation.`, `kafra in: add item 501 x1 at slot 1`, `kafra out: ack item 501 x8 result 0`, `npc: warp prontera.gat 156,191` |
 | **M9** | Shard redirect + zone directory, cross-shard handoff | ✅ | `internal/world/handoff.go`: a script warp to a map this shard does not serve resolves through `internal/zone`, saves the destination cell, detaches the player and sends `ZC_NPCACK_SERVERMOVE`; the client re-enters the other shard with the same login session. `go test -race ./...` (`TestHandoffReentersOnTheTargetShard`: two real listeners, A redirects, the same session gets `ZC_ACCEPT_ENTER` on B at the redirected cell, the player is absent from A); `docker compose -f compose.yml -f compose.shards.yml up -d --build` + `go run ./cmd/e2e … -map2 127.0.0.1:5122` prints `npc: shard move prontera.gat 156,191`, `shard redirect: prontera.gat 156,191 at 127.0.0.1:5122`, `redirect: connected to 127.0.0.1:5122`, `redirect: second CZ_ENTER accepted, E2EHero at 156,191` |
-| **M10** | Hardening + cloud: OTel spans, loadgen, k8s manifests, security pass | 📋 | Prometheus `/metrics` and the OTel setup exist; the rest is not started |
+| **M10** | Hardening + cloud: per-connection net limits, OTel frame spans and role db child spans, load generator, k8s manifests, CI coverage gate | ✅ | `internal/net` (`takeToken` token bucket, `MaxPendingBytes` pending cap, frame-only idle stamp; `limits_test.go`), `internal/net/telemetry.go` with the four Prometheus instruments, `cmd/loadgen` + `internal/loadgen`, `deploy/k8s/`, `hack/coverage-gate.sh 60` wired into the CI integration job. Evidence: loadgen 50/50 sessions on the compose stack, `RESULT: PASS` at `-budget-p95 500ms` and `RESULT: FAIL` (exit 1) at 1ms; coverage gate green — `internal/protocol` 74.5%, `internal/data` 81.2%, `internal/persistence` 77.9%. Detail: "M10 facts for the next session" below; the two new loops in §3; §6 open items; §8 ledger. |
 | **M11** | PostgreSQL lane (optional, post-v1) | 📋 | out of v1 scope |
 
 M9's two-shard compose shape is an overlay, `compose.yml` + `compose.shards.yml`,
@@ -193,9 +193,25 @@ docker compose exec -T mariadb mariadb -ugoathena -pgoathena ragnarok \
 
 Every run needs a fresh account (the e2e creates `E2EHero` only on an empty
 account) and a restarted shard (mob HP lives in the shard, not the database).
-See the reset recipe in the M7 notes: delete the account's `inventory` rows and
-`char` row, delete the `login` row, re-insert it, then
-`docker compose restart goathena`.
+Reset recipe — delete the old account's `inventory` rows, its `char` row,
+then the `login` row, re-insert it, then `docker compose restart goathena`:
+
+```sh
+docker compose exec -T mariadb mariadb -ugoathena -pgoathena ragnarok -e \
+  "DELETE FROM inventory WHERE char_id IN (SELECT char_id FROM \`char\` WHERE account_id = (SELECT account_id FROM login WHERE userid = 'e2e'));\
+  DELETE FROM \`char\` WHERE account_id = (SELECT account_id FROM login WHERE userid = 'e2e');\
+  DELETE FROM login WHERE userid = 'e2e';\
+  INSERT INTO login (userid, user_pass, sex, email, character_slots)\
+  VALUES ('e2e','secret','M','e2e@example.com',15);"
+docker compose restart goathena
+```
+
+Hit live: re-inserting only the `login` row is not enough, because the
+previous account's `char` row for `E2EHero` outlives its `login` row and the
+name stays taken. The char role then refuses creation with code 0
+(`refuseMakeNameTaken`, `internal/char/char.go:459`) and the e2e dies
+`char server refused the creation with code 0` (`cmd/e2e/main.go`). The reset
+must delete the stale `char` row and its `inventory` rows too, as above.
 
 To watch the kill land on the first swing, give the test character a mid-game row:
 
@@ -206,11 +222,115 @@ docker compose exec -T mariadb mariadb -ugoathena -pgoathena ragnarok -e \
   WHERE account_id=2000000;"
 ```
 
+M10 adds two loops on top of the five:
+
+```sh
+./hack/coverage-gate.sh 60                     # coverage gate, live DSN needed
+go run ./cmd/loadgen -users 50 -duration 30s -budget-p95 500ms
+```
+
+The coverage gate runs `go test -cover` per gated package (`internal/protocol`,
+`internal/data`, `internal/persistence`) and fails below the threshold; CI runs
+it in the integration job against live MariaDB and Valkey. Measured against
+the compose stack: `internal/protocol` 74.5%, `internal/data` 81.2%,
+`internal/persistence` 77.9% — the gate is green.
+
+The load generator drives N concurrent sessions through login→char→map enter
+(the e2e's wire sequence, per the package doc), holds each map connection for
+`-duration` sending the keepalive at `-rate`, and prints the concurrently held
+count plus p50/p95/p99/min/max per stage. `-budget-p95` judges the **login,
+char and map** stage p95s only — the frame latency budget — not the session
+total: the `total` row samples the whole session, which includes the
+`-duration` hold, so it is reported but never judged (any run with
+`-duration` over `-budget-p95` would fail by construction otherwise). The run
+exits 1 when any session failed or a protocol stage p95 exceeded `-budget-p95`,
+and 2 on a bad flag or a failed JSON write; `-json` switches the summary to
+machine-readable output.
+
 Service-backed tests need live dependencies:
 
 ```sh
 GOATHENA_TEST_DSN='…' GOATHENA_TEST_VALKEY='127.0.0.1:6379' go test ./...
 ```
+
+---
+
+### M10 facts for the next session
+
+- **Net limits and defaults** (`internal/config` `net:` section, `config.yaml`):
+  `idle_timeout: 1m`, `frame_rate: 200`, `frame_burst: 400` (bucket capacity;
+  `<= 0` means twice `frame_rate`), `max_pending_bytes: 65536` (validated at
+  least 32768 — `protocol.MaxFrameSize` is the frame's TOTAL wire length,
+  opcode and length prefix included: `Decoder.FrameLength` returns the total
+  and `ReadFrame` slices `buf[bodyStart:n]`, so the biggest legal frame is
+  32768 bytes and one incomplete maximum-size frame needs at most 32768
+  pending bytes; `internal/config`'s `minPendingFrameBytes` is 32768 and its
+  comment says so — the earlier 32772 double-counted the prefix),
+  `write_queue: 64` (`<= 0` keeps the package default). Env overrides:
+  `GOATHENA_NET_IDLE_TIMEOUT`, `GOATHENA_NET_FRAME_RATE`,
+  `GOATHENA_NET_FRAME_BURST`, `GOATHENA_NET_MAX_PENDING_BYTES`,
+  `GOATHENA_NET_WRITE_QUEUE`. The bucket refills whole seconds only
+  (`takeToken`), and the idle stamp moves only on a decoded frame
+  (`internal/net/events.go`), so both dribble attacks die.
+- **Span and metric names.** One `goathena.frame` span per client frame
+  (attributes `server`, `opcode` as `0x%04X`, `peer.address`; the handler
+  receives the span's context, so child spans link to it). Role child spans:
+  `db.auth.account`, `db.auth.session` (login), `db.char.list`, `db.char.load`,
+  `db.char.create` (char), `db.world.char_load`, `db.world.char_save`,
+  `db.world.item_write` (map). Four Prometheus instruments on the existing
+  `/metrics`: `goathena.frames` (counter), `goathena.frame.errors` (counter),
+  `goathena.frame.duration` (histogram, ms), `goathena.connections` (counter,
+  up on open, down on close). Tracers resolve lazily from the global provider
+  (`telemetry.Tracer`), so a test binary without Setup gets no-op defaults.
+  One ordering caveat (§6): the frame span ends when the handler returns
+  (`serveFrame`, `internal/net/server.go`), and the map role's `db.world.item_write`
+  child span opens on the shard goroutine afterwards — the insert runs through
+  `Shard.Post`, not inline — so that child reads as finishing after its parent
+  and the frame's duration excludes the database write.
+- **Env override formats.** `GOATHENA_AUTH_CHAR_SERVERS` replaces the file's
+  `auth.char_servers` with a comma-separated list of `ip:port` or
+  `name:ip:port` (a `CharServers` `UnmarshalText`; a malformed entry fails the
+  boot naming the variable) — the env walk never descends into slice elements,
+  so this is the only override that slice has. `GOATHENA_ZONE_DEFAULT_IP` and
+  `GOATHENA_ZONE_DEFAULT_PORT` override `zone.default`, which is what the map
+  StatefulSet sets from the downward API (`status.podIP`) so each shard
+  advertises its own address in `ZC_NPCACK_SERVERMOVE`.
+- **Loadgen flags and exit codes** (`cmd/loadgen`): `-login`, `-char`, `-map`
+  (addresses, defaults `127.0.0.1:6900/6121/5121`), `-users` (50), `-duration`
+  (30s, the hold time), `-account-prefix` (loadgen; session i logs in as
+  `<prefix>i` — each session needs its own account because the session store is
+  keyed by account), `-password` (secret), `-budget-p95` (0 disables), `-rate`
+  (keepalive frames per second, `CZ_TICK_SEND`), `-stop-after` (`login`,
+  `char` or `map`), `-json`. Exit 0 clean, 1 on any failed session or a stage
+  p95 over budget, 2 on a bad flag (`-rate` above 1e9 or an unknown
+  `-stop-after`) or a failed JSON write. The budget judges the protocol
+  stages only — the login, char and map stage p95s: `total` samples the whole
+  session wall time including the `-duration` hold, so it is reported in the
+  table but never judged.
+
+- **Loadgen seed recipe.** The tool logs in as `loadgen0`..`loadgen(N-1)` for `-users N` (session i is `<account-prefix><i>`, i from 0), so the seed
+  must cover exactly 0..N-1 — the earlier recipe seeded 1..N and left
+  `loadgen0` missing, failing one session with `login refused (code 0)`.
+  For 50 users:
+
+  ```sh
+  docker compose exec -T mariadb mariadb -ugoathena -pgoathena ragnarok -e \
+    "WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 49) \
+     INSERT INTO login (userid, user_pass, sex, email, character_slots) \
+     SELECT CONCAT('loadgen', n), 'secret', 'M', CONCAT('loadgen', n, '@example.com'), 15 FROM seq;"
+  ```
+
+- **k8s manifest set** (`deploy/k8s/`, listed by `kustomization.yaml`,
+  namespace `goathena`): `namespace`, `secret` (placeholder `CHANGE_ME`
+  values), `configmap`, `migration-job` (one-shot, `backoffLimit: 0`; the
+  primary mechanism is the per-pod `goathena migrate` init container),
+  `service-login`, `service-char` (pinned `clusterIP: 10.96.0.61`),
+  `service-map` (headless), `deployment-login`, `deployment-char`,
+  `statefulset-map` (`replicas: 1` — the map set is per-StatefulSet, not
+  per-pod), `pvc-gamedata` (optional; game-data paths stay empty until the PVC
+  is populated). The k8s README records the known limitations: no ingress for
+  the game ports, no PDB/NetworkPolicy/metrics Service, shards scale by adding
+  one StatefulSet per disjoint map set.
 
 ---
 
@@ -801,8 +921,11 @@ no birthdate at all. The tests cover both modes
 | `HC_NOTIFY_ACCESSIBLE_MAPNAME` | Low | rAthena lets the player pick a map when the character's own map has no server (`src/char/char_clif.cpp:1093`). The char role refuses instead. |
 | Rename | Low | `CH_REQ_IS_VALID_CHARNAME` (`0x028D`) and `CH_REQ_CHANGE_CHARNAME` (`0x08FC`) are not implemented. |
 | GRF→map-cache compile tool | Medium | `db/pre-re/map_cache.dat` holds eight maps (alberta, izlude, morocc, prontera, prt_church, prt_fild05, prt_fild08, prt_in) and no training ground, so `new_1-1` (rAthena's `start_point_pre`) is unplayable until a cache is compiled from GRF with `third_party/rathenaThailand/src/tool/mapcache.cpp`. The default start is `prontera` for that reason; compile the cache before pointing `char.start_map` back at `new_1-1`. |
-| Coverage gate | Low | The old handoff had a 60% floor. The rebuilt tree has no coverage gate yet. |
+| Coverage gate | Low | Done in M10: `hack/coverage-gate.sh 60` over `internal/protocol`, `internal/data`, `internal/persistence`, wired into the CI integration job (`.github/workflows/ci.yml`). Green against the live stack: `internal/protocol` 74.5%, `internal/data` 81.2% and `internal/persistence` 77.9% all pass the 60% floor. |
+| Map item-write child span opens after the frame span | Low | The map role's `db.world.item_write` span opens on the shard goroutine, after the `goathena.frame` span has already ended (`serveFrame` ends it when the handler returns; the inventory insert runs through `Shard.Post`). The trace therefore shows the child finishing after its parent, and the frame's duration excludes the database write. Fixing it means ending the frame span after the posted work, or spanning the write from the handler's goroutine. |
 | Plant / infinite defence | Low | The fork's plant rule is keyed on `MD_IGNOREMELEE`, not on `Race: Plant`: `infdef = is_infinite_defense(...)` (`src/map/battle.cpp:5452`, defined at `:2890`) gates the `battle_calc_attack_plant` branch (`:4951`), and the mode comes from a mob's `Modes: IgnoreMelee: true` (`src/map/mob.cpp:5543-5571`). Poring has `Ai: 02` and no `Modes` block (`db/pre-re/mob_db.yml:134-177`), so it correctly takes normal damage. 45 mobs in the shipped `mob_db.yml` carry `IgnoreMelee: true` and would wrongly take full damage today. The mode is not read by `internal/world`; this is a recorded gap, not an implemented rule. |
+| Cross-role trace propagation | Low | M10 spans stop at the role boundary: `internal/session.Session` (`session.go`) carries `AccountID`, `LoginID1/2`, `Sex`, `IP`, `ExpiresAt` and no trace context, and each role's `goathena.frame` span starts from `context.Background()` (`internal/net/telemetry.go`), so one login→char→map flow is three unrelated traces. Linking them needs the traceparent carried in the session record (or the handoff packet). |
+| k8s manifests never applied against a live API server | Low | Only an offline render (`kubectl kustomize deploy/k8s`) and a YAML syntax parse have run (`.github/workflows/ci.yml`), so server-side schema correctness — and the init-container/migration path — is unverified. The char Service also pins `clusterIP: 10.96.0.61`, which requires the cluster's service CIDR to contain the address; `deploy/k8s/README.md` documents the prerequisite and the two places to change (the Service's `clusterIP:` and login's `GOATHENA_AUTH_CHAR_SERVERS`). |
 
 ---
 
@@ -844,3 +967,4 @@ no birthdate at all. The tests cover both modes
 | this commit | M8: the `script` NPC parser and the seven-statement compiler (`internal/world/npc.go`), the dialog state machine and same-shard warp (`dialog.go`), the kafra window (`kafra.go`), the dialog/kafra wire packets (`internal/protocol/npc.go`), `map.npc_files`, the `pc_cant_act` gate, and `scripts/npc_demo.txt`; evidence `go test -race ./...` and the e2e's kafra and dialog legs |
 | this commit | M9: the cross-shard handoff (`internal/world/handoff.go`), `ZC_NPCACK_SERVERMOVE` 0x0AC7 (`internal/protocol`), `Server.Zones` wired from `cmd/goathena/main.go`'s stores, `GOATHENA_MAP_MAPS`/`MAP_SPAWN_FILES`/`MAP_NPC_FILES` list overrides, and the `compose.shards.yml` two-shard overlay; evidence `go test -race ./...` and the e2e's `npc: shard move prontera.gat 156,191` → `redirect: second CZ_ENTER accepted, E2EHero at 156,191` |
 | this commit | M5 follow-up, three M4 fixes: refuse `CZ_ENTER` with the fork's 0x006A instead of the uncalled 0x0074, fill the status window with `ZC_COUPLESTATUS` (and record the `ZC_STATUS` deferral), and spawn from the fork's region-named field scripts with an explicit empty-map warning; the AOI corner test now goes through the announce path |
+| this commit | M10: the per-connection net limits (`internal/net`: token-bucket flood control, pending-bytes cap, frame-only idle stamp; `net:` config section with `GOATHENA_NET_*` overrides), the `goathena.frame` span and the four Prometheus instruments (`internal/net/telemetry.go`) with role database child spans, the load generator (`cmd/loadgen`, `internal/loadgen`), the Kubernetes manifest set (`deploy/k8s/`), the `GOATHENA_ZONE_DEFAULT_IP`/`GOATHENA_ZONE_DEFAULT_PORT`/`GOATHENA_AUTH_CHAR_SERVERS` overrides, and the CI coverage gate (`hack/coverage-gate.sh 60`) plus offline manifest check; evidence `go test -race ./...`, `./hack/coverage-gate.sh 60` green — measured `internal/protocol` 74.5%, `internal/data` 81.2%, `internal/persistence` 77.9% — and loadgen on the compose stack: 50/50 sessions OK, login p95 65.071ms / char p95 10.122ms / map p95 17.522ms, `RESULT: PASS` exit 0 at `-budget-p95 500ms`, `RESULT: FAIL` exit 1 at 1ms |

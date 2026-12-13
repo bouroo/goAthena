@@ -26,7 +26,7 @@ func newEcho() *echoHandler {
 	return &echoHandler{handled: make(chan protocol.Frame, 16), closed: make(chan struct{}, 16)}
 }
 
-func (h *echoHandler) Handle(s *Session, f protocol.Frame) error {
+func (h *echoHandler) Handle(_ context.Context, s *Session, f protocol.Frame) error {
 	if h.handled != nil {
 		h.handled <- f
 	}

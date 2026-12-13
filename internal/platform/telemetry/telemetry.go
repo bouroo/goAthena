@@ -17,6 +17,7 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/bouroo/goAthena/internal/config"
 )
@@ -76,6 +77,12 @@ func Setup(ctx context.Context, cfg config.Telemetry) (Provider, error) {
 
 // Metrics is the Prometheus scrape handler.
 func (p Provider) Metrics() http.Handler { return p.metrics }
+
+// Tracer returns a tracer in the named scope from the global tracer provider.
+// The net layer and the roles take their tracers through here, so one provider
+// serves the whole process: Setup installs it at boot, and the global provider
+// forwards tracers created before Setup to the delegate once it lands.
+func Tracer(name string) trace.Tracer { return otel.Tracer(name) }
 
 // Shutdown flushes and stops every provider, newest first.
 func (p Provider) Shutdown(ctx context.Context) error {

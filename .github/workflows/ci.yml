@@ -26,6 +26,14 @@ jobs:
         run: go build ./...
       - name: Test
         run: go test -race ./...
+      - name: Install kubectl (pinned)
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.31.2
+      - name: Kustomize
+        run: kubectl kustomize deploy/k8s
+      - name: YAML syntax
+        run: ruby -ryaml -e 'Dir["deploy/k8s/*.{yaml,yml}"].sort.each { |f| YAML.load_stream(File.read(f), f) }'
 
   lint:
     runs-on: ubuntu-latest
@@ -78,6 +86,11 @@ jobs:
           GOATHENA_TEST_DSN: "goathena:goathena@tcp(127.0.0.1:3306)/ragnarok?parseTime=true&loc=UTC&charset=utf8mb4"
           GOATHENA_TEST_VALKEY: "127.0.0.1:6379"
         run: go test -race ./...
+      - name: Coverage gate (60% floor)
+        env:
+          GOATHENA_TEST_DSN: "goathena:goathena@tcp(127.0.0.1:3306)/ragnarok?parseTime=true&loc=UTC&charset=utf8mb4"
+          GOATHENA_TEST_VALKEY: "127.0.0.1:6379"
+        run: ./hack/coverage-gate.sh 60
 
   image:
     runs-on: ubuntu-latest

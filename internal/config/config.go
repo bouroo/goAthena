@@ -3,6 +3,7 @@
 package config
 
 import (
+	"encoding"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -47,6 +48,7 @@ type Config struct {
 	Char      Char      `yaml:"char"`
 	Map       Map       `yaml:"map"`
 	Listen    Listen    `yaml:"listen"`
+	Net       Net       `yaml:"net"`
 }
 
 // Valkey is the shared store: login sessions and the zone directory.
@@ -71,14 +73,63 @@ type Auth struct {
 	SessionTTL time.Duration `yaml:"session_ttl" env:"AUTH_SESSION_TTL"`
 	// CharServers are the char servers advertised to clients. When empty,
 	// the local char listener is advertised.
-	CharServers []Server `yaml:"char_servers"`
+	CharServers CharServers `yaml:"char_servers" env:"AUTH_CHAR_SERVERS"`
 }
 
 // Server is one advertised game server endpoint.
+//
+// The env tags reach zone.default only: walkEnv descends into structs but
+// never into slices or maps, so the Server elements of auth.char_servers
+// and zone.maps carry tags nothing reads — that slice has
+// GOATHENA_AUTH_CHAR_SERVERS instead and zone.maps stays file-only.
 type Server struct {
 	Name string `yaml:"name"`
-	IP   string `yaml:"ip"`
-	Port uint16 `yaml:"port"`
+	IP   string `yaml:"ip" env:"ZONE_DEFAULT_IP"`
+	Port uint16 `yaml:"port" env:"ZONE_DEFAULT_PORT"`
+}
+
+// CharServers is auth.char_servers, the endpoints the login role advertises
+// in AC_ACCEPT_LOGIN. GOATHENA_AUTH_CHAR_SERVERS replaces the file's list
+// with a comma-separated one, because the env walk never reaches slice
+// elements: "ip:port" or "name:ip:port" per entry. The literal IPv4 per
+// entry is what the packet carries — clients never resolve a DNS name for
+// the handoff (protocol.CharServer, internal/auth AC_ACCEPT_LOGIN).
+type CharServers []Server
+
+// UnmarshalText parses the comma-separated override. Every entry must carry
+// an ip and a port; the name prefix is optional. An error names the offending
+// entry, and setLeaf wraps it with the variable name.
+func (cs *CharServers) UnmarshalText(text []byte) error {
+	raw := strings.TrimSpace(string(text))
+	if raw == "" {
+		*cs = nil
+		return nil
+	}
+	var out CharServers
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			return fmt.Errorf("empty entry in %q", string(text))
+		}
+		parts := strings.Split(entry, ":")
+		if len(parts) == 2 {
+			parts = append([]string{""}, parts...)
+		}
+		if len(parts) != 3 {
+			return fmt.Errorf("%q is not ip:port or name:ip:port", entry)
+		}
+		name, host, port := parts[0], parts[1], parts[2]
+		if net.ParseIP(host) == nil {
+			return fmt.Errorf("%q: %q is not an ip address", entry, host)
+		}
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return fmt.Errorf("%q: %q is not a port", entry, port)
+		}
+		out = append(out, Server{Name: name, IP: host, Port: uint16(n)})
+	}
+	*cs = out
+	return nil
 }
 
 // Zone is the map directory: which map server serves which map.
@@ -225,6 +276,27 @@ type Listen struct {
 	Map   string `yaml:"map" env:"LISTEN_MAP"`
 }
 
+// Net configures the per-connection limits every game listener enforces.
+type Net struct {
+	// IdleTimeout bounds a connection that delivers no complete frame. The
+	// stamp only moves on decoded frames, so a client dribbling partial bytes
+	// never stays alive. <= 0 disables the reaper.
+	IdleTimeout time.Duration `yaml:"idle_timeout" env:"NET_IDLE_TIMEOUT"`
+	// FrameRate is the sustained inbound frames per second one connection may
+	// send; a token bucket refills at this rate. <= 0 disables the limit.
+	FrameRate int `yaml:"frame_rate" env:"NET_FRAME_RATE"`
+	// FrameBurst is the bucket capacity, i.e. how many frames a connection may
+	// send at once. <= 0 means twice FrameRate.
+	FrameBurst int `yaml:"frame_burst" env:"NET_FRAME_BURST"`
+	// MaxPendingBytes bounds the bytes received but not yet forming a complete
+	// frame, per connection. A client that never completes a frame must not
+	// grow the server's memory.
+	MaxPendingBytes int `yaml:"max_pending_bytes" env:"NET_MAX_PENDING_BYTES"`
+	// WriteQueue is the per-session outbound buffer depth. <= 0 keeps the
+	// package default of 64.
+	WriteQueue int `yaml:"write_queue" env:"NET_WRITE_QUEUE"`
+}
+
 // Default returns the configuration used when no file is given.
 func Default() Config {
 	return Config{
@@ -250,6 +322,13 @@ func Default() Config {
 			StartItems: "1201,1,2:2301,1,16",
 		},
 		Listen: Listen{Login: ":6900", Char: ":6121", Map: ":5121"},
+		Net: Net{
+			IdleTimeout:     time.Minute,
+			FrameRate:       200,
+			FrameBurst:      400,
+			MaxPendingBytes: 65536,
+			WriteQueue:      64,
+		},
 	}
 }
 
@@ -296,6 +375,7 @@ func (c Config) Validate() error {
 	errs = append(errs, c.validateZone()...)
 	errs = append(errs, c.validateChar()...)
 	errs = append(errs, c.validateMap()...)
+	errs = append(errs, c.validateNet()...)
 	return errors.Join(errs...)
 }
 
@@ -409,6 +489,39 @@ func (c Config) validateChar() []error {
 	return errs
 }
 
+// minPendingFrameBytes is the total wire length of the biggest legal frame:
+// protocol.MaxFrameSize (32768, rAthena's clif.cpp ceiling) already includes
+// the 2-byte opcode and the 2-byte length prefix, so a pending buffer holding
+// one incomplete maximum-size frame needs at most 32768 bytes. Spelled out
+// locally because this package must not import internal/protocol.
+const minPendingFrameBytes = 32768
+
+func (c Config) validateNet() []error {
+	var errs []error
+	if c.Net.FrameRate < 0 {
+		errs = append(errs, errors.New("net.frame_rate: must not be negative"))
+	}
+	if c.Net.FrameBurst < 0 {
+		errs = append(errs, errors.New("net.frame_burst: must not be negative"))
+	}
+	if c.Net.FrameRate > 0 && c.Net.FrameBurst > 0 && c.Net.FrameBurst < c.Net.FrameRate {
+		// A burst below the sustained rate would starve the bucket between
+		// refills and throttle a client that never exceeds the rate.
+		errs = append(errs, fmt.Errorf("net.frame_burst %d: must be at least net.frame_rate %d",
+			c.Net.FrameBurst, c.Net.FrameRate))
+	}
+	if c.Net.MaxPendingBytes <= 0 {
+		errs = append(errs, errors.New("net.max_pending_bytes: must be positive"))
+	} else if c.Net.MaxPendingBytes < minPendingFrameBytes {
+		errs = append(errs, fmt.Errorf("net.max_pending_bytes %d: must be at least %d (the total wire length of the biggest legal frame)",
+			c.Net.MaxPendingBytes, minPendingFrameBytes))
+	}
+	if c.Net.WriteQueue < 0 {
+		errs = append(errs, errors.New("net.write_queue: must not be negative"))
+	}
+	return errs
+}
+
 // Level returns the configured slog level.
 func (c Config) Level() slog.Level {
 	lvl, _ := parseLevel(c.Log.Level) // validated in Validate
@@ -464,7 +577,51 @@ func walkEnv(rv reflect.Value, lookup func(string) (string, bool)) error {
 	return nil
 }
 
+// setTextSlice hands a struct-slice leaf (CharServers) its raw text so the
+// type's own Unmarshaler parses it; handled reports whether the leaf took
+// that path, so setLeaf can fall through to the kind switch otherwise. The
+// variable name wraps the parse error here because the Unmarshaler only sees
+// the value, never the variable that carried it.
+func setTextSlice(fv reflect.Value, raw, name string) (handled bool, err error) {
+	if fv.Kind() != reflect.Slice || fv.Type().Elem().Kind() != reflect.Struct {
+		return false, nil
+	}
+	u, ok := fv.Addr().Interface().(encoding.TextUnmarshaler)
+	if !ok {
+		return false, nil
+	}
+	if err := u.UnmarshalText([]byte(raw)); err != nil {
+		return true, fmt.Errorf("%s: %w", name, err)
+	}
+	return true, nil
+}
+
+// setIntLeaf fills a signed int leaf: time.Duration accepts "5m" text, every
+// other signed kind parses plain decimal.
+func setIntLeaf(fv reflect.Value, raw, name string) error {
+	if fv.Type() == durationType {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		fv.SetInt(int64(d))
+		return nil
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	fv.SetInt(n)
+	return nil
+}
+
 func setLeaf(fv reflect.Value, raw, name string) error {
+	// A leaf that parses its own text (CharServers) gets the raw value with
+	// the variable name wrapped around its error, before the kind switch:
+	// the slice branch below only handles string slices.
+	if handled, err := setTextSlice(fv, raw, name); handled {
+		return err
+	}
 	switch fv.Kind() {
 	case reflect.String:
 		fv.SetString(raw)
@@ -475,19 +632,7 @@ func setLeaf(fv reflect.Value, raw, name string) error {
 		}
 		fv.SetBool(b)
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		if fv.Type() == durationType {
-			d, err := time.ParseDuration(raw)
-			if err != nil {
-				return fmt.Errorf("%s: %w", name, err)
-			}
-			fv.SetInt(int64(d))
-			return nil
-		}
-		n, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil {
-			return fmt.Errorf("%s: %w", name, err)
-		}
-		fv.SetInt(n)
+		return setIntLeaf(fv, raw, name)
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		// The game data ids and coordinates are unsigned, so their env
 		// overrides parse the same decimal text into a uint.

@@ -1,6 +1,7 @@
 package world
 
 import (
+	"context"
 	"errors"
 
 	gonet "github.com/bouroo/goAthena/internal/net"
@@ -31,7 +32,7 @@ func (s *Server) dialogOpen(st *state) bool {
 func (s *Server) blockAction(st *state) bool { return s.dialogOpen(st) }
 
 // handleContact is CZ_CONTACTNPC: the player clicked an NPC.
-func (s *Server) handleContact(_ *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleContact(_ context.Context, _ *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed || st.shard == nil {
 		return nil
 	}
@@ -44,7 +45,7 @@ func (s *Server) handleContact(_ *gonet.Session, st *state, f protocol.Frame) er
 }
 
 // handleNext is CZ_NEXT_DIALOG: the 'next' button.
-func (s *Server) handleNext(_ *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleNext(_ context.Context, _ *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed || st.shard == nil {
 		return nil
 	}
@@ -57,7 +58,7 @@ func (s *Server) handleNext(_ *gonet.Session, st *state, f protocol.Frame) error
 }
 
 // handleSelect is CZ_SELECT_MENU: one menu entry, 1-based, 0xFF cancel.
-func (s *Server) handleSelect(_ *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleSelect(_ context.Context, _ *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed || st.shard == nil {
 		return nil
 	}
@@ -70,7 +71,7 @@ func (s *Server) handleSelect(_ *gonet.Session, st *state, f protocol.Frame) err
 }
 
 // handleInput is CZ_INPUT_EDITDLG: the number typed into `input @n`.
-func (s *Server) handleInput(_ *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleInput(_ context.Context, _ *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed || st.shard == nil {
 		return nil
 	}
@@ -83,7 +84,7 @@ func (s *Server) handleInput(_ *gonet.Session, st *state, f protocol.Frame) erro
 }
 
 // handleCloseDialog is CZ_CLOSE_DIALOG: the dialog's close button.
-func (s *Server) handleCloseDialog(_ *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleCloseDialog(_ context.Context, _ *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed || st.shard == nil {
 		return nil
 	}
@@ -97,7 +98,7 @@ func (s *Server) handleCloseDialog(_ *gonet.Session, st *state, f protocol.Frame
 
 // handleCloseStorage is CZ_CLOSE_STORE (2 bytes, no body): the client closed
 // the kafra window, which the fork answers by ending the open script.
-func (s *Server) handleCloseStorage(_ *gonet.Session, st *state, _ protocol.Frame) error {
+func (s *Server) handleCloseStorage(_ context.Context, _ *gonet.Session, st *state, _ protocol.Frame) error {
 	if !st.authed || st.shard == nil {
 		return nil
 	}
@@ -106,7 +107,7 @@ func (s *Server) handleCloseStorage(_ *gonet.Session, st *state, _ protocol.Fram
 }
 
 // handleMoveToStorage is CZ_MOVE_ITEM_FROM_BODY_TO_STORE.
-func (s *Server) handleMoveToStorage(_ *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleMoveToStorage(_ context.Context, _ *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed || st.shard == nil {
 		return nil
 	}
@@ -119,7 +120,7 @@ func (s *Server) handleMoveToStorage(_ *gonet.Session, st *state, f protocol.Fra
 }
 
 // handleMoveFromStorage is CZ_MOVE_ITEM_FROM_STORE_TO_BODY.
-func (s *Server) handleMoveFromStorage(_ *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleMoveFromStorage(_ context.Context, _ *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed || st.shard == nil {
 		return nil
 	}

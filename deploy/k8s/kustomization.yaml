@@ -1,0 +1,18 @@
+# Plain manifest set, listed for `kubectl apply -k deploy/k8s`. No overlays,
+# no transforms: every file is a plain manifest that also applies with
+# `kubectl apply -f deploy/k8s/`.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: goathena
+resources:
+  - namespace.yaml
+  - secret.yaml
+  - configmap.yaml
+  - migration-job.yaml
+  - service-login.yaml
+  - service-char.yaml
+  - service-map.yaml
+  - deployment-login.yaml
+  - deployment-char.yaml
+  - statefulset-map.yaml
+  - pvc-gamedata.yaml

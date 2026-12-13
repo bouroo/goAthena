@@ -1,0 +1,113 @@
+# char role: stateless, 2 replicas. Resolves the map endpoint per character
+# through the zone directory in Valkey, so it needs the same DSN and Valkey
+# credentials as login.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: goathena-char
+  namespace: goathena
+  labels:
+    app.kubernetes.io/name: goathena
+    app.kubernetes.io/component: char
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: goathena
+      app.kubernetes.io/component: char
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: goathena
+        app.kubernetes.io/component: char
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      # Same idempotent-migrate init container as login: the pod starts only
+      # once the schema is up to date. See README "Migrations".
+      initContainers:
+        - name: migrate
+          image: ghcr.io/bouroo/goathena:latest
+          command: ["/goathena"]
+          args: ["migrate", "-config", "/app/config.yaml"]
+          env:
+            - name: GOATHENA_DATABASE_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: goathena-secrets
+                  key: database-dsn
+          volumeMounts:
+            - name: config
+              mountPath: /app/config.yaml
+              subPath: config.yaml
+              readOnly: true
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      containers:
+        - name: goathena
+          image: ghcr.io/bouroo/goathena:latest
+          ports:
+            - name: char
+              containerPort: 6121
+            - name: control
+              containerPort: 8080
+          env:
+            - name: GOATHENA_ROLE
+              value: "char"
+            - name: GOATHENA_DATABASE_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: goathena-secrets
+                  key: database-dsn
+            - name: GOATHENA_VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: goathena-secrets
+                  key: valkey-password
+          volumeMounts:
+            - name: config
+              mountPath: /app/config.yaml
+              subPath: config.yaml
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: config
+          configMap:
+            name: goathena-config

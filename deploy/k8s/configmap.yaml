@@ -1,0 +1,102 @@
+# The k8s copy of the repo config.yaml, mounted at /app/config.yaml.
+# Differences from the repo file, and why:
+#   - database.dsn points at the in-cluster MariaDB service name; the real
+#     credentials arrive via GOATHENA_DATABASE_DSN from secret.yaml, which
+#     overrides this value at boot (internal/config env overlay).
+#   - valkey.addr points at the in-cluster Valkey service name; the password
+#     arrives via GOATHENA_VALKEY_PASSWORD from secret.yaml.
+#   - zone.default.ip stays 127.0.0.1 as the shared default; the map
+#     StatefulSet overrides it per pod with GOATHENA_ZONE_DEFAULT_IP from the
+#     downward API (status.podIP), so each shard advertises its own address.
+#   - role is overridden per workload via GOATHENA_ROLE.
+#   - the game-data paths (map_cache, spawn_files, data_dir) stay EMPTY here:
+#     the rAthena tree is not in the image and the optional gamedata PVC is
+#     not always present, and a configured-but-missing file stops the boot
+#     (world.LoadSpawnFiles / mapcache.Open fail on open errors). The map
+#     StatefulSet turns them on with GOATHENA_MAP_CACHE / GOATHENA_MAP_SPAWN_FILES
+#     / GOATHENA_MAP_DATA_DIR once the operator populated the PVC.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: goathena-config
+  namespace: goathena
+data:
+  config.yaml: |
+    role: all
+
+    log:
+      level: info
+      format: json
+
+    http:
+      addr: ":8080"
+
+    telemetry:
+      service_name: goathena
+      otlp_endpoint: ""
+      insecure: true
+
+    database:
+      # Overridden by GOATHENA_DATABASE_DSN (secret.yaml). This placeholder
+      # keeps the shape; it is never used as-is.
+      dsn: "goathena:CHANGE_ME@tcp(mariadb:3306)/ragnarok?parseTime=true&loc=UTC&charset=utf8mb4"
+
+    valkey:
+      addr: "valkey:6379"
+      # Overridden by GOATHENA_VALKEY_PASSWORD (secret.yaml).
+      password: ""
+
+    auth:
+      md5_passwords: false
+      ip_ban: true
+      session_ttl: 5m
+      # Empty here: the login Deployment overrides the list per deployment
+      # with GOATHENA_AUTH_CHAR_SERVERS (the char service's pinned address),
+      # which is how split roles point clients at the char pod.
+      char_servers: []
+
+    zone:
+      default:
+        name: map
+        ip: "127.0.0.1"
+        port: 0
+      maps: {}
+
+    char:
+      start_map: "prontera"
+      start_x: 156
+      start_y: 191
+      start_items: "1201,1,2:2301,1,16"
+
+    map:
+      # Per-shard list arrives via GOATHENA_MAP_MAPS on the map StatefulSet.
+      maps: []
+      # Empty: no walk validation and packet-default mob stats until the
+      # optional gamedata PVC is mounted and the paths are enabled (README).
+      map_cache: ""
+      spawn_map: ""
+      spawn_x: 0
+      spawn_y: 0
+      spawn_files: []
+      npc_files:
+        # Shipped inside the image at /app/scripts (Containerfile COPY).
+        - "scripts/npc_demo.txt"
+      respawn_ms: 5000
+      drop_item: 909
+      drop_amount: 1
+      data_dir: ""
+
+    listen:
+      login: ":6900"
+      char: ":6121"
+      map: ":5121"
+
+    net:
+      # Per-connection limits every game listener enforces. Operator: tune
+      # per cluster (load, client behavior) here or via GOATHENA_NET_* env
+      # overrides.
+      idle_timeout: 1m
+      frame_rate: 200
+      frame_burst: 400
+      max_pending_bytes: 65536
+      write_queue: 64

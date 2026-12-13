@@ -17,10 +17,14 @@ import (
 
 	gonet "github.com/bouroo/goAthena/internal/net"
 	"github.com/bouroo/goAthena/internal/persistence"
+	"github.com/bouroo/goAthena/internal/platform/telemetry"
 	"github.com/bouroo/goAthena/internal/protocol"
 	"github.com/bouroo/goAthena/internal/session"
 	"github.com/bouroo/goAthena/internal/zone"
 )
+
+// dbTracer scopes the char role's database child spans.
+var dbTracer = telemetry.Tracer("goathena.char")
 
 // MaxChars is MAX_CHARS at PACKETVER 20250604.
 const MaxChars = 15
@@ -108,8 +112,6 @@ type Server struct {
 	// Inventory writes them. Nil skips the seed, which keeps a test that
 	// does not care about the kit from needing a repository.
 	Inventory Inventory
-	// Context bounds the work done for one client.
-	Context context.Context
 	// Log receives the server's own events.
 	Log *slog.Logger
 }
@@ -125,8 +127,9 @@ type state struct {
 	account persistence.Account
 }
 
-// Handle serves one decoded client frame.
-func (s *Server) Handle(sess *gonet.Session, f protocol.Frame) error {
+// Handle serves one decoded client frame. ctx carries the frame's span, so the
+// role's database child spans link to goathena.frame.
+func (s *Server) Handle(ctx context.Context, sess *gonet.Session, f protocol.Frame) error {
 	st, ok := sess.State.(*state)
 	if !ok {
 		st = &state{}
@@ -135,15 +138,15 @@ func (s *Server) Handle(sess *gonet.Session, f protocol.Frame) error {
 
 	switch f.Opcode {
 	case protocol.HeaderCLReqConnect:
-		return s.handleConnect(sess, st, f)
+		return s.handleConnect(ctx, sess, st, f)
 	case protocol.HeaderCHSelectChar:
-		return s.handleSelect(sess, st, f)
+		return s.handleSelect(ctx, sess, st, f)
 	case protocol.HeaderCHMakeChar:
-		return s.handleMake(sess, st, f)
+		return s.handleMake(ctx, sess, st, f)
 	case protocol.HeaderCHDeleteChar:
-		return s.handleDelete(sess, st, f)
+		return s.handleDelete(ctx, sess, st, f)
 	case protocol.HeaderCHCharListReq:
-		return s.sendCharList(sess, st)
+		return s.sendCharList(ctx, sess, st)
 	case protocol.HeaderPing:
 		return nil
 	default:
@@ -156,12 +159,11 @@ func (s *Server) Closed(*gonet.Session) {}
 
 // handleConnect authenticates the client against the session the login role
 // minted and sends the character list.
-func (s *Server) handleConnect(sess *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleConnect(ctx context.Context, sess *gonet.Session, st *state, f protocol.Frame) error {
 	conn, err := protocol.DecodeCLReqConnect(f.Body)
 	if err != nil {
 		return err
 	}
-	ctx := s.context()
 
 	record, found, err := s.Sessions.Get(ctx, conn.AccountID)
 	if err != nil {
@@ -191,18 +193,19 @@ func (s *Server) handleConnect(sess *gonet.Session, st *state, f protocol.Frame)
 		return err
 	}
 	s.log().Info("char session accepted", "account", conn.AccountID)
-	return s.sendCharList(sess, st)
+	return s.sendCharList(ctx, sess, st)
 }
 
 // sendCharList sends the character list the way rAthena does: the slot layout
 // first, then the list itself, the page count and the blocked characters.
-func (s *Server) sendCharList(sess *gonet.Session, st *state) error {
+func (s *Server) sendCharList(ctx context.Context, sess *gonet.Session, st *state) error {
 	if !st.authed {
 		return errors.New("char: not authenticated")
 	}
-	ctx := s.context()
 
+	ctx, span := dbTracer.Start(ctx, "db.char.list")
 	chars, err := s.Characters.ListByAccount(ctx, st.accountID)
+	span.End()
 	if err != nil {
 		return err
 	}
@@ -263,7 +266,7 @@ func (s *Server) sendCharList(sess *gonet.Session, st *state) error {
 
 // handleSelect sends the client to the map server that serves the character's
 // map.
-func (s *Server) handleSelect(sess *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleSelect(ctx context.Context, sess *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed {
 		return errors.New("char: not authenticated")
 	}
@@ -271,9 +274,10 @@ func (s *Server) handleSelect(sess *gonet.Session, st *state, f protocol.Frame) 
 	if err != nil {
 		return err
 	}
-	ctx := s.context()
 
+	ctx, span := dbTracer.Start(ctx, "db.char.load")
 	ch, err := s.Characters.BySlot(ctx, st.accountID, sel.Slot)
+	span.End()
 	if err != nil {
 		s.log().Warn("character select failed", "account", st.accountID, "slot", sel.Slot, "err", err)
 		return s.refuseEnter(sess)
@@ -315,7 +319,7 @@ func (s *Server) handleSelect(sess *gonet.Session, st *state, f protocol.Frame) 
 }
 
 // handleMake creates a character.
-func (s *Server) handleMake(sess *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleMake(ctx context.Context, sess *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed {
 		return errors.New("char: not authenticated")
 	}
@@ -323,7 +327,6 @@ func (s *Server) handleMake(sess *gonet.Session, st *state, f protocol.Frame) er
 	if err != nil {
 		return err
 	}
-	ctx := s.context()
 
 	switch {
 	case !validName(mk.Name):
@@ -334,11 +337,14 @@ func (s *Server) handleMake(sess *gonet.Session, st *state, f protocol.Frame) er
 		return s.refuseMake(sess, refuseMakeDenied)
 	}
 
+	ctx, span := dbTracer.Start(ctx, "db.char.create")
 	taken, err := s.Characters.NameTaken(ctx, mk.Name)
 	if err != nil {
+		span.End()
 		return err
 	}
 	if taken {
+		span.End()
 		return s.refuseMake(sess, refuseMakeNameTaken)
 	}
 	start := s.Start
@@ -374,10 +380,13 @@ func (s *Server) handleMake(sess *gonet.Session, st *state, f protocol.Frame) er
 	}
 	charID, err := s.Characters.Create(ctx, ch)
 	if err != nil {
+		span.End()
 		return err
 	}
 	ch.CharID = charID
-	if err := s.seedStartItems(ctx, charID); err != nil {
+	err = s.seedStartItems(ctx, charID)
+	span.End()
+	if err != nil {
 		return err
 	}
 
@@ -408,7 +417,7 @@ func (s *Server) seedStartItems(ctx context.Context, charID uint32) error {
 
 // handleDelete schedules a character for deletion. The client proves the
 // request with the account's e-mail address or birthdate.
-func (s *Server) handleDelete(sess *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleDelete(ctx context.Context, sess *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed {
 		return errors.New("char: not authenticated")
 	}
@@ -416,9 +425,10 @@ func (s *Server) handleDelete(sess *gonet.Session, st *state, f protocol.Frame) 
 	if err != nil {
 		return err
 	}
-	ctx := s.context()
 
+	ctx, span := dbTracer.Start(ctx, "db.char.load")
 	ch, err := s.Characters.ByID(ctx, del.CID)
+	span.End()
 	if err != nil || ch.AccountID != st.accountID {
 		return s.refuseDelete(sess, refuseDeleteInvalidSlot)
 	}
@@ -618,13 +628,6 @@ func sexNumber(sex string) uint8 {
 		return 0
 	}
 	return 1
-}
-
-func (s *Server) context() context.Context {
-	if s.Context != nil {
-		return s.Context
-	}
-	return context.Background()
 }
 
 func (s *Server) log() *slog.Logger {

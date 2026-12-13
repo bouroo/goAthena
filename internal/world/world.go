@@ -22,10 +22,14 @@ import (
 	"github.com/bouroo/goAthena/internal/mapcache"
 	gonet "github.com/bouroo/goAthena/internal/net"
 	"github.com/bouroo/goAthena/internal/persistence"
+	"github.com/bouroo/goAthena/internal/platform/telemetry"
 	"github.com/bouroo/goAthena/internal/protocol"
 	"github.com/bouroo/goAthena/internal/session"
 	"github.com/bouroo/goAthena/internal/zone"
 )
+
+// dbTracer scopes the map role's child spans.
+var dbTracer = telemetry.Tracer("goathena.world")
 
 // ZC_REFUSE_ENTER error codes, from clif_parse_WantToConnection_sub.
 const (
@@ -161,8 +165,10 @@ type state struct {
 	redirected bool
 }
 
-// Handle serves one decoded client frame.
-func (s *Server) Handle(sess *gonet.Session, f protocol.Frame) error {
+// Handle serves one decoded client frame. ctx carries the frame's span, so the
+// role's child spans link to goathena.frame, and the shard-bound repository
+// closures carry it into the shard goroutine.
+func (s *Server) Handle(ctx context.Context, sess *gonet.Session, f protocol.Frame) error {
 	st, ok := sess.State.(*state)
 	if !ok {
 		st = &state{}
@@ -177,22 +183,24 @@ func (s *Server) Handle(sess *gonet.Session, f protocol.Frame) error {
 	}
 
 	if h, ok := s.handlers()[f.Opcode]; ok {
-		return h(sess, st, f)
+		return h(ctx, sess, st, f)
 	}
 	return fmt.Errorf("world: unexpected opcode 0x%04X", f.Opcode)
 }
 
-// frameHandler serves one client packet.
-type frameHandler func(*gonet.Session, *state, protocol.Frame) error
+// frameHandler serves one client packet. ctx is the frame's context: it reaches
+// the shard-bound repository closures, which open their child spans on the
+// shard goroutine.
+type frameHandler func(context.Context, *gonet.Session, *state, protocol.Frame) error
 
 // handlers is the client-to-server dispatch table: one entry per opcode the
 // map role answers, and every entry is a plain method call.
 func (s *Server) handlers() map[uint16]frameHandler {
 	return map[uint16]frameHandler{
-		protocol.HeaderCZEnter: func(sess *gonet.Session, st *state, f protocol.Frame) error {
-			return s.handleEnter(sess, st, f)
+		protocol.HeaderCZEnter: func(ctx context.Context, sess *gonet.Session, st *state, f protocol.Frame) error {
+			return s.handleEnter(ctx, sess, st, f)
 		},
-		protocol.HeaderCZLoadEndAck: func(sess *gonet.Session, st *state, _ protocol.Frame) error {
+		protocol.HeaderCZLoadEndAck: func(_ context.Context, sess *gonet.Session, st *state, _ protocol.Frame) error {
 			return s.handleLoadEnd(sess, st)
 		},
 		protocol.HeaderCZRequestWalk:     s.handleWalk,
@@ -210,11 +218,11 @@ func (s *Server) handlers() map[uint16]frameHandler {
 		protocol.HeaderCZCloseStorage:    s.handleCloseStorage,
 		protocol.HeaderCZReqWearEquip:    s.handleEquip,
 		protocol.HeaderCZReqTakeoffEquip: s.handleUnequip,
-		protocol.HeaderCZTickSend: func(sess *gonet.Session, st *state, _ protocol.Frame) error {
+		protocol.HeaderCZTickSend: func(_ context.Context, sess *gonet.Session, st *state, _ protocol.Frame) error {
 			return s.handleTick(sess, st)
 		},
 		protocol.HeaderCZRestart: s.handleRestart,
-		protocol.HeaderPing: func(*gonet.Session, *state, protocol.Frame) error {
+		protocol.HeaderPing: func(context.Context, *gonet.Session, *state, protocol.Frame) error {
 			return nil
 		},
 	}
@@ -261,7 +269,10 @@ func (s *Server) Closed(sess *gonet.Session) {
 		// second position field.
 		st.shard.RemovePlayer(st.accountID)
 	}
-	if err := s.save(ctx, st); err != nil {
+	ctx, span := dbTracer.Start(ctx, "db.world.char_save")
+	err := s.save(ctx, st)
+	span.End()
+	if err != nil {
 		s.log().Error("save character on disconnect", "account", st.accountID, "char", st.charID, "err", err)
 	}
 	if err := s.Characters.SetOnline(ctx, st.charID, false); err != nil {
@@ -277,7 +288,7 @@ func (s *Server) Closed(sess *gonet.Session) {
 // through the database and the session store instead, so the checks are the
 // same three the fork makes: a live auth record, a character that belongs to
 // the account, and a sane sex byte.
-func (s *Server) handleEnter(sess *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleEnter(ctx context.Context, sess *gonet.Session, st *state, f protocol.Frame) error {
 	if st.authed {
 		return errors.New("world: character already entered")
 	}
@@ -285,9 +296,10 @@ func (s *Server) handleEnter(sess *gonet.Session, st *state, f protocol.Frame) e
 	if err != nil {
 		return err
 	}
-	ctx := s.context()
 
+	ctx, span := dbTracer.Start(ctx, "db.world.char_load")
 	ch, code, err := s.authenticate(ctx, enter)
+	span.End()
 	if err != nil {
 		return err
 	}
@@ -617,7 +629,7 @@ func (s *Server) standEntry(st *state) ([]byte, error) {
 // packet's direction nibble and drops a request the path cannot reach, so
 // nothing is answered here: the shard's own walk start sends ZC_NOTIFY_PLAYERMOVE
 // to this client and ZC_NOTIFY_MOVEENTRY11 to the area.
-func (s *Server) handleWalk(_ *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleWalk(_ context.Context, _ *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed {
 		return errors.New("world: not entered")
 	}
@@ -643,7 +655,7 @@ func (s *Server) handleWalk(_ *gonet.Session, st *state, f protocol.Frame) error
 
 // handleChangeDir stores the facing and tells the area, as clif_parse_ChangeDir
 // -> clif_changed_dir does with AREA_WOS.
-func (s *Server) handleChangeDir(sess *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleChangeDir(_ context.Context, sess *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed {
 		return errors.New("world: not entered")
 	}
@@ -674,7 +686,7 @@ func (s *Server) handleChangeDir(sess *gonet.Session, st *state, f protocol.Fram
 // unit_attack(src, target, continuous&1) differs only in whether the attack
 // timer re-arms, and a mob's retaliation is the same either way. Pickup (1)
 // travels as CZ_ITEM_PICKUP, not here.
-func (s *Server) handleAction(sess *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleAction(_ context.Context, sess *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed {
 		return errors.New("world: not entered")
 	}
@@ -720,7 +732,7 @@ func (s *Server) handleAction(sess *gonet.Session, st *state, f protocol.Frame) 
 // owns all three, so the check and the answer live there. The insert is the
 // repository call, passed as a closure because the shard must not hold a
 // database handle.
-func (s *Server) handlePickup(_ *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handlePickup(ctx context.Context, _ *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed || st.shard == nil {
 		return nil
 	}
@@ -736,8 +748,12 @@ func (s *Server) handlePickup(_ *gonet.Session, st *state, f protocol.Frame) err
 		if s.Inventory == nil {
 			return persistence.Item{}, errors.New("world: no inventory repository configured")
 		}
+		// The shard runs this on its own goroutine, so the child span opens
+		// here, not on the connection's.
+		ctx, span := dbTracer.Start(ctx, "db.world.item_write")
 		row := persistence.Item{NameID: itemID, Amount: amount, Identify: 1}
-		id, err := s.Inventory.InsertInventory(s.context(), charID, row)
+		id, err := s.Inventory.InsertInventory(ctx, charID, row)
+		span.End()
 		row.ID = id
 		return row, err
 	})
@@ -749,7 +765,7 @@ func (s *Server) handlePickup(_ *gonet.Session, st *state, f protocol.Frame) err
 // and warps it to its save point; type 1 is the character-list request, which
 // v1 answers by ending the connection (the char role's list is the entry
 // point).
-func (s *Server) handleRestart(sess *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleRestart(_ context.Context, sess *gonet.Session, st *state, f protocol.Frame) error {
 	if !st.authed {
 		return nil
 	}
@@ -846,7 +862,7 @@ func serverIndex(client uint16) int { return int(client) - 2 }
 // handleUseItem is CZ_USE_ITEM: the shard owns the inventory, the heal and the
 // row write. The repository call travels as a closure, because the shard must
 // not hold a database handle.
-func (s *Server) handleUseItem(_ *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleUseItem(ctx context.Context, _ *gonet.Session, st *state, f protocol.Frame) error {
 	if s.blockAction(st) {
 		return nil
 	}
@@ -857,21 +873,27 @@ func (s *Server) handleUseItem(_ *gonet.Session, st *state, f protocol.Frame) er
 	if err != nil {
 		return err
 	}
-	ctx := s.context()
 	st.shard.UseItem(st.accountID, serverIndex(use.Index), func(row persistence.Item, amount uint16, remove bool) error {
 		if s.Inventory == nil {
 			return errors.New("world: no inventory repository configured")
 		}
+		// The shard runs this on its own goroutine, so the child span opens
+		// here, not on the connection's.
+		ctx, span := dbTracer.Start(ctx, "db.world.item_write")
+		var err error
 		if remove {
-			return s.Inventory.DeleteInventory(ctx, row.ID)
+			err = s.Inventory.DeleteInventory(ctx, row.ID)
+		} else {
+			err = s.Inventory.UpdateInventoryAmount(ctx, row.ID, amount)
 		}
-		return s.Inventory.UpdateInventoryAmount(ctx, row.ID, amount)
+		span.End()
+		return err
 	})
 	return nil
 }
 
 // handleEquip is CZ_REQ_WEAR_EQUIP.
-func (s *Server) handleEquip(_ *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleEquip(ctx context.Context, _ *gonet.Session, st *state, f protocol.Frame) error {
 	if s.blockAction(st) {
 		return nil
 	}
@@ -882,18 +904,20 @@ func (s *Server) handleEquip(_ *gonet.Session, st *state, f protocol.Frame) erro
 	if err != nil {
 		return err
 	}
-	ctx := s.context()
 	st.shard.Equip(st.accountID, serverIndex(req.Index), req.Position, func(row persistence.Item, equip uint32) error {
 		if s.Inventory == nil {
 			return errors.New("world: no inventory repository configured")
 		}
-		return s.Inventory.UpdateInventoryEquip(ctx, row.ID, equip)
+		ctx, span := dbTracer.Start(ctx, "db.world.item_write")
+		err := s.Inventory.UpdateInventoryEquip(ctx, row.ID, equip)
+		span.End()
+		return err
 	})
 	return nil
 }
 
 // handleUnequip is CZ_REQ_TAKEOFF_EQUIP.
-func (s *Server) handleUnequip(_ *gonet.Session, st *state, f protocol.Frame) error {
+func (s *Server) handleUnequip(ctx context.Context, _ *gonet.Session, st *state, f protocol.Frame) error {
 	if s.blockAction(st) {
 		return nil
 	}
@@ -904,12 +928,14 @@ func (s *Server) handleUnequip(_ *gonet.Session, st *state, f protocol.Frame) er
 	if err != nil {
 		return err
 	}
-	ctx := s.context()
 	st.shard.Unequip(st.accountID, serverIndex(req.Index), func(row persistence.Item, equip uint32) error {
 		if s.Inventory == nil {
 			return errors.New("world: no inventory repository configured")
 		}
-		return s.Inventory.UpdateInventoryEquip(ctx, row.ID, equip)
+		ctx, span := dbTracer.Start(ctx, "db.world.item_write")
+		err := s.Inventory.UpdateInventoryEquip(ctx, row.ID, equip)
+		span.End()
+		return err
 	})
 	return nil
 }

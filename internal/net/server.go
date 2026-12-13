@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	gnet "github.com/panjf2000/gnet/v2"
+	"go.opentelemetry.io/otel/codes"
 
 	"github.com/bouroo/goAthena/internal/protocol"
 )
@@ -33,8 +35,9 @@ import (
 // Implementations are called from the connection's own event loop, never
 // concurrently for the same session.
 type Handler interface {
-	// Handle processes one client frame.
-	Handle(*Session, protocol.Frame) error
+	// Handle processes one client frame. ctx carries the frame's span, so a
+	// handler's own child spans link to goathena.frame.
+	Handle(ctx context.Context, sess *Session, frame protocol.Frame) error
 	// Closed runs once after the session ends.
 	Closed(*Session)
 }
@@ -56,6 +59,11 @@ type Session struct {
 	pending   []byte
 	closeOnce sync.Once
 	done      chan struct{}
+
+	// Flood control, owned by the connection's event loop: tokens is the
+	// bucket balance and refillAt the next refill deadline.
+	tokens   int
+	refillAt time.Time
 }
 
 // Send queues a packet, dropping the connection when the client is too slow.
@@ -112,6 +120,17 @@ type Server struct {
 
 	// WriteQueue is the per-session outbound buffer depth.
 	WriteQueue int
+
+	// FrameRate is the sustained inbound frames per second one connection may
+	// send, refilled into a per-connection token bucket. <= 0 disables the
+	// flood limit.
+	FrameRate int
+	// FrameBurst is the bucket capacity, i.e. how many frames a connection may
+	// send at once. <= 0 means twice FrameRate.
+	FrameBurst int
+	// MaxPendingBytes bounds the bytes received but not yet forming a complete
+	// frame, per connection. <= 0 disables the cap.
+	MaxPendingBytes int
 
 	probe     net.Listener
 	addr      string
@@ -337,8 +356,15 @@ func (s *Server) drain(sess *Session, buf []byte, log *slog.Logger) ([]byte, err
 		if len(rest) == len(buf) {
 			return buf, nil // nothing consumed
 		}
+		// The bucket is checked per whole frame, which also bounds how many
+		// frames one inbound event may process: a burst of frames sitting in a
+		// single read drains the bucket and closes the connection mid-loop.
+		if !sess.takeToken(s.FrameRate, s.FrameBurst) {
+			log.Warn("frame rate exceeded", "remote", sess.Remote.String())
+			return nil, errFlood
+		}
 		buf = rest
-		if err := s.Handler.Handle(sess, frame); err != nil {
+		if err := s.serveFrame(sess, frame); err != nil {
 			log.Debug("frame rejected", "opcode", fmt.Sprintf("0x%04X", frame.Opcode), "err", err)
 			return nil, err
 		}
@@ -348,10 +374,60 @@ func (s *Server) drain(sess *Session, buf []byte, log *slog.Logger) ([]byte, err
 	}
 }
 
+// serveFrame is the one choke point every role's frames pass through: it opens
+// the goathena.frame span, hands the frame's context to the handler, and closes
+// the span and the frame metrics when the handler returns. A handler error
+// becomes the span status.
+func (s *Server) serveFrame(sess *Session, frame protocol.Frame) error {
+	ctx, span := s.traceFrame(sess, frame)
+	start := time.Now()
+	err := s.Handler.Handle(ctx, sess, frame)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	span.End()
+	s.recordFrame(frame, err, start)
+	return err
+}
+
 // isCleanClose reports whether err is an ordinary disconnect rather than a
 // protocol violation, so the log stays quiet for clients that just leave.
 func isCleanClose(err error) bool {
-	return errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) || err.Error() == "EOF"
+	return errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) || errors.Is(err, io.EOF)
+}
+
+// errFlood marks a connection closed by the per-connection token bucket.
+var errFlood = errors.New("net: frame rate exceeded")
+
+// takeToken consumes one frame credit, refilling the bucket from the wall
+// clock first. It runs on the connection's event loop, so the balance needs no
+// lock. An empty bucket reports false and the caller closes the connection.
+func (s *Session) takeToken(rate, burst int) bool {
+	if rate <= 0 {
+		return true
+	}
+	if burst <= 0 {
+		burst = 2 * rate
+	}
+	now := time.Now()
+	if s.refillAt.IsZero() {
+		s.refillAt = now
+		s.tokens = burst
+	}
+	if elapsed := now.Sub(s.refillAt); elapsed >= time.Second {
+		// Whole seconds only: a fractional credit would let a sub-second
+		// dribble outrun the sustained rate. The remainder stays banked so the
+		// average rate holds.
+		whole := int(elapsed / time.Second)
+		s.tokens = min(burst, s.tokens+whole)
+		s.refillAt = s.refillAt.Add(time.Duration(whole) * time.Second)
+	}
+	if s.tokens <= 0 {
+		return false
+	}
+	s.tokens--
+	return true
 }
 
 // gnetLogger routes gnet's own messages into the server log instead of letting

@@ -1,0 +1,20 @@
+# login service: clients dial this for the login listener (:6900). The
+# control plane (:8080) is not client-facing; expose it via the monitoring
+# stack's scrape configuration instead of a Service here.
+apiVersion: v1
+kind: Service
+metadata:
+  name: goathena-login
+  namespace: goathena
+  labels:
+    app.kubernetes.io/name: goathena
+    app.kubernetes.io/component: login
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: goathena
+    app.kubernetes.io/component: login
+  ports:
+    - name: login
+      port: 6900
+      targetPort: 6900

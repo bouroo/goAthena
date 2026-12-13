@@ -249,3 +249,99 @@ func TestItemsRoundTrip(t *testing.T) {
 		t.Fatal("Delete accepted a non-item table")
 	}
 }
+
+func TestAccountsByID(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	acc := seedAccount(t, db, "goathena_test_byid")
+
+	got, err := Accounts{DB: db}.ByID(ctx, acc.AccountID)
+	if err != nil {
+		t.Fatalf("ByID: %v", err)
+	}
+	if got.AccountID != acc.AccountID || got.UserID != "goathena_test_byid" {
+		t.Fatalf("ByID = %+v, want account %d", got, acc.AccountID)
+	}
+
+	_, err = Accounts{DB: db}.ByID(ctx, acc.AccountID+999999)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ByID missing err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestCharactersSetOnline(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	acc := seedAccount(t, db, "goathena_test_online")
+	chars := Characters{DB: db}
+
+	id, err := chars.Create(ctx, Character{
+		AccountID: acc.AccountID, Slot: 0, Name: "GoathenaOnline", Hair: 1,
+		LastMap: "prontera", SaveMap: "prontera", Sex: "M",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// The flag is read back with the same column the character server flips on
+	// logon and off on logoff.
+	for _, want := range []bool{true, false} {
+		if err := chars.SetOnline(ctx, id, want); err != nil {
+			t.Fatalf("SetOnline(%v): %v", want, err)
+		}
+		var got uint8
+		if err := db.QueryRow("SELECT online FROM `char` WHERE char_id = ?", id).Scan(&got); err != nil {
+			t.Fatalf("read online: %v", err)
+		}
+		if (got == 1) != want {
+			t.Fatalf("online = %d after SetOnline(%v), want %v", got, want, want)
+		}
+	}
+}
+
+func TestItemsInventoryWriteHelpers(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	acc := seedAccount(t, db, "goathena_test_invhelp")
+	charID, err := Characters{DB: db}.Create(ctx, Character{
+		AccountID: acc.AccountID, Name: "GoathenaInvHelpers", Hair: 1,
+		LastMap: "prontera", SaveMap: "prontera", Sex: "M",
+	})
+	if err != nil {
+		t.Fatalf("Create character: %v", err)
+	}
+	items := Items{DB: db}
+
+	id, err := items.InsertInventory(ctx, charID, Item{NameID: 512, Amount: 1})
+	if err != nil {
+		t.Fatalf("InsertInventory: %v", err)
+	}
+
+	if err := items.UpdateInventoryEquip(ctx, id, 393216); err != nil {
+		t.Fatalf("UpdateInventoryEquip: %v", err)
+	}
+	if err := items.UpdateInventoryAmount(ctx, id, 25); err != nil {
+		t.Fatalf("UpdateInventoryAmount: %v", err)
+	}
+	inv, err := items.Inventory(ctx, charID)
+	if err != nil {
+		t.Fatalf("Inventory: %v", err)
+	}
+	if len(inv) != 1 {
+		t.Fatalf("inventory = %d rows, want 1", len(inv))
+	}
+	if inv[0].Equip != 393216 || inv[0].Amount != 25 {
+		t.Fatalf("row = %+v, want equip 393216 amount 25", inv[0])
+	}
+
+	if err := items.DeleteInventory(ctx, id); err != nil {
+		t.Fatalf("DeleteInventory: %v", err)
+	}
+	inv, err = items.Inventory(ctx, charID)
+	if err != nil {
+		t.Fatalf("Inventory after delete: %v", err)
+	}
+	if len(inv) != 0 {
+		t.Fatalf("inventory after DeleteInventory = %d rows, want 0", len(inv))
+	}
+}

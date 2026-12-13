@@ -13,9 +13,13 @@ import (
 	"time"
 
 	gonet "github.com/bouroo/goAthena/internal/net"
+	"github.com/bouroo/goAthena/internal/platform/telemetry"
 	"github.com/bouroo/goAthena/internal/protocol"
 	"github.com/bouroo/goAthena/internal/session"
 )
+
+// dbTracer scopes the login role's database child spans.
+var dbTracer = telemetry.Tracer("goathena.auth")
 
 // saltLength is the md5key length rAthena's login server hands out
 // (sizeof(login_session_data::md5key)).
@@ -44,9 +48,6 @@ type LoginServer struct {
 	SessionTTL time.Duration
 	// IPBans reports banned addresses. A nil value disables the check.
 	IPBans IPBans
-	// Context bounds the work done for one client. A nil value uses
-	// context.Background.
-	Context context.Context
 	// Rand returns the login ids handed to the client. A nil value uses
 	// crypto/rand.
 	Rand func() uint32
@@ -62,8 +63,9 @@ type loginState struct {
 	ipChecked bool
 }
 
-// Handle serves one decoded client frame.
-func (s *LoginServer) Handle(sess *gonet.Session, f protocol.Frame) error {
+// Handle serves one decoded client frame. ctx carries the frame's span, so the
+// role's database child spans link to goathena.frame.
+func (s *LoginServer) Handle(ctx context.Context, sess *gonet.Session, f protocol.Frame) error {
 	st, ok := sess.State.(*loginState)
 	if !ok {
 		st = &loginState{}
@@ -74,7 +76,7 @@ func (s *LoginServer) Handle(sess *gonet.Session, f protocol.Frame) error {
 	case protocol.HeaderCAReqHash:
 		return s.handleReqHash(sess, st)
 	case protocol.HeaderCALogin, protocol.HeaderCALogin2, protocol.HeaderCALogin3, protocol.HeaderCALogin4:
-		return s.handleLogin(sess, st, f)
+		return s.handleLogin(ctx, sess, st, f)
 	case protocol.HeaderCAConnectInfoChanged:
 		// The client reports a network change. rAthena only logs it.
 		return nil
@@ -106,9 +108,7 @@ func (s *LoginServer) handleReqHash(sess *gonet.Session, st *loginState) error {
 }
 
 // handleLogin authenticates a login attempt and answers it.
-func (s *LoginServer) handleLogin(sess *gonet.Session, st *loginState, f protocol.Frame) error {
-	ctx := s.context()
-
+func (s *LoginServer) handleLogin(ctx context.Context, sess *gonet.Session, st *loginState, f protocol.Frame) error {
 	req, err := loginRequest(f, st.salt)
 	if err != nil {
 		return err
@@ -119,7 +119,9 @@ func (s *LoginServer) handleLogin(sess *gonet.Session, st *loginState, f protoco
 		return err
 	}
 
+	ctx, span := dbTracer.Start(ctx, "db.auth.account")
 	acc, err := s.Auth.Authenticate(ctx, req)
+	span.End()
 	if err != nil {
 		var refusal *Refusal
 		if errors.As(err, &refusal) {
@@ -143,7 +145,10 @@ func (s *LoginServer) handleLogin(sess *gonet.Session, st *loginState, f protoco
 		IP:        ip,
 		ExpiresAt: time.Now().Add(ttl),
 	}
-	if err := s.Sessions.Put(ctx, record); err != nil {
+	ctx, span = dbTracer.Start(ctx, "db.auth.session")
+	err = s.Sessions.Put(ctx, record)
+	span.End()
+	if err != nil {
 		return err
 	}
 
@@ -295,13 +300,6 @@ func (s *LoginServer) random() uint32 {
 		return 0
 	}
 	return binary.LittleEndian.Uint32(b[:])
-}
-
-func (s *LoginServer) context() context.Context {
-	if s.Context != nil {
-		return s.Context
-	}
-	return context.Background()
 }
 
 func (s *LoginServer) log() *slog.Logger {

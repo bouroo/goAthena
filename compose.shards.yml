@@ -21,8 +21,11 @@
 #
 # zone.default.ip in config.yaml is 127.0.0.1, which is the address both shards
 # claim and therefore what ZC_NPCACK_SERVERMOVE carries. That is what a client
-# on this host dials; a deployment whose clients come from elsewhere overrides
-# GOATHENA_ZONE_DEFAULT_IP with the externally reachable address.
+# on this host dials; a deployment whose clients come from elsewhere sets
+# GOATHENA_ZONE_DEFAULT_IP (and GOATHENA_ZONE_DEFAULT_PORT, which defaults to
+# the listener's own port) to the externally reachable address — the override
+# exists on config.Server and is what makes the k8s StatefulSet advertise
+# status.podIP per pod.
 services:
   goathena:
     environment:

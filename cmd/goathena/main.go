@@ -192,19 +192,22 @@ func buildGameServers(
 			Sessions:    shared.sessions,
 			CharServers: charServers(cfg),
 			SessionTTL:  cfg.Auth.SessionTTL,
-			Context:     ctx,
 			Log:         log,
 		}
 		if cfg.Auth.IPBan {
 			login.IPBans = persistence.IPBans{DB: db}
 		}
 		servers = append(servers, &gonet.Server{
-			Addr:        cfg.Listen.Login,
-			Name:        "login",
-			Table:       protocol.TableLogin,
-			Handler:     login,
-			Log:         log,
-			IdleTimeout: time.Minute,
+			Addr:            cfg.Listen.Login,
+			Name:            "login",
+			Table:           protocol.TableLogin,
+			Handler:         login,
+			Log:             log,
+			IdleTimeout:     cfg.Net.IdleTimeout,
+			FrameRate:       cfg.Net.FrameRate,
+			FrameBurst:      cfg.Net.FrameBurst,
+			MaxPendingBytes: cfg.Net.MaxPendingBytes,
+			WriteQueue:      cfg.Net.WriteQueue,
 		})
 	}
 
@@ -225,12 +228,16 @@ func buildGameServers(
 			Log:        log,
 		}
 		servers = append(servers, &gonet.Server{
-			Addr:        cfg.Listen.Char,
-			Name:        "char",
-			Table:       protocol.TableChar,
-			Handler:     charSrv,
-			Log:         log,
-			IdleTimeout: time.Minute,
+			Addr:            cfg.Listen.Char,
+			Name:            "char",
+			Table:           protocol.TableChar,
+			Handler:         charSrv,
+			Log:             log,
+			IdleTimeout:     cfg.Net.IdleTimeout,
+			FrameRate:       cfg.Net.FrameRate,
+			FrameBurst:      cfg.Net.FrameBurst,
+			MaxPendingBytes: cfg.Net.MaxPendingBytes,
+			WriteQueue:      cfg.Net.WriteQueue,
 		})
 	}
 
@@ -240,12 +247,16 @@ func buildGameServers(
 			return nil, err
 		}
 		servers = append(servers, &gonet.Server{
-			Addr:        cfg.Listen.Map,
-			Name:        "map",
-			Table:       protocol.TableMap,
-			Handler:     mapSrv,
-			Log:         log,
-			IdleTimeout: time.Minute,
+			Addr:            cfg.Listen.Map,
+			Name:            "map",
+			Table:           protocol.TableMap,
+			Handler:         mapSrv,
+			Log:             log,
+			IdleTimeout:     cfg.Net.IdleTimeout,
+			FrameRate:       cfg.Net.FrameRate,
+			FrameBurst:      cfg.Net.FrameBurst,
+			MaxPendingBytes: cfg.Net.MaxPendingBytes,
+			WriteQueue:      cfg.Net.WriteQueue,
 		})
 	}
 
