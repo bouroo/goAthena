@@ -1,92 +1,127 @@
-# goAthena default configuration. Every field has a built-in default and can be
-# overridden by an environment variable of the same name (see .env.example).
-# Local dev edits this file; containers set env vars.
+# goAthena process configuration. Every value can be overridden with
+# GOATHENA_<PATH>, e.g. GOATHENA_DATABASE_DSN or GOATHENA_LISTEN_MAP.
+role: all
 
-app:
-  name: goathena
-  environment: development          # development|staging|production|test
-  host: 0.0.0.0
-  port: 8080                        # control-plane HTTP (health/metrics/ops)
-  shutdown_timeout: 15s
+log:
+  level: info
+  format: json
 
 http:
-  host: 0.0.0.0
-  port: 8080
-  read_timeout: 10s
-  write_timeout: 10s
-  idle_timeout: 120s
-  health_probe_timeout: 2s
+  addr: ":8080"
 
-db:                                 # mariadb:// (compat) or postgres:// (prod)
-  driver: mariadb
-  host: 127.0.0.1
-  port: 3306
-  name: ragnarok
-  user: ragnarok
-  password: ragnarok
-  ssl_mode: disable
+telemetry:
+  service_name: goathena
+  otlp_endpoint: ""   # empty disables trace export
+  insecure: true
 
-valkey:                             # sessions + hot cache (Redis-compatible)
-  host: 127.0.0.1
-  port: 6379
+database:
+  # rAthena schema; goathena migrate is the only writer of DDL.
+  dsn: "goathena:goathena@tcp(127.0.0.1:3306)/ragnarok?parseTime=true&loc=UTC&charset=utf8mb4"
+
+valkey:
+  # The shared store: login sessions and the zone directory. An empty address
+  # keeps the sessions in process memory, which only works with role: all.
+  addr: "127.0.0.1:6379"
   password: ""
-  db: 0
 
-nats:                               # inter-service event bus (scale-out seam)
-  url: nats://127.0.0.1:4222
-
-gateway:                            # RO game-protocol listeners
-  login_host: 0.0.0.0               # bind host for all listeners
-  login_port: 6900                  # the only static port the client knows
-  char_host: 127.0.0.1              # advertised char-server host (client-facing)
-  char_port: 6121                   # advertised during login->char handoff
-  map_host: 127.0.0.1               # advertised map-server host (client-facing)
-  map_port: 5121                    # advertised during char->map handoff
-
-identity:
-  use_md5_passwords: true           # mirrors rAthena use_MD5_passwords
-  max_chars: 9                      # mirrors rAthena chars_per_account
+auth:
+  # rAthena's login_athena.conf use_MD5_passwords: the account table stores
+  # the MD5 digest of the password instead of the password itself.
+  md5_passwords: false
+  # Check the connecting address against the legacy ipbanlist table.
+  ip_ban: true
+  # How long a login session stays claimable by a char server.
+  session_ttl: 5m
+  # The char servers advertised to clients. Empty advertises the local char
+  # listener.
+  char_servers: []
 
 zone:
-  tick_rate_hz: 50                  # 20ms game loop (matches rAthena)
-  view_range_cells: 20              # AOI visibility radius
-  # The reference data (mobs, items, skills) and the NPC corpus belong to the
-  # source pack: the Thai fork's db/pre-re tree and its 1209 script files are
-  # not upstream's 1138. Leaving these unset points them at the source pack
-  # named by client_source below; set them to override.
-  # db_path: third_party/rathenaThailand/db
-  # script_path: third_party/rathenaThailand/npc
-  # The wire protocol comes from a source pack and a client family. The
-  # Thai fork is the primary target; upstream master is the compatibility
-  # set. The client family is "re" (ragexeRE) or "main" (the modern
-  # client); each source pack declares its packet headers per family.
-  client_source: thailand              # thailand|upstream
-  client_variant: re                   # re|main
+  # The endpoint used for a map no shard has claimed. The port zero means the
+  # local map listener.
+  default:
+    name: map
+    ip: "127.0.0.1"
+    port: 0
+  # The endpoints of the maps this deployment serves. A map shard registers
+  # itself in the shared store; this table is the fallback.
+  maps: {}
 
-  directory:                        # cross-zone handoff routing (M12/M13)
-    mode: local                     # local|agones|static
-    # agones: resolve maps against Agones GameServers (K8s API; in-cluster
-    # credentials, or KUBECONFIG for Swarm/workstation runs). Manifests:
-    # deploy/k3s/base/zone-fleet.yaml (the Fleets) and
-    # deploy/k3s/base/single/gameserver.yaml (the one-shard case). In a
-    # fleet pod set namespace, selector, and self_name — self_name is the
-    # pod's own GameServer name
-    # (metadata.labels['agones.dev/gameserver'] via the downward API), so the
-    # pod answers its own maps locally instead of redirecting to itself.
-    # A non-local directory that cannot reach its source is a fatal boot error.
-    # namespace: default            # GameServer namespace
-    # selector: ""                  # label selector narrowing candidates
-    # self_name: ""                 # THIS pod's GameServer resource name (own maps stay local)
-    # static: fixed route table (Swarm / fixed sharding) — map → host:port
-    # routes:
-    #   geffen: 10.0.4.7:5121
-    #   payon: 10.0.4.8:5121
-log:
-  level: info                       # debug|info|warn|error
-  format: json                      # json|text
+char:
+  # Where a new character is created. prontera is in the shipped map_cache.dat
+  # and covered by npc/pre-re/mobs/citycleaners.txt, so the default path has
+  # cell validation and a spawn. rAthena's start_point_pre (new_1-1,53,111) is
+  # not usable with the shipped cache: it has no new_1-1, so walks there go
+  # unvalidated and no spawn file covers it.
+  start_map: "prontera"
+  start_x: 156
+  start_y: 191
+  # char_athena.conf's start_items_pre (`<id>,<amount>,<equip>` triples
+  # separated by ':'; the equip field is the EQP_* mask the row is created
+  # equipped with). The fork's pre-renewal default: the Knife at EQP_WEAPON and
+  # the Cotton Shirt at EQP_ARMOR.
+  start_items: "1201,1,2:2301,1,16"
 
-otel:
-  exporter: none                    # none|otlp
-  endpoint: ""
-  service_name: goathena
-  sampling: 1.0
+map:
+  # The maps this shard serves. The shard registers each one in the zone
+  # directory at its own listener address. Empty is valid: the role still
+  # boots and the char role falls back to zone.default.
+  maps: ["prontera", "prt_fild08"]
+  # db/pre-re/map_cache.dat. Empty serves the maps without cell validation,
+  # which is the single-node default: the cache ships inside third_party.
+  map_cache: "third_party/rathenaThailand/db/pre-re/map_cache.dat"
+  # Where a character without a stored position starts. Empty means rAthena's
+  # prontera 156,191.
+  spawn_map: ""
+  spawn_x: 0
+  spawn_y: 0
+  # The npc/pre-re/mobs files this shard spawns from. A file must contain only
+  # monster/boss_monster lines: the loader is strict and stops at the first
+  # `script` NPC, naming the file and line. Empty spawns no mobs.
+  spawn_files:
+    # The fork's own field spawns. prontera.txt covers prt_fild00..prt_fild09;
+    # the shard keeps the lines of the maps it serves.
+    - "third_party/rathenaThailand/npc/pre-re/mobs/fields/prontera.txt"
+    # The town's own spawn (a Wild Rose), so the default start map has mobs.
+    - "third_party/rathenaThailand/npc/pre-re/mobs/citycleaners.txt"
+  # The `script` NPC files this shard loads, through the M8 NPC loader. It
+  # sits beside spawn_files because a spawn file may hold only monster lines
+  # while an NPC file holds only script lines; `duplicate(...)` lines are
+  # skipped, every other command is refused with file:line.
+  npc_files:
+    - "scripts/npc_demo.txt"
+  # Default respawn delay for a spawn line without its own, and the floor for a
+  # line's own delay (rAthena's npc_parse_mob fallback is 5000).
+  respawn_ms: 5000
+  # The fixed 100% drop every mob leaves in M5: item id and amount. 909 is
+  # Jellopy. M6/M7 replace both with the itemdb drop table.
+  drop_item: 909
+  drop_amount: 1
+  # The rAthena db/pre-re tree: mob_db.yml gives each spawn its walk speed,
+  # level and boss flag, item_db_*.yml the dropped item's type. Empty keeps the
+  # packet defaults; the tree is not in the image, so a deployment mounts it.
+  data_dir: "third_party/rathenaThailand/db/pre-re"
+
+listen:
+  login: ":6900"
+  char: ":6121"
+  map: ":5121"
+
+net:
+  # Per-connection limits every game listener enforces.
+  # How long a connection may go without delivering a complete frame. The
+  # stamp only moves on decoded frames, so a client dribbling partial bytes
+  # never stays alive. <= 0 disables the reaper.
+  idle_timeout: 1m
+  # Sustained inbound frames per second per connection; a token bucket
+  # refills at this rate and an empty bucket drops the connection.
+  # <= 0 disables the limit.
+  frame_rate: 200
+  # Bucket capacity: how many frames a connection may send at once.
+  # <= 0 means twice frame_rate.
+  frame_burst: 400
+  # Bytes received but not yet forming a complete frame, per connection.
+  # Must be at least 32768 (the total wire length of the biggest legal frame, opcode and length prefix included).
+  max_pending_bytes: 65536
+  # Per-session outbound buffer depth. <= 0 keeps the default of 64.
+  write_queue: 64

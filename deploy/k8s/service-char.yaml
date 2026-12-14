@@ -1,0 +1,32 @@
+# char service: clients dial this after login hands off (:6121).
+#
+# clusterIP is pinned so the login role can advertise the exact address the
+# handoff packet carries (AC_ACCEPT_LOGIN sends a literal IPv4, never a DNS
+# name): deployment-login.yaml points GOATHENA_AUTH_CHAR_SERVERS at this
+# value. Change both together — and for clients from outside the cluster,
+# the front door they dial is the LoadBalancer/NodePort, not this IP (README
+# "Split roles").
+apiVersion: v1
+kind: Service
+metadata:
+  name: goathena-char
+  namespace: goathena
+  labels:
+    app.kubernetes.io/name: goathena
+    app.kubernetes.io/component: char
+spec:
+  type: ClusterIP
+  # Pinned on purpose: GOATHENA_AUTH_CHAR_SERVERS in deployment-login.yaml
+  # must name this exact address, and a re-allocated ClusterIP on recreate
+  # would silently break the advertised endpoint.
+  # Prerequisite: the cluster service CIDR must contain this address — see
+  # README "Split roles" for clusters on other ranges (k3s, managed).
+
+  clusterIP: 10.96.0.61
+  selector:
+    app.kubernetes.io/name: goathena
+    app.kubernetes.io/component: char
+  ports:
+    - name: char
+      port: 6121
+      targetPort: 6121

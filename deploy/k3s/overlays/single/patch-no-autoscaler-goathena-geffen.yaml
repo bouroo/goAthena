@@ -1,5 +1,0 @@
-apiVersion: agones.dev/v1
-kind: FleetAutoscaler
-metadata:
-  name: goathena-geffen-buffer
-$patch: delete

@@ -1,0 +1,21 @@
+# map headless service: gives every StatefulSet pod a stable DNS identity
+# (goathena-map-0.goathena-map.goathena.svc.cluster.local) so shards are
+# individually addressable. clusterIP: None — game clients connect to the
+# address the zone directory advertises, not through this service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: goathena-map
+  namespace: goathena
+  labels:
+    app.kubernetes.io/name: goathena
+    app.kubernetes.io/component: map
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: goathena
+    app.kubernetes.io/component: map
+  ports:
+    - name: map
+      port: 5121
+      targetPort: 5121

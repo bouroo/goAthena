@@ -1,0 +1,29 @@
+// M8's demo NPCs, in this tree's own script subset (mes, next, select, input,
+// close, warp, storage). They exist because the fork's own guide and kafra
+// scripts are far past the subset: npc/pre-re/guides/guides_prontera.txt:26
+// opens with cutin/set/while/switch, and npc/pre-re/kafras/kafras.txt calls
+// F_Kafra with five arguments. See docs/handoff.md §6.
+//
+// Coordinates sit beside prt_fild08 200,200, which is where compose.yml starts
+// a new character, so the e2e walks into view of both without a config change.
+//
+// The subset has no branch statement: `select` stores the 1-based index in
+// `@menu` and the script continues linearly, which is all v1 claims.
+
+prt_fild08,203,200,4	script	Guide#fild08::DemoGuide	105,{
+	mes "Welcome to the Poring field.";
+	next;
+	mes "Where would you like to go?";
+	select("Prontera:Stay here");
+	mes "Off to Prontera.";
+	warp "prontera",156,191;
+	close;
+}
+
+prt_fild08,197,200,0	script	Kafra#fild08::DemoKafra	110,{
+	mes "Welcome to the Kafra Corporation.";
+	next;
+	mes "How can I help you?";
+	select("Use storage:Cancel");
+	storage;
+}

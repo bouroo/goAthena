@@ -1,6 +1,3 @@
-# golangci-lint v2 configuration. Merge-blocking: CI runs `golangci-lint run`.
-# Module-boundary enforcement (peer modules import domain-only) activates with
-# depguard rules once bounded contexts land in M1+.
 version: "2"
 
 run:
@@ -10,65 +7,67 @@ linters:
   default: none
   enable:
     - errcheck
-    - exhaustive
-    - funlen
-    - gocritic
+    - govet
+    - staticcheck
+    - revive
     - gocyclo
     - gosec
-    - govet
     - ineffassign
-    - misspell
-    - nestif
-    - revive
-    - staticcheck
-    - testifylint
-    - unconvert
-    - unparam
     - unused
-    - wrapcheck
+    - depguard
+    - bodyclose
+    - errorlint
+    - misspell
   settings:
-    exhaustive:
-      default-signifies-exhaustive: true
-    funlen:
-      lines: 120
-      statements: 50
     gocyclo:
       min-complexity: 15
-    nestif:
-      min-complexity: 4
-    wrapcheck:
-      # Ignore our own packages and the stdlib fmt/strconv that already wrap;
-      # everything else from a third party must be wrapped with %w.
-      ignore-sig-regexps:
-        - ^github\.com/bouroo/goAthena/
-        - ^\.Wrap\(
+    depguard:
+      rules:
+        # The protocol kernel must stay pure: no DB, no logging, no net.
+        protocol:
+          files:
+            - "**/internal/protocol/**"
+          deny:
+            - pkg: github.com/bouroo/goAthena/internal/persistence
+              desc: the protocol kernel must not touch the database
+            - pkg: github.com/bouroo/goAthena/internal/data
+              desc: the protocol kernel must not read game data
+        # Game data is read-only; it must not import the server roles.
+        data:
+          files:
+            - "**/internal/data/**"
+          deny:
+            - pkg: github.com/bouroo/goAthena/internal/net
+              desc: data loaders must not own listeners
+        # The roles talk to each other through the shared store, never by
+        # importing each other.
+        roles:
+          files:
+            - "**/internal/auth/**"
+            - "**/internal/char/**"
+            - "**/internal/world/**"
+          deny:
+            - pkg: github.com/bouroo/goAthena/internal/auth
+              desc: a role must not import another role
+            - pkg: github.com/bouroo/goAthena/internal/char
+              desc: a role must not import another role
+            - pkg: github.com/bouroo/goAthena/internal/world
+              desc: a role must not import another role
+
   exclusions:
-    presets:
-      - common-false-positives
-      - legacy
-      - std-error-handling
-    paths:
-      - "third_party"
-      - "_test\\.go"
     rules:
-      # pkg/ro is a carried, proven kernel (wire-format encoders + a
-      # work-in-progress script VM). Style/length linters apply to new app-layer
-      # code only; correctness linters (errcheck/gosec/vet/exhaustive/...) run
-      # everywhere.
-      - linters: [funlen, gocyclo, revive, unparam, nestif]
-        path: pkg/ro
-issues:
-  max-issues-per-linter: 0
-  max-same-issues: 0
+      # G115 fires on every intentional wire truncation in tests, where the
+      # literal being converted is chosen by the test itself.
+      - linters: [gosec]
+        path: _test\.go
+        text: "G115"
+      # G202: every dynamic table name in items.go comes from that file's own
+      # call sites, never from input.
+      - linters: [gosec]
+        path: internal/persistence/items\.go
+        text: "G202"
 
 formatters:
   enable:
     - gofumpt
     - goimports
-  settings:
-    goimports:
-      local-prefixes:
-        - github.com/bouroo/goAthena
-  exclusions:
-    paths:
-      - "third_party"

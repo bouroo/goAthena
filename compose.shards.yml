@@ -1,0 +1,71 @@
+# Two-shard deployment: M9's cross-shard handoff, on top of compose.yml.
+#
+#   docker compose -f compose.yml -f compose.shards.yml up -d --build
+#
+# compose.yml stays the single-node stack (one process serving every configured
+# map, so a warp is local). This file splits it:
+#
+#   goathena   (shard A, :5121) prt_fild08 — also login and char
+#   goathena-b (shard B, :5122) prontera
+#
+# Both claim their maps through the shared zone directory in Valkey, so the map
+# role on either side resolves a map it does not serve to the other process.
+#
+# The assignment is the demo field on A and the town on B, not the literal
+# "prontera on 5121" reading of the M9 brief: the compose stack starts a new
+# character on prt_fild08 (the fork's Poring field, with the M5 spawns and the
+# M8 demo NPCs), so putting the town on A would leave the e2e's whole combat,
+# kafra and dialog chain on a shard that serves no such map. The town on B is
+# also what makes the demo guide's `warp "prontera"` a real handoff rather than
+# a self-redirect.
+#
+# zone.default.ip in config.yaml is 127.0.0.1, which is the address both shards
+# claim and therefore what ZC_NPCACK_SERVERMOVE carries. That is what a client
+# on this host dials; a deployment whose clients come from elsewhere sets
+# GOATHENA_ZONE_DEFAULT_IP (and GOATHENA_ZONE_DEFAULT_PORT, which defaults to
+# the listener's own port) to the externally reachable address — the override
+# exists on config.Server and is what makes the k8s StatefulSet advertise
+# status.podIP per pod.
+services:
+  goathena:
+    environment:
+      # Shard A serves the field alone. Without this it would also claim
+      # prontera at :5121 and the guide's warp would resolve back to this
+      # process.
+      GOATHENA_MAP_MAPS: "prt_fild08"
+
+  goathena-b:
+    build:
+      context: .
+      dockerfile: Containerfile
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      valkey:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      GOATHENA_DATABASE_DSN: "goathena:goathena@tcp(mariadb:3306)/ragnarok?parseTime=true&loc=UTC&charset=utf8mb4"
+      GOATHENA_VALKEY_ADDR: "valkey:6379"
+      GOATHENA_ROLE: map
+      GOATHENA_MAP_MAPS: "prontera"
+      GOATHENA_LISTEN_MAP: ":5122"
+      GOATHENA_HTTP_ADDR: ":8081"
+      GOATHENA_MAP_CACHE: "third_party/rathenaThailand/db/pre-re/map_cache.dat"
+      GOATHENA_MAP_DATA_DIR: "third_party/rathenaThailand/db/pre-re"
+      # The town's own spawn line (a Wild Rose) and no `script` NPCs: the demo
+      # guide and kafra live on shard A's field.
+      GOATHENA_MAP_SPAWN_FILES: "third_party/rathenaThailand/npc/pre-re/mobs/citycleaners.txt"
+      GOATHENA_MAP_NPC_FILES: ""
+    volumes:
+      - ./third_party/rathenaThailand:/app/third_party/rathenaThailand:ro
+    ports:
+      - "5122:5122"   # map, second shard
+      - "8081:8081"   # healthz / readyz / metrics
+    healthcheck:
+      test: ["CMD", "/healthcheck", "-addr", "http://127.0.0.1:8081", "-ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped

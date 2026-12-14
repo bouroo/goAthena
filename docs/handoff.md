@@ -1,631 +1,970 @@
-# goAthena — Handoff Ledger
+# goAthena — Handoff
 
-> Living project ledger. Anchored to executable evidence (commit refs,
-> file paths, gate exit codes). Updated as milestones land.
->
-> Companion to `docs/roadmap.md`. Roadmap is the **plan of record**;
-> this document is the **state of play** and the **work queue**.
+> State of play for the greenfield rebuild. Anchored to executable evidence:
+> commit refs, file paths, and the commands that pass. Companion to the plan at
+> `.kilo/plans/1796504912742-greenfield-rebuild-plan.md`, which is the plan of
+> record.
 
----
-
-## 0. Conventions
-
-- **Status** uses three symbols:
-  - ✅ **done** — verified end-to-end; L1 + L2 + (where applicable) L3 green; pushed.
-  - 🟡 **partial** — first slice landed; remainder is open and listed.
-  - 📋 **planned** — not started.
-- **M-prefix** = milestone scope (from roadmap §5).
-- **P-prefix** = phase (P0, P-scale, P-hard).
-- **Push cadence** — each milestone ships on its own commit series on `develop`,
-  rebased onto `origin/develop`, then `git push origin develop`.
-- **Release cadence** — publish (CD: image build + trivy gate) fires only for
-  `v*` tags whose commit is reachable from `origin/main`; the cd.yml guard job
-  refuses anything else. To release: merge `develop` → `main`, then tag there.
-- **Hard stop** — three failed verify cycles on the same item → stop and escalate.
+**Repo:** `/Users/ar687138/Documents/personal/bouroo/goAthena`
+**Branch:** `develop`
+**Target:** Thai Classic client, `PACKETVER 20250604` (pre-renewal), against
+`third_party/rathenaThailand`.
 
 ---
 
-## 1. Verifier gates (every phase)
+## 1. Where the rebuild stands
 
-| Gate | Tool | Pass criterion |
-|---|---|---|
-| L1 static | `task fmt-check` (gofumpt + goimports) + `task lint` (golangci-lint v2, pinned to the Go toolchain — see ci.yml) | 0 issues |
-| L1 vet | `task vet` (`go vet ./...`) across tagless + `-tags=unit` + `-tags=integration` | clean |
-| L1 scan-vuln | `task scan-vuln` (govulncheck — reachable call paths only) | 0 reachable |
-| L1 scan-sec | `task scan-sec` (gosec minus the golangci-adjudicated rule classes — see the Taskfile target) | 0 findings |
-| L2 runtime | `task test-unit` (`go test -race -tags=unit ./internal/... ./pkg/...`) | all green; ≥60% coverage |
-| L3 integration | `task test-integration` (`go test -race -tags=integration ./...`) — testcontainers MariaDB/Postgres + live gnet gateway TCP suites | all green |
-| L3 architecture | `arch_test.go` walks | intra-module direction enforced |
-
-All of L1 + L2 + L3 run in the pre-push hook (`.githook`, `GATE_SKIP=<names>` to
-override) and in CI; the same `task` targets back both so they cannot drift.
-
----
-
-## 2. Milestone ledger
-
-### M0 — Scaffold
-
-| Item | Evidence | Status |
-|---|---|---|
-| Binary `cmd/goathena` boots | `go build ./...` green | ✅ |
-| `/healthz` + `/readyz` | `internal/app/app.go` route handlers | ✅ |
-| Migrations apply | `internal/infrastructure/db/migrations` | ✅ |
-| Arch boundaries enforced | `internal/app/arch_test.go` + depguard | ✅ |
-| `compose.yml` runs full stack | compose + Containerfile live | ✅ |
-
-**Gaps to verify:** none observed. Audit walk on first pass.
-
----
-
-### M1 — Account / Login
-
-| Item | Evidence | Status |
-|---|---|---|
-| `:6900` login listener | `gateway/app/login.go` (221 LOC) | ✅ |
-| Old-login handshake v55 | `gateway/app/login_integration_test.go` (132 LOC) | ✅ |
-| Account auth + session keys | `modules/account/app/service.go` | ✅ |
-| gnet TCP listener wired | `cmd/goathena/...` | ✅ |
-| Panic-recovery hardened | `gateway/app/recover.go` + `shared/safe` (00af9aa) | ✅ |
-
-**Gaps to verify:** `account/app/md5.go` only 10 LOC — confirm auth math matches rAthena.
-
----
-
-### M2 — Character
-
-| Item | Evidence | Status |
-|---|---|---|
-| Char CRUD | `character/app/service.go` (186 LOC) | ✅ |
-| Char-select handshake | `gateway/app/char.go` (568 LOC) | ✅ |
-| Session handoff via Valkey | `character/infra/valkey_session.go` | ✅ |
-| Char TCP `:6121` | `gateway/app/char.go` | ✅ |
-| Char deletion trio | commit `943373c` | ✅ |
-| Reserve/accept/cancel e2e | `char_integration_test.go` | ✅ |
-| GORM reserved-word handling | `gorm_integration_test.go` (commit `1e59f43`) | ✅ |
-
-**Gaps to verify:** none observed.
-
----
-
-### M3 — World core
-
-| Item | Evidence | Status |
-|---|---|---|
-| Entity lifecycle | `world/app/world.go` (1097 LOC) | ✅ |
-| AOI grid | `pkg/ro/aoi` | ✅ |
-| 50 Hz tick loop | `world/app/world.go` + `app.go` tick | ✅ |
-| Map-enter handshake | `gateway/app/map.go` + `world.go` EnterMap | ✅ |
-| Map TCP `:5121` | `gateway/app/map.go` (964 LOC) | ✅ |
-| Vital regen on tick | commit `ab2c0ae` | ✅ |
-| Periodic checkpoint | commit `b2136a4` + `StartCheckpoint` | ✅ |
-| Checkpoint panic-recovery | 00af9aa | ✅ |
-
-**Gaps to verify:** none observed.
-
----
-
-### M4 — Gateway ingress
-
-| Item | Evidence | Status |
-|---|---|---|
-| Table-driven dispatch | `gateway/app/dispatch.go` (1812 LOC) | ✅ |
-| CZ_ENTER / LoadEndAck | dispatch + map.go | ✅ |
-| Movement | `gateway/app/dispatch.go` + `world.go` Move | ✅ |
-| Variable-length dispatch | commit `d257fd5` | ✅ |
-| Reactor panic-recovery | 00af9aa | ✅ |
-
-**Gaps to verify:** walk `dispatch.go` for verbs not yet implemented.
-
----
-
-### M5 — Inventory
-
-| Item | Evidence | Status |
-|---|---|---|
-| Item-container aggregate | `inventory/domain/item.go` + `app/service.go` (55 LOC) | ✅ |
-| LoadEndAck init burst | commit `c03a781` (init burst populated) | ✅ |
-| Inventory GORM persistence | `inventory/infra/gorm.go` | ✅ |
-| Inventory GORM e2e | `gorm_integration_test.go` | ✅ |
-| Bag-grid re-sync after shop | commit `f14f435` | ✅ |
-| Equipment system | commit `ea8c61f` + `world/app/equip.go` (157 LOC) | ✅ |
-
-**Gaps to verify:** storage/warehouse **not yet wired** — listed under M9.
-
----
-
-### M6 — Spawn / drops
-
-| Item | Evidence | Status |
-|---|---|---|
-| Mob spawn | `world/app/spawn.go` (278 LOC) | ✅ |
-| Floor items | `world/domain/flooritem.go` | ✅ |
-| Drops on death | `world/app/combat.go` | ✅ |
-| CZ_ITEM_PICKUP | `gateway/app/dispatch.go` | ✅ |
-| Pickup vanish + loot sweep + respawn appear | commit `6969495` | ✅ |
-| Mob respawn timer | `spawn.go` scheduleRespawn | ✅ |
-| Mob respawn panic-recovery | 00af9aa | ✅ |
-
-**Gaps to verify:** none observed.
-
----
-
-### M7 — Combat
-
-| Item | Evidence | Status |
-|---|---|---|
-| CombatService | `world/app/combat.go` (295 LOC) | ✅ |
-| Melee NormalMelee pre-re | `pkg/ro/combat` | ✅ |
-| CZ_ACTION_REQUEST | dispatch + combat.go | ✅ |
-| HP reduction | combat service | ✅ |
-| Element/size/crit/miss modifiers | commit `881f61e` + `pkg/ro/combat` | ✅ |
-| Combat depth GORM isolation | commit `881f61e` | ✅ |
-| Mob AI / mob→player combat | commit `cd8d09d` + `mobai.go` (356 LOC) | ✅ |
-| Player death + respawn at save point | commit `26d82b8` | ✅ |
-| Vital-state persistence | commit `33cf878` | ✅ |
-| CZ_RESTART respawn button | commit `e0d326f` | ✅ |
-| EXP-on-kill reward | commit `75d0971` | ✅ |
-| Leveling | commit `f465d49` + `leveling.go` (156 LOC) | ✅ |
-| Stat-point allocation | commit `5d09740` | ✅ |
-| Skill-point spend | commit `eb3217b` | ✅ |
-
-**Gaps to verify:** range/magic skills (M10 future).
-
----
-
-### M8 — Economy
-
-| Item | Evidence | Status |
-|---|---|---|
-| Zeny value object | `economy/domain/zeny.go` (51 LOC) | ✅ |
-| EconomyService | `economy/app/service.go` (101 LOC) | ✅ |
-| DeductZeny / CreditZeny | service.go | ✅ |
-| GetZeny read-only path | service.go | ✅ |
-| L1+L2 unit tests | service_test.go (115 LOC) + zeny_test.go (57 LOC) | ✅ |
-
-**Remaining:** ~~**transaction log + audit ledger** — the slice only balances an
-in-memory Zeny and persists it; no record of why a movement happened. A
-real ledger needs:~~ **done** in commit `8c87e57`:
-
-- `economy_domain.ZenyTransaction` (account, amount, reason, peer_char, map, ts).
-- Append on every deduct/credit (one row per successful movement).
-- `LedgerRepository` port + GORM-backed impl with a `zeny_ledger` table
-  (migration `000005_zeny_ledger`).
-- Query ports for ops (`ListByChar`, `SumByChar`).
-- Shop and trade wired with reason-tagged variants (`ReasonShopBuy`,
-  `ReasonShopSell`, `ReasonTrade` + peer char).
-
----
-
-### M9 — Commerce
-
-| Item | Evidence | Status |
-|---|---|---|
-| Shop service (Buy/Sell) | `commerce/shop/app/service.go` (95 LOC) | ✅ |
-| Shop catalog registry | `commerce/shop/domain/shop.go` | ✅ |
-| Dev seed catalog | `commerce/shop/seed.go` | ✅ |
-| Catalog populates from NPC shop scripts | commit `1403e6a` | ✅ |
-| Shop + zeny + inventory integration | L1+L2 green | ✅ |
-| Trade (P2P) state machine | commit `0bca8d3` + `world/app/trade.go` (495 LOC) | ✅ |
-| Trade opcodes wired | `gateway/app/dispatch.go` | ✅ |
-| Trade e2e | `world/app/trade_test.go` (565 LOC) | ✅ |
-| Bag-grid re-sync after shop | commit `f14f435` | ✅ |
-
-**Remaining:**
-
-- **Vending** — player-owned vending machines: open shop, list items, browse,
-  buy. rAthena opcodes: `CZ_OPEN_VENDING`, `CZ_VENDOR_*`, `ZC_PC_PURCHASE_ITEMLIST*`.
-  Needs a `vending` bounded sub-context with a `VendingService`, a
-  `VendingRepository` (ephemeral listings), and stock/inventory binding. Substantial.
-- **Storage (warehouse)** — `CZ_REQ_OPENSTORE`, deposit/withdraw over
-  inventory + zeny ports. Needs a `storage` bounded sub-context with a
-  `StorageService` and a separate `storage` table per char.
-
-**Storage first slice — done** in commit `1a2b848`:
-
-- `commerce/storage/domain.StorageItem` + `StorageRepository` port
-  (account-keyed, `MAX_STORAGE` ceiling at rAthena floor of 600).
-- `commerce/storage/infra/{memory,gorm}.go` — stackable items merge into
-  existing same-NameID row; equipment always inserts; merge-or-insert
-  wrapped in a transaction.
-- Migration `000006_storage.{up,down}.sql` for both MariaDB and Postgres
-  (rAthena schema verbatim).
-- `app.StorageService` + memory-repo unit tests (Add/Remove/Stacking/
-  Equipment/StorageFull/Insufficient/InvalidAmount).
-- GORM integration test (Add/Stack/Load/Remove/Equipment-separate-row/over-remove/
-  not-found) using the shared testdb harness.
-- composition.go registers the module; the storage service is resolvable
-  from the DI injector at boot.
-
-**Storage second slice (gateway wiring)** — done in commit `c33c242`:
-
-- `pkg/ro/packet/storage.go` — packet codecs for `CZ_REQ_OPENSTORE2`
-  (0x07e4), `CZ_CLOSE_STORE` (0x07e5), `CZ_MOVE_ITEM_TO_STORE2`
-  (0x07e6), `CZ_MOVE_ITEM_TO_BODY2` (0x07e7), `ZC_STORE_NORMALITEMLIST`
-  (0x07e9), `ZC_STORE_EQUIPMENTITEMLIST` (0x07ea),
-  `ZC_STOREITEMLISTRESULT` (0x07eb). `ZC_ACCEPT_ENTER2` (0x07e3) header
-  defined but not yet emitted (the init lists carry everything the
-  client needs; the ack is informational).
-- `world/app/storage.go` — the cross-context orchestrator. Bag↔warehouse
-  moves with distinct sentinels (ErrStorageIndexOutOfRange /
-  ErrStorageEquipped / ErrStorageInsufficient / ErrStorageRowMissing /
-  ErrStorageFull) so the gateway maps each to a ZC_STOREITEMLISTRESULT
-  byte without string parsing.
-- `world/app/storage_test.go` — 9 orchestrator unit tests (stackable
-  move, warehouse-side merge, withdraw, index-out-of-range, equipped
-  rejection, insufficient amount, warehouse-full, load warehouse).
-- `gateway/app/dispatch.go` — 4 new handlers
-  (handleReqOpenStore2, handleCloseStore, handleMoveItemToStore2,
-  handleMoveItemToBody2) + writeStorageLists (init-burst encoder) +
-  writeStorageItemListResult (ack). The dispatch table registers the
-  four CZ opcodes with their fixed sizes.
-- `gateway/app/map.go` — SetStorage setter for DI-root injection;
-  nil-tolerant so harnesses without a storage service still build.
-- `gateway/di.go` — SetStorage wired via the optional-resolve helper.
-- `world/di.go` — StorageService provider registered alongside
-  TradeService (same Register, same injector).
-- L1+L2 green (fmt + lint + vet + race tests).
-
----
-
-### M10 — Content (script VM)
-
-| Item | Evidence | Status |
-|---|---|---|
-| Script kernel (lexer/parser/compiler/VM) | `pkg/ro/script` (6,075 LOC across 19 files) | ✅ |
-| Dialog builtins (mes/next/close/menu/input) | `pkg/ro/script/builtins.go` (232 LOC) | ✅ |
-| Dialog bridge to gateway | `content/app/engine.go` (285 LOC) | ✅ |
-| NPC click → ZC_SAY_DIALOG2 etc. | `gateway/app/map.go` + content engine | ✅ |
-| L1+L2 + L3 dialog e2e | engine_test.go (251 LOC) + integration | ✅ |
-| Item-use script verbs | commit `de38b74` (usable-item verb) | ✅ partial — flat heal + consume, no item-script exec |
-| NPC script corpus seeding | commit `117a191` + `world/app/seed.go` (186 LOC) | ✅ |
-| Shops from NPC scripts | commit `1403e6a` | ✅ |
-| Warp portals from corpus | commit `8923241` | ✅ |
-| Script-VM panic-recovery | 00af9aa | ✅ |
-| Rung B quest engine | commit `b7f8ab7` (persistent NPC vars) | ✅ |
-| Rung C misc verbs | `heal`/`announce`/`mapannounce`/`getiteminfo` + `script/constants.go` (this commit) | ✅ |
-
-**Remaining (the bulk):** full rAthena `script.cpp` coverage. The 29k LOC C++
-script VM carries roughly 600 builtins in the production engine. Currently
-implemented (21): `mes`, `next`, `close`, `close2`, `end`, `set`, `warp`,
-`percentheal`, `select`, `prompt`, `menu`, `input`, `getitem`, `getitem2`,
-`delitem`, `countitem`, `equip`, `unequip`, `getvariableofnpc`, `setquestvar`,
-plus Rung C's `heal`, `announce`, `mapannounce`, `getiteminfo`. Item-script
-Rung A landed in commit `556a8ee`.
-
-Rung D (monster/event scripts) and Rung E (operator primitives) are deferred —
-each is its own commit-sized effort. `bonus`/`sc_start`/`sc_end` were dropped
-from Rung C's scope: both need subsystems that do not exist yet (a persistent
-stat-bonus aggregate over equipped items, and a status-effect registry with
-tick/expiry), so they are their own rungs rather than one builtin each.
-
-**Scope ladder** (each rung is a commit; we ship as far as time + L2 permits):
-
-1. **Rung A — Item scripts** (`getitem`, `delitem`, `countitem`, `equip`,
-   `unequip`, `getitem2`): bridge inventory port to script via new builtins.
-   Small, ships a usable script corpus subset (healer NPC sells potion, player
-   buys, item grants heal over time).
-2. **Rung B — Quest engine** (`set`, `if`, `getvariableofnpc`, quest-state
-   storage): persistent NPC variables per player, kills counter, reward
-   scripts. Larger.
-3. **Rung C — Misc verbs** (`announce`, `mapannounce`, `getiteminfo`, `bonus`,
-   `sc_start`, `sc_end`, `heal`): more content authors expect.
-4. **Rung D — Monster/Account scripts**: NPC event blocks (`OnMyMobDead`,
-   `OnInit`, `OnTouch`, `OnWhisperGlobal`); structural.
-5. **Rung E — Operator primitives** (`getgmlevel`, `warp` variants,
-   `pvpon`/`pvpoff`, `setmapflag`, `removemapflag`).
-
-**Rung B — Quest engine** — done in commit `b7f8ab7`:
-
-- `internal/modules/content/quest/{domain,app,infra}` new bounded context.
-  `QuestVar` mirrors the rAthena `quest` table (sql-files/main.sql
-  quest.sql) keyed `(char_id, npc_name, var_name)`. `QuestService`
-  exposes `GetVar / SetVar / GetVarOfNPC / ListByChar` with name-length
-  validation against the migration VARCHAR bounds (24 / 32 bytes) and
-  decimal↔int64 coercion at the boundary.
-- Migration `000007_quest_vars.{up,down}.sql` for both MariaDB and
-  Postgres. GORM upsert via `clause.OnConflict` (postgres
-  ON CONFLICT DO UPDATE; mariadb emits the matching ON DUPLICATE KEY
-  UPDATE). Last-writer-wins, matching rAthena's quest table.
-- `pkg/ro/script/builtins.go` — two new builtins:
-  - `getvariableofnpc(npcName, varName)`: reads another NPC's
-    persistent variable for the dialog's player. rAthena
-    script.cpp `buildin_getvariableofnpc`.
-  - `setquestvar(npcName, varName, value)`: persists a value with
-    explicit NPC-scope. rAthena's `set` has implicit script-variable
-    mirrors; we expose persistence explicitly so the script author is
-    never surprised by an implicit DB write.
-- `script.Host` interface gains `GetQuestVar / SetQuestVar` methods.
-  `ScriptHost` implements them via the content-domain `ScriptQuest` port
-  (DI-resolved; nil-tolerant).
-- `pkg/ro/script/vm_test.go` FakeHost extended with `questVars` map +
-  `questSetErr`; 3 new VM tests cover `getvariableofnpc` / `setquestvar`
-  / short-arg safety.
-- L1+L2 green (fmt + lint + vet + race tests).
-
-**Rung C (this commit)** — the verbs content authors use outside dialogs:
-`heal`, `announce`, `mapannounce`, `getiteminfo`, plus the script-constant table
-those and every future builtin need.
-
-- `pkg/ro/script/constants.go` — a compile-time constant table resolved by the
-  compiler (rAthena resolves constants while parsing, script.cpp:2315
-  `script_get_constant`; names match case-insensitively like rAthena's
-  `add_str`/`strcasecmp` string table). Without it `bc_map`/`ITEMINFO_TYPE`
-  compiled to a variable read and silently answered 0. The table is scoped to
-  the constants implemented builtins take (`BC_*`, `ITEMINFO_*`, `IT_*`,
-  `FW_*`) and is generated-from-upstream-shaped when breadth matters.
-- `heal(hp, sp)`: absolute restore via `world.AddVitals`, clamped to [0, max]
-  (rAthena `status_heal`, script.cpp:6007). The script-side int64 saturates to
-  int32 (rAthena `cap_value(hhp, INT_MIN, INT_MAX)`), so an overflowing heal
-  cannot wrap into damage.
-- `announce(text, flag)` / `mapannounce(map, text, flag)`: the audience is
-  resolved in `world` (it owns the entity registry and AOI grids) over the
-  `BC_*` target bits — `BC_SELF`/`BC_MAP`/`BC_AREA`/`BC_ALL`, with `BC_NPC`
-  choosing the NPC as the source instead of the dialog's player (rAthena
-  script.cpp:11957 / :12028). `world.OnAnnounce` hands the recipient char ids to
-  the gateway, which encodes one `ZC_BROADCAST` and writes it to each live
-  connection — the content module never touches connections.
-- `ZC_BROADCAST` (0x009a) codec: `[2:cmd][2:packetLength][prefix+text+NUL]`.
-  The colour has no wire field — `clif_broadcast` (clif.cpp:6725) prefixes the
-  text with `blue` (BC_BLUE) or `ssss` (BC_WOE), which the encoder reproduces;
-  an empty message writes no frame (clif.cpp:6728). Packet DB 149 → **150**.
-- `getiteminfo(item, code)`: `item` is a numeric name id or an AegisName
-  (rAthena dispatches on the argument type, script.cpp:14766). The columns come
-  from new `itemdb.ItemEntry.Info` (+ `Info*` codes), which answers the YAML
-  scalars and the load-time defaults rAthena fills in — Sell = Buy/2
-  (itemdb.cpp:1188), EquipLevelMax = MAX_LEVEL, Gender = SEX_BOTH, and the
-  W_*/AMMO_*/CARD_* subtype resolution (itemdb.cpp:165-190). An unknown item or
-  column answers -1; `ITEMINFO_AEGISNAME` is the one string column.
-- Evidence: kernel builtin tests in `pkg/ro/script/vm_test.go` (flag constants
-  resolve, sign survives, both item argument shapes), `itemdb` column tests,
-  content-adapter tests, world audience tests (`announce_test.go`: self/map/
-  area/all + non-PC anchor + unknown map + flat heal clamp), and L3 over real
-  TCP (`TestMap_AnnounceReachesClient`, `..._BluePrefixReachesClient`,
-  `..._AnnounceMapReachesMapOnly`). L1 (fmt/lint/vet/scans) + L2 (race) green.
-
----
-
-### M11 — Social
-
-| Item | Evidence | Status |
-|---|---|---|
-| ChatService (whisper + public) | `social/app/chat.go` + `gateway/app/chat.go` (323 LOC) | ✅ |
-| PlayerDirectory port | `social/domain/chat.go` | ✅ |
-| CZ_GLOBAL_MESSAGE / ZC_NOTIFY_CHAT | commit `e3e46fc` | ✅ |
-| CZ_WHISPER routing | commit `159e483` | ✅ |
-| CZ_GETCHARNAMEREQUEST | commit `70f336b` | ✅ |
-| Whisper ignore list | commit `1337f89` | ✅ |
-| Friend list (add/reply/remove + online toggles) | `social/friend/*` + `gateway/app/friend.go` + migration `000009_friend` | ✅ |
-| Party | `social/party/*` + `gateway/app/party.go` + migration `000008_party` | ✅ |
-| Guild (create/invite/reply/leave/ban/break/chat + menuinterface, LoadEndAck burst) | `pkg/ro/packet/guild.go` + `social/guild/*` + `gateway/app/guild.go` + migration `000010_guild` | ✅ |
-| Mail (RODEX: send with zeny/item attachments, inbox, read, delete, collect, recipient check) | `pkg/ro/packet/mail.go` + `social/mail/*` + `gateway/app/mail.go` + migration `000011_mail` | ✅ |
-
-**Remaining:**
-
-- *(none for the M11 core)*
-
-**Plan in this session:** ✅ shipped — party end-to-end (`51e26f8`), friend
-list end-to-end (`06fb692`), guild first slice end-to-end (`767c283`), mail
-end-to-end (`375aa87`). Guild deferred: alliances, positions/skills,
-exp donation, emblem, storage (needs M9 guild storage). Mail deferred:
-account/returned inbox tabs + expiry cron, random options/enchantgrade on
-attachment rows (upgrades with the inventory row-preserving insert).
----
-
-### M12 — Transit
-
-| Item | Evidence | Status |
-|---|---|---|
-| Warp in-zone (SetPosition + LeaveMap) | `transit/app/service.go` (42 LOC) | ✅ |
-| Warp portals from corpus | commit `8923241` | ✅ |
-| ZC_NPCACK_MAPMOVE wire | gateway dispatch | ✅ |
-
-**Remaining:** **remote cross-zone handshake** — the target map runs on a
-different node (Agones fleet). The v0 slice landed (`67b4979`): a
-`transit/domain.MapDirectory` port (`Resolve` map → `Zone{IPv4, Port}`) with
-the single-zone `LocalDirectory` in production wiring (`transit.
-RegisterMapDirectory`), a `ZC_NPCACK_SERVERMOVE` (0x0ac7, 156B,
-`PACKET_ZC_NPCACK_SERVERMOVE` at PACKETVER ≥ 20170315 — the ledger's earlier
-"ZC_NOTIFY_TRANSFER" guess has no rAthena counterpart) codec + packet-DB
-entry, and the gateway/content warp paths branch local-vs-remote on the
-resolved zone: remote persists the destination, `WorldService.
-LeaveRemoteZone` tears the player out of this zone (offline row stamped at
-the destination cell so the remote zone's `EnterMap` loads it), and the
-client is redirected to the zone ip:port. World/cross-process validation of
-the reconnecting client already rides the shared Valkey session (CZ_ENTER's
-`GetSession`+`LoginID1` check), so a separate Handoff token port adds no
-security the shared session does not already provide — M13 drops in a fleet
-directory (remote = real address) and keeps the client-side seam unchanged.
-
-1. ~~A `MapDirectory` port (name → instance addr).~~ ✅ v0 this commit
-2. ~~A `Handoff` port~~ — skipped: the shared Valkey session is the
-   cross-zone client credential (same check as same-zone CZ_ENTER).
-3. ~~Wire the CZ_ENTER/warp path to resolve map → (zone, addr).~~ ✅
-   gateway `relocateThroughPortal` + content `ScriptHost.Warp`.
-4. `Agones` fleet directory providing remote addresses — M13.
-
----
-
-### M13 — Scale-out (NATS + Agones)
-
-| Item | Evidence | Status |
-|---|---|---|
-| NATS in compose | `compose.yml` sidecar | ✅ partial — sidecar present; binary dials on demand (`natsinfra.New`) |
-| Subject naming convention | `economy/remote` (`goathena.<module>.v<wire>.<verb>`) | ✅ v0 taxonomy |
-| Versioned schema for events | subject `v0` suffix = wire-version contract (add field = compatible; remove/retype = bump verb) | ✅ |
-| One module extracted as NATS service | economy: `economy.Service` interface + `remote.Proxy`/`remote.Server` + `goathena serve-economy` host | ✅ first extraction |
-| Agones Fleet manifests | `deploy/k3s/base/zone-fleet.yaml` + `deploy/k3s/base/single/gameserver.yaml` + `transit/agones/fleet_manifest_test.go` | ✅ — two-Fleet manifest (prontera/geffen map sets) + a single-shard GameServer; `Dynamic` port policy (Agones picks an open host port and the shard advertises the one it was allocated — a `Static` policy pinned the host port and allowed one shard per node); `self_name` read from the pod label `agones.dev/gameserver` via the downward API; probes on `/healthz`+`/readyz`; the test decodes each document with the Agones API's own YAML decoder and runs `Validate` + `ApplyDefaults`, asserting the `game` port name, the port policy and the `goathena.dev/maps` annotation the directory reads (it caught the missing `spec.strategy.type`, and the policy regression when it was flipped back to `Static`). The manifests live under `deploy/k3s/` — the tree that is actually applied; the older `deploy/agones/` tree was removed rather than left to drift. |
-| Fleet `MapDirectory` | `transit/agones` + `transit/static` | ✅ — `zone.directory.mode` `local\|agones\|static`; agones resolves Ready GameServers (maps CSV annotation `goathena.dev/maps` or `goathena.dev/map-<name>` labels, `game` port) via in-cluster creds or KUBECONFIG (Swarm path); static parses `routes` map→host:port; fatal boot error on non-local dial failure |
-| Fleet cross-node admission | ✅ done | The shard advertises the address Agones assigned it. `internal/infrastructure/agones/allocation.go` reads the allocation from the sidecar (`GetGameServer`) at boot — the node address and the assigned host port — and `gateway.MapEndpointResolver` carries it into the char server's handshake. The port policy is **Dynamic**, so Agones picks an open host port and a node can carry several shards; a Static policy pinned the host port to the container port and allowed one shard per node. The advertised address is runtime state: the pod's IP is assigned after the manifest is written, so no env var can express it. |
-| Tier 2 — small self-hosted fleet | `deploy/tier2/compose.yml` + `scripts/verify-tier2.sh` + `cmd/charselect` | ✅ — the middle rung of the ladder: two goathena nodes over one shared Postgres/Valkey/NATS, each serving a disjoint set of maps, finding each other through a static route table (`zone.directory.mode=static`: each node names the maps served by *another* node, and that node's address; a map with no route is served by this process, so the table is the fleet minus one and no node redirects a client to itself). The route table reaches the client through the per-map address handoff — the char server resolves the endpoint for the character's *own* map. `task verify-tier2` proves both nodes carry this tree's commit stamp, both are healthy, a login is accepted through the shared session store, and **a character on a remote map is handed the other node's address** (the real handshake, driven by `cmd/charselect`). |
-| Tier 3 K8s deployment | `deploy/k3s/` + `scripts/verify-k3s.sh` + `scripts/crdschema/` | ✅ — the whole tier: namespace, Secret, ConfigMap, the client-facing and control-plane Services, Postgres (with its volume), Valkey, NATS, the OTel collector, the per-map-set Fleets, the `FleetAutoscaler`s, and a TCP ingress; dev, prod and single overlays. Every resource is validated against the real API schema (`kubeconform -strict`), with the Agones CRD schemas extracted from the Agones release manifest because the built-in catalog does not carry Agones. The overlays: dev 21, prod 24, single 17 — all valid, in Linux and macOS alike. |
-| Tier 1 compose verification | `task verify-tier1` + `task stack-up` | ✅ — proves the running container carries *this tree's* commit stamp, that `/healthz` `/readyz` `/version` `/metrics` all answer 200, and that a login is accepted. The check exists because `docker compose up` reuses the last image: a stale image served an older commit whose `/metrics` 404'd and refused every login while `/healthz` stayed green. The stack looked up and the app was not the app. `task stack-up` rebuilds with `--no-cache`. |
-| The autoscaler scales on the players | `internal/infrastructure/agones/counter.go` + `internal/app/counter.go` + `WorldService.OnlinePlayerCount` | ✅ — the shard publishes its connected-player count to the sidecar every 10s (the beta SDK's `UpdateCounter`); Agones aggregates it across the fleet; the `FleetAutoscaler`'s **Counter** policy sizes the fleet by it (aggregate capacity covers the aggregate players, 10% spare). The count is the world's live player registry, and it counts player characters only — a mob is not a player. The `Buffer` and `Schedule` policies stay alongside it: they cover the load the counter cannot see, since a shard that is up but not yet loaded still has to exist before its first player arrives. The counter's name is a contract between three places (the Fleet's `spec.template.spec.counters.players`, the name the shard publishes, and the policy's `key`), and the manifest test asserts all three agree — a typo in any one leaves the autoscaler scaling on a counter that does not exist. |
-
-**Plan in this session:** wire `nats.Connect` in `composition.go`; define
-subject taxonomy (`economy.zeny.*`, `social.party.*`, `transit.handoff.*`,
-`world.entity.*`); extract **economy** as the first NATS-backed remote (small
-port surface, hot path already validates the architecture); add an env-driven
-local-vs-remote switch so CI stays green. Agones adapter is a follow-up.
-
-**Open (the advertised address landed; these remain):**
-
-1. ~~**Advertised map address from the Agones allocation.**~~ ✅ closed — the
-   shard reads the allocation at boot (`GetGameServer`) and advertises the
-   node address and the assigned port; the port policy is `Dynamic`, so a node
-   can carry several shards.
-2. **Sharding keys** — the NATS subjects are not partitioned by zone yet.
-3. **Further module extractions** over NATS (social/mail are the next-largest
-   port surfaces after economy).
-4. ~~**A player-count signal for the autoscaler.**~~ ✅ closed — the shard
-   publishes its connected-player count to the sidecar every 10s
-   (`internal/infrastructure/agones/counter.go`, the beta SDK's
-   `UpdateCounter`), Agones aggregates it across the fleet, and the
-   `FleetAutoscaler`'s **Counter** policy sizes the fleet by it: the
-   aggregate capacity covers the aggregate players, with 10% spare. The
-   count comes from the world's live player registry
-   (`WorldService.OnlinePlayerCount`), which counts player characters
-   only — a mob is not a player. The Buffer and Schedule policies stay
-   alongside it, because they cover what the counter cannot see: a shard
-   that is up but not yet loaded still has to exist before its first
-   player arrives, and a cold start takes longer than a report interval.
-5. **The advertised address for a public deployment.** The shard advertises
-   the address Agones assigned it, which is the node's — reachable from
-   inside the cluster, and from the internet only if the node's address is
-   publicly routable. The prod overlay still sets
-   `GATEWAY_CHAR_HOST`/`GATEWAY_MAP_HOST` to a placeholder, and the operator
-   must replace it with the ingress's external address for a client outside
-   the cluster. This is item 1 seen from the deployment side: the handshake
-   carries an IPv4, so a cluster-internal address cannot be what a public
-   client is handed.
-
-6. ~~**The released image carries no build stamp.**~~ ✅ closed in
-   `v0.1.0-beta.20` — `cd.yml`'s build step passes `build-args`
-   (`VERSION`/`COMMIT`/`BUILD_TIME`), so a published image reports the
-   commit it was built from at `/version` instead of the Containerfile's
-   `ARG` defaults. `VERSION` is the tag without its `v` (`0.1.0-beta.20`),
-   which is what the metadata-action's semver `{{version}}` yields — the
-   same form as the image's own tag.
-
-7. ~~**The published image is amd64 only.**~~ ✅ closed in
-   `v0.1.0-beta.20` — the build step gained `platforms:
-   linux/amd64,linux/arm64` and the runner gained
-   `docker/setup-qemu-action`, so the arm64 half is built under
-   emulation. An arm64 node pulls the same tag. The cost is the
-   emulated build's time, which is why the publish job's timeout went
-   from 10 to 25 minutes.
-
----
-
-### M14 — Hardening
-
-| Item | Evidence | Status |
-|---|---|---|
-| Prometheus `/metrics` | commit `7d64573` | ✅ |
-| Docker compose e2e | compose + Containerfile | ✅ |
-| 36MB distroless image | Containerfile | ✅ |
-| OTel tracing SDK | commit `4fcb6c4` | ✅ — SDK + OTLP exporter wired; the global W3C propagator is now set too (without it the injected traceparent is silently dropped) |
-| OTel span coverage | `internal/shared/traces`, gateway dispatch, `economy/remote` | ✅ — instrumented at process boundaries only: one span per decoded client frame (map + char, labelled with the rAthena packet name from the packet DB), one per login attempt, and a producer/consumer span pair around each NATS request in `economy/remote` (traceparent rides the message headers, so a zone's frame trace continues into the economy host's DB work). The 50 Hz world tick and the AOI broadcast fan-out are deliberately not instrumented — a span per loop step would cost more than it measures. |
-| OTel abuse signal (F-08 item 3) | `internal/shared/metrics` | ✅ — `goathena_gateway_unknown_opcodes_total{listener,known}`; `known="false"` is the probe/fuzz signal (a playing client never sends an opcode the DB does not define), `known="true"` is the unwired-verb coverage signal (drop/trade/skill today). |
-| Login-load baseline | `cmd/loadgen` + `task loadtest`, `docs/loadtest-baseline.md` (`28af5c3`) | ✅ — ≈1000 logins/s zero-error; limiter shape verified |
-| Security review | F-01..F-07 closed | ✅ — see `docs/security-audit.md` |
-
-**Landed this session:** span instrumentation (`internal/shared/traces`), the
-W3C propagator registration, and the unknown-opcode counter. Remaining M14
-items are all closed or tracked elsewhere; the module coverage matrix is the
-table above.
-
-**Deliberately out of scope:** tracing the 50 Hz world tick, the AOI broadcast
-fan-out, or individual entity mutations. Per-frame spans on those would swamp
-the exporter and cost more than the loop they measure; the frame span already
-brackets them, so a slow tick shows up as a slow frame.
-
-### M15 — The Thai fork as the primary target
-
-| Item | Evidence | Status |
-|---|---|---|
-| Source pack as the protocol authority | `pkg/ro/protocol`, `pkg/ro/packet/resolve.go`, [ADR 0004](adr/0004-source-pack-is-the-protocol-authority.md) | ✅ — every opcode and wire length resolves from the installed source pack at boot; nothing is a fork-dependent constant. The port of the Thai fork onto `develop` found ≈15 wire values the branch had hand-derived wrongly (frame lengths, field offsets, and opcodes), all corrected against the source's own tables. |
-| Source-aware generator | `cmd/protocolgen` (`-source thailand|upstream`), `pkg/ro/protocol/generated/{thailand,upstream}/` | ✅ — the generator compiles the source's registration headers and emits the resolved table and the registration order, per source pack. |
-| Operator-selected source pack | `client_source` / `client_variant` in `config.yaml` + `ZONE_CLIENT_SOURCE` / `ZONE_CLIENT_VARIANT` | ✅ — the boot installs the set the configuration names (`cmd/goathena`'s `installProtocol`). |
-| Reference data follows the source pack | `internal/config`'s `resolveSourcePackPaths` | ✅ — an unset `db_path` / `script_path` points at the selected source pack's `db/` and `npc/`; an explicit path wins. |
-| Thai-only schema | `internal/infrastructure/db/migrations/*/000012_vip_storage.*.sql` | ✅ — the fork's `vip_storage` table, for both drivers. |
-| Both script corpora compile | `internal/modules/content/corpus_integration_test.go` | ✅ — the fork's 1209 scripts and upstream's 1138 both compile (77/72 dialog scripts, 9308/9304 spawns). |
-| The warehouse speaks the source's protocol | `pkg/ro/packet/storage.go`, `internal/modules/gateway/app/dispatch.go` | ✅ — the source's kafra moves (0x0364 / 0x0365) and close (0x0193), the source's item-list packets (0xb09 / 0xb39 with the invType byte), and the source's delete/count notices. The branch had invented a 0x07e3-0x07eb range the source does not have. |
-
----
-
-## 3. Commit / push cadence
-
-| Stage | Action |
-|---|---|
-| Per milestone rung | `git add -p` → `git commit -m "feat(<module>): <rung>"` |
-| After L1+L2+L3 | `git push origin develop` |
-| Handoff update | update §2 of this file in the same commit as the work |
-
----
-
-## 4. Open follow-up tickets (deferred beyond this session)
-
-| Ticket | Priority | Notes |
-|---|---|---|
-| M8: full transaction log + audit | ✅ done | `economy_domain.ZenyTransaction` + `LedgerRepository` + the `zeny_ledger` table (migration `000005_zeny_ledger`) + the query ports; shop and trade carry reason-tagged movements (`8c87e57`). |
-| M9: vending | L | Substantial. |
-| M9: storage/warehouse | ✅ done | Service+schema `1a2b848` + gateway wiring `c33c242`. Guild storage deferred to M11. |
-| M10: Rung D–E | L | Rung A `556a8ee`; Rung B `b7f8ab7`; Rung C (this commit: `heal`/`announce`/`mapannounce`/`getiteminfo` + constant table). Rungs D–E queued. |
-| M10: `bonus`/`sc_start`/`sc_end` | L | Not a builtin-sized task: needs a persistent stat-bonus aggregate over equips and a status-effect registry (tick/expiry). Own rungs. |
-| M11: friend list | ✅ done | Wire codecs + dispatch + `friends` table + online toggles (`gateway/app/friend.go`, migration `000009_friend`). |
-| M11: guild | ✅ done | First slice end-to-end: codecs + service + gateway + `000010_guild`; alliances/positions/skills/exp/emblem deferred. |
-| M11: mail | ✅ done | RODEX end-to-end: codecs + service + gateway + `000011_mail` (`375aa87`); account/returned tabs + expiry cron deferred. |
-| M12: Agones fleet directory | ✅ done | `transit/agones` + `transit/static` + `zone.directory.mode` switch (this session); fleet YAML manifests remain M13. |
-| M12: cross-zone redirect v0 | ✅ done | Directory port + SERVERMOVE framing + warp-path branch (`67b4979`); Agones fleet directory = M13 prereq. |
-| M13: Agones SDK | ✅ done | Sidecar lifecycle (`internal/infrastructure/agones`) + fleet directory (`transit/agones`) + fleet/GameServer manifests (`deploy/k3s/`) + the advertised allocation + the player-count counter. The `deploy/agones/` tree was deleted; `deploy/k3s/` is the one tree. |
-| M13: release image carries no build stamp | ✅ done | `cd.yml` passes `build-args`; a published image reports its commit at `/version` (from `v0.1.0-beta.20`). |
-| M13: release image is amd64 only | ✅ done | The build gained `platforms: linux/amd64,linux/arm64` + QEMU (from `v0.1.0-beta.20`). |
-| M14: threat model | M | One-shot. |
-| M14: load test harness | ✅ done | `cmd/loadgen` (wire-correct at 20250604) + `task loadtest` + recorded baseline (`28af5c3`). |
-| M14 F-07 frame cap | ✅ done | Packet DB `MaxLength` + gateway close-on-oversize (this commit). |
-| M13 Agones adapter | ✅ done | Sidecar lifecycle + fleet directory + manifests + the advertised map address from the allocation (SDK `GetGameServer`) + the player-count counter + the per-map address handoff. The sharding keys (which NATS subject a zone's traffic belongs on) remain — see § M13 Open. |
-| M13 economy over NATS | ✅ done | `economy.Service` seam + `remote.Proxy`/`Server` + `serve-economy` host; sharding keys remain. |
-| Release pipeline hardening | ✅ done | Deps cleared the trivy HIGH gate (`v0.1.0-beta.6`+); gosec/govulncheck in hook+CI (`5503b26`); tags gated main (`6a93c9c`); auto GitHub Release (`8af706e`); all live-verified through `v0.1.0-beta.8`. **The gate also fired for real**: `v0.1.0-beta.9`'s scan failed on 5 HIGH advisories the local govulncheck gate does not see (govulncheck reports only reachable vulnerabilities; the release scan reads the whole shipped binary). Fixed in `500fcf6` (golang:1.27.3, x/net v0.62.0, module Go directive 1.27.3) and released as `v0.1.0-beta.10`. **`latest` was dead**: cd.yml gates the `latest` tag on `is_default_branch`, but cd.yml fires on tag pushes and a tag push is never on the default branch — so `latest` was never published and stayed pinned to a stale image carrying 16 HIGH advisories. Fixed in `f8cfe80` (the rule now tracks the newest release unconditionally) plus a manual prune workflow (`.github/workflows/prune-image.yml`), because deleting a package version needs `packages: delete`, which only a workflow's own `GITHUB_TOKEN` has. | The registry was then pruned: every tag from beta.1 to beta.9 and every SHA-tagged build carried 8-20 HIGH and 1 CRITICAL advisory (the publish job only ever adds tags, so they accumulated), and only `latest`, `0.1.0-beta.10` and `0.1.0-beta.11` remain, all three scanning clean. **Released**: `v0.1.0-beta.11`, guard/publish/scan/release all green, prerelease live at https://github.com/bouroo/goAthena/releases/tag/v0.1.0-beta.11. **The Go bump broke CI's lint job** and the comment above the linter pin says exactly how: golangci-lint embeds its own type-checker, so a linter built against an older Go cannot read the newer stdlib's export data — v2.13.2 (built with go1.27.0) fails on Go 1.27.3 with `export data version 5 is greater than maximum supported version 4`, naming no project file. Fixed in `f1a4b18` (pin to v2.15.0; verified v2.14.0 and v2.15.0 read it, v2.13.2 does not). CI is green again on every job.
-
----
-
-## 5. Session log
-
-| Date | Author | Commit | Note |
+| Milestone | Scope | Status | Evidence |
 |---|---|---|---|
-| 2026-09-20 | goAthena agent | `00af9aa` | WIP: panic-recovery hardening (safe pkg + gateway reactor guards) — committed + L1+L2 green |
-| 2026-09-20 | goAthena agent | `d25d14c` | docs: add handoff ledger |
-| 2026-09-20 | goAthena agent | `8c87e57` | M8: zeny ledger (transaction log + audit + reason-tagged movement) |
-| 2026-09-20 | goAthena agent | `556a8ee` | M10 Rung A: item-script builtins (getitem/delitem/countitem/equip/unequip) + world-side adapter |
-| 2026-09-20 | goAthena agent | `0e8a104` | M14: security audit pass — login rate limiter + cmd/loadgen + audit doc |
-| 2026-09-20 | goAthena agent | `1a2b848` | M9 storage first slice — warehouse aggregate + rAthena `storage` schema + GORM repo + service tests (gateway wiring next) |
-| 2026-09-20 | goAthena agent | `c33c242` | M9 storage second slice — gateway wiring (packet codecs + dispatch handlers + world orchestrator) — storage end-to-end |
-| 2026-09-20 | goAthena agent | `b7f8ab7` | M10 Rung B — quest engine (persistent NPC vars + `getvariableofnpc` / `setquestvar` builtins) |
-| 2026-09-20 | goAthena agent | `f1d96a8` | test: LoadEndAck burst drain by frame not byte count — fixes CI TestMap_SeededShopClickOpensDealType (0x02c9 leftover) |
-| 2026-09-20 | goAthena agent | `cfd8cb1` | build: CI job ordering (integration after lint+unit, build last) + pre-push gate gains L3 test-integration (runtime-gated, GATE_SKIP override) + fix `.` sentinel silently skipping new-branch pushes + fix set -e exempting gate_run in && list (L3 red exited 0) |
-| 2026-09-20 | goAthena agent | `06fb692` | M11 friend list end-to-end — `CZ_ADD_FRIENDS`/`CZ_DELETE_FRIENDS`/`CZ_ACK_REQ_ADD_FRIENDS` wire codecs + dispatch, `friends` table (rAthena shape, one row per direction) + GORM repo, bidirectional accept/remove in one tx, online/offline `ZC_FRIENDS_STATE` toggles both directions, `ZC_FRIENDS_LIST` in LoadEndAck burst; unit+GORM integration+gateway e2e (two conns, add→accept→remove, restore) |
-| 2026-09-20 | goAthena agent | `767c283` | M11 guild first slice end-to-end — CZ create/invite/reply/leave/ban/break/chat/menuinterface codecs + 9 dispatch entries, `guild` table + `char.guild_id` (`000010_guild`), memory+GORM repos (guild dies with last member out), invite acks 0/1/2/3 to inviter, LoadEndAck belong/info/roster tail, master-only invite/expel, break=master+key+empty; wire-verified: ZC_UPDATE_GDID 0x02f7/47B (>=20220216, masterGID), ZC_GUILD_INFO 0x0b7b/118B |
-| 2026-09-21 | goAthena agent | `375aa87` | M11 mail (RODEX) end-to-end — 18 C→S + 9 S→C codecs (DB 121→148), `social/mail` module (domain/app/infra/di), gateway `mail.go` + 19 dispatch entries + per-char staging & op mutex, `mail`+`mail_attachments` tables (`000011_mail`), fee math (2% + 2500/item) with ledger reasons, saga compensation on failed send, claim-first collect; rAthena-anchored wire fixes: attachment sub 60B / add-item ack 64B (uint32 cards + 25B options), MAIL_TYPE bits 0x2/0x4/0x8, newest-first inbox; L3 caught GORM `mails` pluralization + reserved-word `Order("index")`; gateway e2e ×5 + GORM round-trip/cap on MariaDB+postgres |
-| 2026-09-21 | goAthena agent | `300fe5e` | deps refresh (parallel session): otel 1.46, valkey-go 1.0.78, gorm postgres 1.6.3, x/crypto 0.57.0, grpc 1.84.0 + stdlib-modernized call sites (maps/slices) — supersedes the two open dependabot PRs |
-| 2026-09-21 | goAthena agent | `37ccb62` `75648e7` | release-scan fixes — v0.1.0-beta.4's trivy gate correctly failed on 3 HIGH CVEs; x/crypto/grpc bumps cleared two, grpc needed the CVE-2026-84445 fix pseudo-version (v1.85.0-dev.0.20260825072537 — trivy's DB tracks branch lineage: 1.84.0 predates the backport); testdb literal restored to the nested ContainerRequest form (flat form is a Go 1.27 promoted-field literal that older typecheckers reject) |
-| 2026-09-21 | goAthena agent | `5503b26` | gosec + govulncheck gates: `task scan-vuln`/`scan-sec` run in the pre-push hook and a parallel CI security job (pinned gosec v2.29.0 / govulncheck v1.7.0, shared Taskfile targets); gosec excludes only golangci-adjudicated classes, no severity floor (probe-verified a floor drops real LOW classes; G402/G306 probe fails the gate); timeout-minutes on every CI/CD job |
-| 2026-09-21 | goAthena agent | `6a93c9c` `ff21f34` | CD hardening — publish only for tags reachable from main (ancestry guard job; live-verified negative: a develop tag fails in 8s with publish+scan skipped); release cadence documented in §0 |
-| 2026-09-21 | goAthena agent | `8af706e` | CD release job — a green scan now cuts the GitHub Release from the annotated tag's message (prerelease for beta/rc/alpha/dev, full for stable, re-run safe); Releases page retro-filled beta.4–7; live-verified end-to-end with v0.1.0-beta.8 (guard ✓ publish ✓ scan ✓ release ✓ prerelease flag ✓) after merging develop→main (`16791bd`, `577c968`) |
-| 2026-09-21 | goAthena agent | this commit | M14 F-07 closed + M13 first slice — variable-length frames capped per the packet DB (`MaxLength`/`InboundCap()`, default 8KB): a declared length above the cap closes the connection instead of reserving buffer (`TestMap_OversizeVariableFrameCloses`, live gnet: oversize chat header closes, in-cap whisper answers); Agones SDK sidecar lifecycle wired (`internal/infrastructure/agones`: Ready/health-stream/Shutdown on `AGONES_SDK_GRPC_PORT` auto-detect, Noop otherwise) and driven from `App.Run` (ready after listeners, shutdown before drain); agones unit tests (env detect, ping loop cadence+teardown, Noop) — M13 🟡 partial, M14 F-07 ✅ |
-| 2026-09-21 | goAthena agent | `0155ada` | M13 economy extraction over NATS — `economy.Service` interface seam (7 zeny verbs; shop/mail/trade resolve the interface), `nats.economy: local\|remote` switch + `nats://\|tls://` scheme validation + optional NATS_USER/PASSWORD, request/reply Proxy+Server (`goathena.economy.v0.zeny.{get,credit,deduct}`, error codes↔sentinels incl. zeny overflow, sanitized replies, queue group, flush-before-return, bounded-drain `natsinfra.Close`), `goathena serve-economy` headless DB+NATS host; adversarial review 11 findings → 6 fixed (overflow sentinel, doubled error text, async-drain shutdown, malformed-URL fatal config, driver-error leak, bus creds) + security-audit F-09 partial; unit round-trips over in-process nats-server + L3 MariaDB/postgres (real char/zeny_ledger rows move through proxy→broker→host→DB, overdraw refuses without moving) — M13 🟡 (sharding keys open) |
-| 2026-09-21 | goAthena agent | `28af5c3` | M14 login-load baseline — `cmd/loadgen` was never wire-correct at 20250604 and the first live run caught it: double cmd header (57B on a 55B frame → empty username + 0x0000 garbage), stale refuse opcode (0x006a vs the server's 0x083e — refused logins counted as throttle), partial-frame reads misaligning reply N+1, read-timeout (silent limiter drop) now classified throttle via errors.As; `task loadtest` target (compose up limiter-off → readyz wait → idempotent DELETE+INSERT seed → loadgen → down); compose goathena service repaired (DB_NAME/DB_USER/DB_PASSWORD unset → config fatal at boot); `.gitignore` loadgen pattern root-anchored (shadowed cmd/loadgen); baseline: ≈1000 logins/s zero-error (100 conns × 10/s × 30s → 29900/29900), limiter 5-burst/1s shape verified (18 accept / 10 throttle / 0 error) — docs/loadtest-baseline.md |
-| 2026-09-27 | goAthena agent | `67b4979` | M12 cross-zone redirect v0 — `transit/domain.MapDirectory` port (`Resolve` map → `Zone{IPv4, Port}`, wire-order address) + single-zone `LocalDirectory` provider in composition; `ZC_NPCACK_SERVERMOVE` codec (0x0ac7, 156B: mapName[24] BE-ip swapped-port empty domain[128], `PACKET_ZC_NPCACK_SERVERMOVE` ≥20170315 — clif_changemapserver) + packet-DB entry (count 148→149); gateway `relocateThroughPortal` + content `ScriptHost.Warp` branch on the resolved zone: remote persists destination, `WorldService.LeaveRemoteZone` (LeaveMap refactor over shared `leaveMap`, offline row stamped at the destination cell so the remote zone's `EnterMap` loads it), client redirected to zone ip:port; Handoff token port skipped — the shared Valkey session check in CZ_ENTER is the cross-zone client credential; L3 `TestMap_CrossZonePortalRedirects` (live gnet 156B frame) + local-warp regression green; Agones fleet directory = M13 || 2026-09-27 | goAthena agent | this commit | M13 fleet `MapDirectory` — `zone.directory.mode` `local\|agones\|static` (ZoneDirectoryConfig + fatal `Validate` on static-without-routes + fatal boot error in `app.New` when a non-local directory fails to build): `transit/agones` resolves Ready Agones GameServers via the K8s API (in-cluster creds, kubeconfig fallback = Docker Swarm path; per-List resolve — cold path), map declaration by CSV annotation `goathena.dev/maps` or `goathena.dev/map-<name>` labels, `game` status port → `Zone` (BE IPv4, plain port — Encode does the BE write; the "ntows(htons) swap" cancels on the value, pinned by e2e bytes), `self_name` marks this pod's own GameServer local, selector narrows candidates; `transit/static` parses the `routes` map→host:port table (IPv4 literal only, malformed = config error); provider switch in `transit.RegisterMapDirectory`; L2 race units green (agones/static/config fake-clientset tests), L1 + scans green, crosszone e2e regression green; fleet YAML manifests = remaining M13 |
-| 2026-09-28 | goAthena agent | this commit | M10 Rung C — misc script verbs. `pkg/ro/script/constants.go` compile-time constant table (`BC_*`/`ITEMINFO_*`/`IT_*`/`FW_*`, case-insensitive like rAthena's `strcasecmp` string table) folded in `compileExpr`, without which `bc_map`/`ITEMINFO_TYPE` compiled to a variable read answering 0; `heal(hp,sp)` (absolute, int64→int32 saturating like `cap_value`, over `world.AddVitals`), `announce(text,flag)`/`mapannounce(map,text,flag)` (audience resolved in `world` over the `BC_*` target bits with `BC_NPC` source selection → `world.OnAnnounce` → gateway encodes one `ZC_BROADCAST` per recipient connection; content never touches connections), `getiteminfo(item,code)` (numeric id or AegisName; new `itemdb.ItemEntry.Info` + `Info*` codes answer the YAML scalars and rAthena's load-time defaults — Sell=Buy/2, EquipLevelMax=MAX_LEVEL, Gender=SEX_BOTH, W_/AMMO_/CARD_ subtype resolution; -1 for unknown item/column, AegisName the one string column); `ZC_BROADCAST` (0x009a) codec reproduces clif_broadcast's prefix-marker colour (`blue`/`ssss`) and empty-message drop, packet DB 149→150; `ScriptWorld` port gains `Announce`/`AnnounceMap`/`HealAbs`; evidence — kernel builtin tests, itemdb column tests, content adapter tests, world audience tests (`announce_test.go`), L3 over real TCP (`TestMap_AnnounceReachesClient`/`_BluePrefixReachesClient`/`_AnnounceMapReachesMapOnly`); `bonus`/`sc_start` deferred (need stat-bonus aggregate + status-effect registry) |
-| 2026-09-28 | goAthena agent | this commit | M13 Agones fleet manifests — `deploy/agones/fleet.yaml` (two Fleets: prontera + geffen map sets) and `deploy/agones/gameserver.yaml` (single-shard case), plus `config.yaml` directory-mode notes. `Static` port policy is deliberate: the process binds `GATEWAY_MAP_PORT` at boot and nothing tells it a dynamic host port, so `Dynamic` would redirect clients to a port nobody listens on; the cost (one shard per node) and the fix (SDK `GetGameServer` at boot → advertise `Status.Address`) are recorded as M13 Open. `self_name` is read from the pod label `agones.dev/gameserver` via the downward API. `transit/agones/fleet_manifest_test.go` decodes each document with the Agones API's own YAML decoder and runs `ApplyDefaults`+`Validate` against a local no-op `APIHooks` (avoids pulling `agones/pkg/testing`'s `apiextensions-apiserver` dep), asserting the `game` port name and `goathena.dev/maps` annotation the directory reads — it caught both fleets missing `spec.strategy.type`, which the apiserver requires. `k8s.io/api` promoted indirect→direct (the test uses `corev1.Pod`). L1 (fmt/lint/vet) + L2 green. |
-| 2026-09-28 | goAthena agent | this commit | M14 OTel span audit — the SDK was wired but emitted nothing (zero `StartSpan` calls repo-wide). Added `internal/shared/traces`: `Frame` (per decoded client frame), `InjectPublish`/`ExtractSubscribe` (producer/consumer around a NATS request, traceparent in message headers), a `Span` type whose `Set`/`End` tolerate nil, and a case-insensitive `carrier`. Instrumented: one span per decoded frame on both the map and char listeners (named from the packet DB: `frame CZ_ENTER`, attrs `packet.opcode`/`packet.name`), one per login attempt, and the `economy/remote` request pair — **the handler signature gained a leading `fctx context.Context` and the 69 in-handler `context.Background()` calls now use it**, so frame → service → bus is one trace (dispatch-table `size`/`fn` shape unchanged otherwise; `revive` unused-parameter forced 25 handlers to `_`). Registered `propagation.TraceContext`+`Baggage` in `initOTel` — without it injection is a silent no-op. Added `internal/shared/metrics.UnknownOpcodes{listener,known}` at both skip sites (F-08 item 3). **The propagation test caught a real bug**: NATS lowercases header keys on the wire while OTel's shipped `propagation.HeaderCarrier` is `http.Header`-backed and canonicalizes on Get, so every cross-process trace silently split into two unrelated roots — the case-insensitive carrier fixes it, and reverting to the stdlib carrier reproduces the failure. Deliberately NOT instrumented: the 50 Hz tick, the AOI broadcast fan-out, entity mutations (the frame span already brackets them). Tests: `internal/shared/traces` (5, incl. a lowercased-header round-trip), `economy/remote` `TestProxyCallEmitsLinkedTrace` (asserts producer/consumer share a trace ID and the consumer's parent is the producer). Evidence: L1 green (0 lint issues), L2 `-race` green, coverage 87.7%, L3 green (gateway 64.7s + economy 6.2s integration over real TCP/NATS). |
-| 2026-11-08 | goAthena agent | `6e7a981` | M15 the source pack is the protocol authority — the Thai fork becomes the primary protocol target and upstream the compatibility set, and the wire protocol stops being hand-copied constants: every opcode and length resolves from the installed source pack at boot, out of the source's own runtime packet table. The source registers a packet with `packetdb_addpacket`, which OVERWRITES the opcode's whole entry (clif.cpp:25899-25906), and the registration headers list the same opcodes under different handlers across client versions — so the runtime table is not the first block of `clif_packetdb.hpp`, one handler owns several opcodes, and "the opcode for this handler" is not a single fact. The resolution walks the source's own registration order, keeps the last registration whose shape the server parses, and the server then accepts every opcode the source binds to that handler. Verified against a C++ probe that reproduces the source's runtime table exactly (it includes the registration headers the way clif.cpp:25929-25935 does): every opcode agrees. The port found ≈15 wire values the branch had hand-derived wrongly — CZ_REQ_LEAVE_GUILD 52→54, ZC_FRIENDS_LIST_sub 8→32, ZC_ITEM_FALL_ENTRY 24→22, ZC_SKILLINFO_LIST 37→15, ZC_USE_SKILL_TOPOS 11→10, ZC_GUILD_INFO name 17→46, CZ_ACTION_REQUEST 0x0089→0x0437, the kafra moves 0x00f3→0x0364 and 0x00f5→0x0365, CZ_CLOSE_STORE 0x07e5→0x0193 — and two of those were not merely off: 0x00f3 is CZ_GLOBAL_MESSAGE in the source's runtime table, and 0x008b (which the branch registered as ZC_ACTION_RESPONSE) the source registers as a two-byte packet with no handler, so a client built for the source could read neither frame. The warehouse now speaks the source's kafra protocol instead of the invented 0x07e3-0x07eb range, and the open is the source's own `openstorage` script command (there is no client request that opens a warehouse) wired through a content-module port. Source pack and client family are operator configuration (`client_source`/`client_variant`); the reference data and NPC corpus follow the selected pack; the fork's `vip_storage` table is a migration for both drivers. Deps bumped for advisories published since the last release: echo v5.4.4, compress v1.20.2, x/net v0.60.0. Gates: fmt-check, lint 0 issues, vet, scan-sec, scan-vuln 0 reachable, unit + integration suites green, kernel coverage 78.2%; live: login succeeds with zero refusals and zero errors on all four (pack × family) combinations. ADR 0004 records why the source's runtime table is the authority |
-| 2026-11-08 | goAthena agent | `6e7a981` `f1ffde1` | M15 released — the port landed on `feat/thai-fork-on-develop` (122 files, +26280/-3982) off `origin/develop`, merged `develop` → `main`, and shipped as `v0.1.0-beta.11` (prerelease, guard/publish/scan/release green). The release pipeline demanded three fixes of itself along the way, each caught by its own gate rather than by inspection: (1) beta.9's scan failed on 5 HIGH advisories the local govulncheck gate cannot see — govulncheck reports only REACHABLE vulnerabilities, the release scan reads the whole shipped binary — so the image's own toolchain was the finding (golang:1.27.1 → 1.27.3, x/net v0.60.0 → v0.62.0, module Go directive → 1.27.3); (2) `latest` was never published at all — cd.yml gates it on `is_default_branch`, but cd.yml fires on tag pushes and a tag push is never on the default branch, so it stayed pinned to a stale image with 16 HIGH advisories; (3) the registry had no way to delete one, since ghcr.io answers the registry's own manifest DELETE with 405 UNSUPPORTED and a local `gh` token lacks `packages: delete` — the prune workflow goes through the GitHub Packages API with the workflow's own token. The registry is now down to `latest`, `0.1.0-beta.10` and `0.1.0-beta.11`, all three scanning clean. Gates: fmt-check, lint 0 issues, vet, scan-sec, scan-vuln 0 reachable, unit + integration green, kernel coverage 78.2%; live: login succeeds with zero refusals and zero errors on all four (pack × family) combinations, thailand/re 14, thailand/main 12, upstream/re 12 |
-| 2026-11-08 | goAthena agent | `f1a4b18` `4697748` | modernize to the Go 1.27 baseline — `go fix` and the standalone modernize analyzer, run across all three build tags, found every site still on the pre-1.22 idiom: ~30 counted loops → `for i := range n`, 5 map-copy loops → `maps.Copy`, 8 string-split loops → `strings.SplitSeq`, 2 hand-rolled membership loops → `slices.Contains`, a `sort.Slice` → `slices.Sort`, an `interface{}` → `any`, an `atomic.AddInt64` counter → `atomic.Int64`, and testcontainers' embedded `ContainerRequest` → promoted fields. Two of the rewrites reversed earlier decisions, both now stale: the `tc := tc` copies in the AOI tests (Go 1.22's per-iteration range variable made them redundant, and they are parallel subtests — the case the copy existed for) and the nested `ContainerRequest` from `37ccb62` (nested because a flat literal needs Go 1.27's promoted-field literals and the typechecker of the day, gopls on a 1.26 tree, rejected them; gopls v0.24.0 accepts it now). `reflect.TypeAssert` panics on a zero Value where the old assertion returned `(zero, false)`, so the `min_duration` rule gained a boundary test — exactly 1s passes, below fails, and the test fails if the floor moves to `>`. The Go 1.27.3 bump had broken CI's lint job on every branch since (golangci-lint v2.13.2 cannot decode the newer export data); the pin moves to v2.15.0 and CI is green on all six jobs. Gates: fmt-check, lint 0 issues, vet, scan-sec, scan-vuln 0 reachable, unit + integration green, kernel coverage 78.2% |
-| 2026-11-08 | goAthena agent | `d2992cd` `0335e82` `5f8448f` `13a3a9d` `899f53b` | refactor pass on `cmd/protocolgen` — the generator asked the source's own C++ compiler what the source resolves to, and that invocation was restated in four places: the include-path list (a fact about the source's tree layout) appeared three times, and two of the copies were byte-identical. The cost was not the line count but the drift: a change to the include paths fixes one copy and leaves the others pointing at the wrong place, and the generator then silently resolves the wrong thing. `cmd/protocolgen/compiler.go` now owns the compiler invocation, the probe workspace and the header include shape; `resolveRegistrations` owns the three-input preamble that `resolveTable` and `registrationOrderFor` both ran; the dead `srcDir` parameter (threaded through 20 sites, read in 2, because `sourceDir` is always `filepath.Join(checkout, "src")`) is gone. Duplication counts: include-path list 3→1, PACKETVER defines 3→1, temp-dir creation 5→1, the `packets_struct.hpp` rule 2→1, `srcDir` 27→0. **The generator's output was never pinned**, so the pass began by pinning it: `scripts/verify-protocolgen.sh` regenerates each source pack's tables from its checkout and compares the resolved values to the committed ones — all 10 files OK, before and after every step. That gate earned its keep immediately: it caught an argument-ordering bug (the compiler's mode flags must precede the input) that the build alone did not. Gates: fmt-check, lint 0 issues, vet, scan-sec, scan-vuln 0 reachable, unit + integration green, kernel coverage 78.2%, CI green on all six jobs |
-| 2026-11-08 | goAthena agent | `777f333` `a7624ed` | release fixes the release itself demanded — (1) the NATS trace-propagation test raced: the host ends its consumer span AFTER it publishes the reply, so the reply can arrive and the test's assertion can run before the consumer span is exported; under CI's parallel package load it sometimes was not there yet. The test now waits for both spans with a deadline. Pre-existing, not a regression from the protocolgen refactor — the test file is unchanged since M14 and the failure reproduces identically on v0.1.0-beta.12; widening the window (delaying the host's span.End by 50ms) makes it fail 3/3 on both trees and pass 5/5 against the fixed test. The wait did not weaken the check: breaking the traceparent propagation still fails it on the trace-ID and parent assertions. (2) `v0.1.0-beta.13`'s release scan failed twice with NO findings in it — the trivy-action installs its scanner by downloading a release tarball from `github.com/.../releases/download/`, and that route answers 504, so the install step died and the job reported what looked like a scan failure. The scanner now runs from the `aquasec/trivy` container, which comes from a registry and is unaffected; the gate is unchanged (HIGH+CRITICAL fail, unfixed ignored). Verified locally with the same command and flags: the published image scans clean (exit 0), and `nginx:1.14` reports 27 CRITICAL + 50 HIGH with exit 1, so the gate still fails on a vulnerable image |
-| 2026-11-08 | goAthena agent | `d073c90` | Tier 3 (k3s) and Tier 1 (compose) deployment, both verified — the k3s base carries the whole tier (namespace, Secret, ConfigMap, Postgres with its volume, Valkey, NATS, the OTel collector, the client-facing and control-plane Services, the per-map-set Fleets, the FleetAutoscalers, a TCP ingress), and the prod overlay pins the image, the resources, the budgets and the address the client is handed. Every resource is validated against the real API schema by `scripts/verify-k3s.sh` (kubeconform -strict), with the Agones CRD schemas extracted from the Agones release manifest by `scripts/crdschema` — the built-in catalog carries 616 groups and none for agones.dev, so without that the Fleets, which carry the shard's contract with the transit MapDirectory, would be skipped silently. Both overlays: dev 21 and prod 24 resources, all valid; the check was confirmed to fail on a Fleet whose `replicas` is a string and to pass again once restored. Three bugs surfaced by reading the rendered manifests rather than the sources: a strategic merge on a Fleet REPLACES the whole `containers` list (kustomize cannot infer a merge key for a CRD), so every shard would have started with no arguments, no environment and no config mount — the Fleet patches are JSON patches now; a patch file with several documents applies all of them to every target listed for it; and a PDB over a single-replica service blocks node drains permanently, so the budgets live in the prod overlay where the replica counts make them meaningful. Tier 1's `task verify-tier1` proves the running container is this tree: the commit stamp in /version matches HEAD, the four endpoints answer 200, and a real login is accepted (0 refused, 0 errors). It exists because `docker compose up` reuses the last image, and the cached one served an older commit whose /metrics 404'd and refused every login while /healthz stayed green — the stack looked up and the app was not the app. |
-| 2026-11-08 | goAthena agent | `4619cda` | the deployment tiers shipped — v0.1.0-beta.15 (`v0.1.0-beta.16` carries the image-tag fix) — the k3s base carries the whole Tier 3 (namespace, Secret, ConfigMap, Postgres with its volume, Valkey, NATS, the OTel collector, the client-facing and control-plane Services, the per-map-set Fleets, the FleetAutoscalers, a TCP ingress) with dev and prod overlays, and every resource is validated against the real API schema by `scripts/verify-k3s.sh` (kubeconform -strict), with the Agones CRD schemas extracted from the Agones release manifest by `scripts/crdschema` — the built-in catalog carries 616 groups and none for agones.dev, so without that the Fleets, which carry the shard's contract with the transit MapDirectory, would be skipped silently. Tier 1's `task verify-tier1` proves the running container is this tree: the commit stamp in /version matches HEAD, the four endpoints answer 200, and a real login is accepted (0 refused, 0 errors). It exists because `docker compose up` reuses the last image, and the cached one served an older commit whose /metrics 404'd and refused every login while /healthz stayed green — the stack looked up and the app was not the app. Three bugs surfaced by reading the rendered manifests rather than the sources: a strategic merge on a Fleet REPLACES the whole `containers` list (kustomize cannot infer a merge key for a CRD), so every shard would have started with no arguments, no environment and no config mount — the Fleet patches are JSON patches now; a patch file with several documents applies all of them to every target listed for it; and a PDB over a single-replica service blocks node drains permanently, so the budgets live in the prod overlay where the replica counts make them meaningful. Two more the CI caught that a local run could not, both in the verification tooling and both meaning the check had never actually run against the Agones schema on Linux: kubeconform expands `{{.ResourceKind}}` in LOWERCASE, so the schema file has to be `fleet_v1.json` — macOS's case-insensitive filesystem found `Fleet_v1.json` anyway and the check passed, Linux did not; and the local schema location must come BEFORE the remote catalog, because a failed fetch from the catalog aborts a resource instead of falling through to the next location. And one found by pulling the published image rather than by reading the workflow: the prod overlay pinned `ghcr.io/bouroo/goathena:v0.1.0-beta.15`, but the publishing workflow sets the image's tags with `type=semver`, so the image is `0.1.0-beta.15` — the `v` belongs to the git tag, not the image. The pinned tag has never existed for ANY release, so every shard on a real cluster would have failed to pull. A schema check cannot see that an image tag resolves. |
-| 2026-11-08 | goAthena agent | this commit | M13 closes the advertised-address ticket — the shard now advertises the address Agones assigned it. `internal/infrastructure/agones/allocation.go` adds the `Alloctor` surface: it reads the allocation from the sidecar (`GetGameServer`) at boot and returns the node address and the assigned host port. `gateway.MapEndpointResolver` is the port that carries it into the char server's handshake (`NotifyZoneServerResponse`), and the composition root provides it — the allocation inside a fleet, the configured `gateway.map_host` otherwise. The address is runtime state: the pod's IP is assigned after the manifest is written, so no env var can express it, and a shard that advertised the configured host would send every client to an address that is not its own. With the shard able to advertise what it was allocated, the Fleets' port policy moves from `Static` to `Dynamic`: Agones picks an open host port, so a node can carry several shards instead of one. The Agones manifests move under `deploy/k3s/` — the tree the overlays actually apply — and the older `deploy/agones/` tree is removed rather than left to drift; the manifest test now reads the deployed files and asserts the port policy (it catches a flip back to `Static`). A third overlay, `deploy/k3s/overlays/single/`, deploys one GameServer instead of the Fleets: a hand-allocated boss zone, a staging shard, a smoke test. It is an alternative, not an addition — the overlay removes the Fleets and their autoscalers, since an autoscaler scales Fleets and a Fleet that is not deployed has nothing to scale. |
-| 2026-11-08 | goAthena agent | this commit | M13 closes the player-count ticket — the fleet now sizes on the players. The shard publishes its connected-player count to the sidecar every 10s (`internal/infrastructure/agones/counter.go`, the beta SDK's `UpdateCounter`); Agones aggregates it across the fleet; the `FleetAutoscaler`'s **Counter** policy sizes the fleet by it — the aggregate capacity covers the aggregate players, with 10% spare. The count comes from the world's live player registry (`WorldService.OnlinePlayerCount`), and it counts player characters only: a mob is not a player, because a count that included them would inflate the load the autoscaler thinks it is serving and scale the fleet up for players who are not there. The Buffer and Schedule policies stay alongside the Counter: they cover the load the counter cannot see, since a shard that is up but not yet loaded still has to exist before its first player arrives, and a cold start takes longer than a report interval. The counter's name is a contract between three places — the Fleet's `spec.template.spec.counters.players`, the name the shard publishes, and the policy's `key` — and a typo in any one of them leaves the autoscaler scaling on a counter that does not exist, so the manifest test asserts all three agree (it catches a flipped key). Two real defects Agones' own validator surfaced, both in the committed manifests: the buffer policies' `minReplicas` (1) was below their `bufferSize` (2, and 5), which Agones rejects — the floor is now the buffer size; and the counter needs the `CountsAndLists` feature gate, which the chart enables by default but which the test process has to apply itself (the gates default to empty until the controller parses them at startup). |
-| 2026-11-09 | goAthena agent | this commit | **A P0 protocol defect, found by reading the source against the encoders, and the Tier 2 tier.** The first: every packet carrying a server address wrote the IPv4 and the port in the wrong byte order. The packets parsed, the client connected, and it connected to the **wrong host** — 127.0.0.1 went on the wire as 7f 00 00 01, which the client reads as 1.0.0.127. rAthena writes those fields as `p.ip = htonl(ip); p.port = ntows(htons(port));` (char_clif.cpp:909-910, loginclif.cpp:137-138, clif.cpp:2178-2179), the structs are packed, and socket_send memcpy's them — so the wire bytes are the host memory image of those field values. Compiled from the source's own structs: HC_NOTIFY_ZONESVR ip@22 = 01 00 00 7f, port@26 = 01 14; AC_ACCEPT_LOGIN_sub ip@0 = 01 00 00 7f, port@4 = e9 17; ZC_NPCACK_SERVERMOVE ip@30 = 01 00 00 7f, port@34 = 01 14. One convention now: the Go field holds the source's field value, the encoder writes the little-endian memory image. Why it survived: the loadgen only exercises the login port and no test followed the address the handshake carried — the login was accepted, the health check was green, and the character would have been handed to a host that is not this one. A second, quieter bug: the Agones map endpoint and the zone directory were registered **after** compose built the listeners, so the char server never saw them — the Agones allocation was dead code and every fleet shard advertised its configured host instead of the address Agones assigned it. Both registrations moved before the listeners are built, and the directory's failure stays fatal. Two data races fixed on the way: SetMapEndpoints and SetZoneDirectory write fields the gnet event loop reads on every char-select and portal crossing. The second: **Tier 2** — the middle rung of the ladder, which was prose only. `deploy/tier2/compose.yml` runs two goathena nodes over one shared Postgres/Valkey/NATS, each serving a disjoint set of maps, finding each other through a static route table. `ZONE_DIRECTORY_ROUTES` could not be set from the environment at all: the env overlay had no map case, so the variable failed the boot with 'unsupported kind map' — which made the static directory unreachable from a container deployment. `task verify-tier2` proves both nodes carry this tree's commit stamp, both are healthy, a login is accepted through the shared session store, and **a character on a remote map is handed the other node's address** — the real handshake, driven by `cmd/charselect` (login → char-enter → char-select → the map address out of HC_NOTIFY_ZONESVR). Gates: fmt-check, lint 0 issues, vet, scan-sec, scan-vuln exit 0; unit + integration green under -race; coverage 78.2%; verify-tier1 exit 0; verify-tier2 exit 0; verify-k3s dev 23 / prod 26 / single 17 all valid |
+| **M0** | Scaffold: wipe, module init, config, platform, CI, compose | ✅ | `go build ./...` green; `/readyz` answers 200 in compose |
+| **M1** | Protocol kernel: frame codec, opcode tables, packet structs | ✅ | `internal/protocol`; the map table is generated from the fork's own `clif_packetdb.hpp` |
+| **M2** | Persistence + game data: legacy schema, repositories, YAML loaders, map-cache reader | ✅ | `internal/persistence`, `internal/data`, `internal/mapcache` |
+| **M3** | Login role: `:6900`, `CA_LOGIN` → `AC_ACCEPT_LOGIN`, session mint, IP ban | ✅ | `internal/auth`; `internal/auth/login_test.go` |
+| **M3b** | Char role: `:6121`, char list, create/delete, select → map address | ✅ | `internal/char`; `internal/char/char_test.go` |
+| **M4** | Map role core: `:5121`, `CZ_ENTER` → `ZC_ACCEPT_ENTER`, init burst, movement | ✅ | `internal/world`; `go test ./internal/world`; `go run ./cmd/e2e -map 127.0.0.1:5121 …` enters the character's stored map, sends the status burst and the stand entry, and walks |
+| **M5** | World: entities, AOI, 50 Hz tick, spawns, drops, pickup | ✅ | `internal/world`; `go test -race ./internal/world` (AOI edge, deterministic tick, spawn parse with file:line rejections, two real TCP clients seeing and walking each other, drop + pickup); e2e prints the mob in the area burst |
+| **M6** | Combat: pre-renewal melee, damage, death/respawn, exp | ✅ | `internal/world/combat.go` + `attack.go`, `combat_test.go` + `fight_test.go`; `go test -race ./...`; e2e fights a Poring and prints the damage, the drop and the exp: `combat: you->mob hit …`, `combat: Poring died at swing …`, `combat: drop item 909 x1`, `combat: base exp total 2`. A level-1 Novice walks in with DEX 1 and batk 1, so a swing is 2 and the 40 HP lasts about five of a Poring's 7..9 (a mob has no `batk`); the seeded level-20 row kills in one swing for 50. |
+| **M7** | Inventory + equipment: containers, itemdb effects, zeny | ✅ | `internal/world/equip.go`; `internal/protocol` gained `CZ_USE_ITEM` 0x0439, `CZ_REQ_WEAR_EQUIP_V5` 0x0998, `CZ_REQ_TAKEOFF_EQUIP` 0x00AB and their three acks, plus `ZC_STATUS` 0x00BD; `go test -race ./...`; e2e prints `unequip: Knife index 2 flag 0 (0 = ok)`, the bare-hand status `atk 2..2 … aspd 498`, `equip: Knife index 2 location 0x2 result 0 (0 = ok)`, the armed status `atk 19..19 … aspd 647`, `inventory: atk 2 -> 19 with the Knife` and `heal: use item 501 amount 9 result 1` / `heal: HP 34 -> 40 (+6)`. The start kit is `char.start_items` (`1201,1,2:2301,1,16`), seeded by the char role on creation. |
+| **M8** | NPC script subset: compiler, dialog packets, kafra, warps | ✅ | `internal/world/npc.go` (parser + compiler), `dialog.go` (state machine, warp), `kafra.go` (storage moves); `internal/protocol/npc.go`; `go test -race ./...`; e2e prints `dialog: Welcome to the Kafra Corporation.`, `kafra in: add item 501 x1 at slot 1`, `kafra out: ack item 501 x8 result 0`, `npc: warp prontera.gat 156,191` |
+| **M9** | Shard redirect + zone directory, cross-shard handoff | ✅ | `internal/world/handoff.go`: a script warp to a map this shard does not serve resolves through `internal/zone`, saves the destination cell, detaches the player and sends `ZC_NPCACK_SERVERMOVE`; the client re-enters the other shard with the same login session. `go test -race ./...` (`TestHandoffReentersOnTheTargetShard`: two real listeners, A redirects, the same session gets `ZC_ACCEPT_ENTER` on B at the redirected cell, the player is absent from A); `docker compose -f compose.yml -f compose.shards.yml up -d --build` + `go run ./cmd/e2e … -map2 127.0.0.1:5122` prints `npc: shard move prontera.gat 156,191`, `shard redirect: prontera.gat 156,191 at 127.0.0.1:5122`, `redirect: connected to 127.0.0.1:5122`, `redirect: second CZ_ENTER accepted, E2EHero at 156,191` |
+| **M10** | Hardening + cloud: per-connection net limits, OTel frame spans and role db child spans, load generator, k8s manifests, CI coverage gate | ✅ | `internal/net` (`takeToken` token bucket, `MaxPendingBytes` pending cap, frame-only idle stamp; `limits_test.go`), `internal/net/telemetry.go` with the four Prometheus instruments, `cmd/loadgen` + `internal/loadgen`, `deploy/k8s/`, `hack/coverage-gate.sh 60` wired into the CI integration job. Evidence: loadgen 50/50 sessions on the compose stack, `RESULT: PASS` at `-budget-p95 500ms` and `RESULT: FAIL` (exit 1) at 1ms; coverage gate green — `internal/protocol` 74.5%, `internal/data` 81.2%, `internal/persistence` 77.9%. Detail: "M10 facts for the next session" below; the two new loops in §3; §6 open items; §8 ledger. |
+| **M11** | PostgreSQL lane (optional, post-v1) | 📋 | out of v1 scope |
+
+M9's two-shard compose shape is an overlay, `compose.yml` + `compose.shards.yml`,
+so the single-node stack keeps its one-process, everything-local path; with no
+`-map2` the e2e's same-shard warp still answers `ZC_NPCACK_MAPMOVE`.
+
+---
+
+## 2. The tree
+
+```
+cmd/goathena        serve + migrate; the composition root
+cmd/healthcheck     container/orchestrator probe
+cmd/e2e             manual login→char→map drive against a running server
+internal/protocol   opcode tables, frame codec, packet bodies  (pure, no I/O)
+internal/net        gnet v2 event loops, per-role framing, session write queue
+internal/auth       login role
+internal/char       char role
+internal/world      map role: enter, status burst, shard (entities, AOI, tick, spawns, drops,
+                    NPC scripts, dialogs, kafra, warps)
+internal/session    login↔char handoff (memory or Valkey)
+internal/zone       map name → map-server endpoint
+internal/persistence  legacy schema, migrator, repositories
+internal/data       rAthena YAML databases
+internal/mapcache   db/pre-re/map_cache.dat reader
+internal/platform   logging, health registry, OpenTelemetry
+internal/arch       the dependency rules, as a test
+internal/config     config file + GOATHENA_* env overrides
+scripts             the shard's own NPC scripts (M8's demo guide and kafra)
+```
+
+**Dependency rules** (`internal/arch/arch_test.go`, plus `depguard` in
+`.golangci.yml`):
+
+- The protocol kernel imports neither the database nor the game data.
+- Game data is read-only: it never imports a listener or the database.
+- A role never imports another role. Cross-role traffic goes through
+  `internal/session` and `internal/zone`.
+
+---
+
+## 3. The verification loop
+
+Every change is checked by all five. A milestone is done when all five pass
+and the milestone's own end-to-end path runs.
+
+```sh
+gofumpt -l .                                    # formatting
+go build ./... && go vet ./...                  # build + vet
+go test -race ./...                             # unit
+golangci-lint run ./...                         # lint
+docker compose up -d                            # the stack
+```
+
+The stack is `migrate` → the roles, plus MariaDB and Valkey. `migrate` is the
+only writer of schema.
+
+End-to-end proof of the login→char spine:
+
+```sh
+docker compose exec -T mariadb mariadb -ugoathena -pgoathena ragnarok \
+  -e "INSERT INTO login (userid, user_pass, sex, email, character_slots)
+      VALUES ('e2e','secret','M','e2e@example.com',15);"
+
+go run ./cmd/e2e -addr 127.0.0.1:6900 -char 127.0.0.1:6121 -map 127.0.0.1:5121 \
+  -user e2e -pass secret
+```
+
+Expected output: a salt, `accepted: account … login ids …/… sex 1`, the slot
+layout, the character list (the tool creates `E2EHero` on an empty account),
+`map handoff: prontera.gat …`, `map enter: E2EHero at 156,191 dir 0`, the status
+burst count, the stand entry, `area: 1 units in view` (the town spawn), and a
+`walk:` line. Pass `-map ""` to stop after the character list.
+
+The compose stack mounts `third_party/rathenaThailand` at
+`/app/third_party/rathenaThailand` and sets `GOATHENA_MAP_DATA_DIR` and
+`GOATHENA_MAP_CACHE` to the paths under it that `config.yaml` also names,
+because the data tree is not in the image. The same mount carries
+`npc/pre-re/mobs/fields/prontera.txt`, which is where the field spawns come
+from. A deployment without the mount still boots: walks are unvalidated and
+mobs use the packet defaults.
+
+The boot log names the mob count per served map,
+`map spawns loaded … mobs {"prontera": 1, "prt_fild08": 140}`, and warns
+`no spawn line covers this served map: it stays empty` for any served map the
+files do not mention. That is the check for the trap in §4: the fork's spawn
+scripts are named after a region, so `fields/prontera.txt` covers
+`prt_fild00`..`prt_fild09` and *not* the town map; the town's own line comes
+from `npc/pre-re/mobs/citycleaners.txt`.
+
+To see a field's own spawns rather than the town's single Wild Rose:
+
+```sh
+docker run --rm --network goathena_default mariadb:11.4 mariadb -h mariadb \
+  -ugoathena -pgoathena ragnarok -N -e "UPDATE \`char\` SET \
+  last_map='prt_fild08', last_x=200, last_y=200 WHERE char_id=150000;"
+go run ./cmd/e2e -map 127.0.0.1:5121 …
+```
+
+`prt_fild08` is 400x400 with 140 mobs, so a single 29x29 view usually holds
+nothing; `area: 0 units in view` is the normal answer there, and the e2e
+prints the count for that reason. The e2e then sweeps a time-bounded spiral of
+sample cells until a Poring is in view, walks beside it, and fights. A level-1
+Novice in the start kit swings for 19 against the Poring's 50 HP (three hits)
+while the Poring answers for 6..9, and that answer is the damage the potion leg
+then heals.
+
+M7's expected tail on the compose stack (`compose.yml` starts the character on
+`prt_fild08` at 200,200 with the start kit plus a Red Potion stack; a rerun
+enters at whatever position the previous run saved, so the M8 NPC leg walks to
+200,200 first when no demo NPC is in view):
+
+```
+status: atk 19..19 def 2 hit 2 flee 2 cri 1 aspd 647
+area: mob Poring (#...) at ...,...
+combat: you->mob hit 19 (sum 19)
+combat: mob->you hit 6 (sum 19)
+combat: your HP 34
+combat: Poring died at swing 4 (57 damage dealt)
+combat: drop item 909 x1
+unequip: Knife index 2 flag 0 (0 = ok, clif.cpp:4343 inverts it)
+status: atk 2..2 def 2 hit 2 flee 2 cri 1 aspd 498
+equip: Knife index 2 location 0x2 result 0 (0 = ok)
+status: atk 19..19 def 2 hit 2 flee 2 cri 1 aspd 647
+inventory: atk 2 -> 19 with the Knife
+heal: use item 501 amount 9 result 1
+heal: HP 34 -> 40 (+6)
+dialog: Welcome to the Kafra Corporation.
+dialog: [next]
+dialog: How can I help you?
+dialog: [menu] Use storage:Cancel
+kafra: window "Storage"
+kafra: 0 rows
+kafra: slots 0/600
+kafra in: add item 501 x1 at slot 1
+kafra in: inventory slot 4 lost 1 (reason 4)
+kafra in: slots 1/600
+kafra out: weight 1060
+kafra out: ack item 501 x9 result 0
+kafra out: weight 1130
+kafra out: storage slot 1 lost 1
+kafra out: slots 0/600
+kafra: window closed (one potion left in the `storage` table)
+dialog: Welcome to the Poring field.
+dialog: [next]
+dialog: Where would you like to go?
+dialog: [menu] Prontera:Stay here
+dialog: Off to Prontera.
+npc: warp prontera.gat 156,191
+dialog: [close]
+```
+
+The two `kafra in` weight lines are the same SP_WEIGHT sending as a value; the
+`out` leg's two come from `pc_additem` and `storage_delitem`, in that order.
+The kafra leg runs before the guide's warp because the warp leaves the map.
+The `kafra: slots 0/600` at the end is after the move out; the run then puts
+one potion back in, so the `storage` table holds a row the operator can read:
+
+```sh
+docker compose exec -T mariadb mariadb -ugoathena -pgoathena ragnarok \
+  -e "SELECT account_id, nameid, amount FROM storage;"
+```
+
+Every run needs a fresh account (the e2e creates `E2EHero` only on an empty
+account) and a restarted shard (mob HP lives in the shard, not the database).
+Reset recipe — delete the old account's `inventory` rows, its `char` row,
+then the `login` row, re-insert it, then `docker compose restart goathena`:
+
+```sh
+docker compose exec -T mariadb mariadb -ugoathena -pgoathena ragnarok -e \
+  "DELETE FROM inventory WHERE char_id IN (SELECT char_id FROM \`char\` WHERE account_id = (SELECT account_id FROM login WHERE userid = 'e2e'));\
+  DELETE FROM \`char\` WHERE account_id = (SELECT account_id FROM login WHERE userid = 'e2e');\
+  DELETE FROM login WHERE userid = 'e2e';\
+  INSERT INTO login (userid, user_pass, sex, email, character_slots)\
+  VALUES ('e2e','secret','M','e2e@example.com',15);"
+docker compose restart goathena
+```
+
+Hit live: re-inserting only the `login` row is not enough, because the
+previous account's `char` row for `E2EHero` outlives its `login` row and the
+name stays taken. The char role then refuses creation with code 0
+(`refuseMakeNameTaken`, `internal/char/char.go:459`) and the e2e dies
+`char server refused the creation with code 0` (`cmd/e2e/main.go`). The reset
+must delete the stale `char` row and its `inventory` rows too, as above.
+
+To watch the kill land on the first swing, give the test character a mid-game row:
+
+```sh
+docker compose exec -T mariadb mariadb -ugoathena -pgoathena ragnarok -e \
+  "UPDATE \`char\` SET base_level=20, str=20, agi=20, vit=20, dex=20, luk=10, \
+  max_hp=300, hp=300, last_map='prt_fild08', last_x=200, last_y=200 \
+  WHERE account_id=2000000;"
+```
+
+M10 adds two loops on top of the five:
+
+```sh
+./hack/coverage-gate.sh 60                     # coverage gate, live DSN needed
+go run ./cmd/loadgen -users 50 -duration 30s -budget-p95 500ms
+```
+
+The coverage gate runs `go test -cover` per gated package (`internal/protocol`,
+`internal/data`, `internal/persistence`) and fails below the threshold; CI runs
+it in the integration job against live MariaDB and Valkey. Measured against
+the compose stack: `internal/protocol` 74.5%, `internal/data` 81.2%,
+`internal/persistence` 77.9% — the gate is green.
+
+The load generator drives N concurrent sessions through login→char→map enter
+(the e2e's wire sequence, per the package doc), holds each map connection for
+`-duration` sending the keepalive at `-rate`, and prints the concurrently held
+count plus p50/p95/p99/min/max per stage. `-budget-p95` judges the **login,
+char and map** stage p95s only — the frame latency budget — not the session
+total: the `total` row samples the whole session, which includes the
+`-duration` hold, so it is reported but never judged (any run with
+`-duration` over `-budget-p95` would fail by construction otherwise). The run
+exits 1 when any session failed or a protocol stage p95 exceeded `-budget-p95`,
+and 2 on a bad flag or a failed JSON write; `-json` switches the summary to
+machine-readable output.
+
+Service-backed tests need live dependencies:
+
+```sh
+GOATHENA_TEST_DSN='…' GOATHENA_TEST_VALKEY='127.0.0.1:6379' go test ./...
+```
+
+---
+
+### M10 facts for the next session
+
+- **Net limits and defaults** (`internal/config` `net:` section, `config.yaml`):
+  `idle_timeout: 1m`, `frame_rate: 200`, `frame_burst: 400` (bucket capacity;
+  `<= 0` means twice `frame_rate`), `max_pending_bytes: 65536` (validated at
+  least 32768 — `protocol.MaxFrameSize` is the frame's TOTAL wire length,
+  opcode and length prefix included: `Decoder.FrameLength` returns the total
+  and `ReadFrame` slices `buf[bodyStart:n]`, so the biggest legal frame is
+  32768 bytes and one incomplete maximum-size frame needs at most 32768
+  pending bytes; `internal/config`'s `minPendingFrameBytes` is 32768 and its
+  comment says so — the earlier 32772 double-counted the prefix),
+  `write_queue: 64` (`<= 0` keeps the package default). Env overrides:
+  `GOATHENA_NET_IDLE_TIMEOUT`, `GOATHENA_NET_FRAME_RATE`,
+  `GOATHENA_NET_FRAME_BURST`, `GOATHENA_NET_MAX_PENDING_BYTES`,
+  `GOATHENA_NET_WRITE_QUEUE`. The bucket refills whole seconds only
+  (`takeToken`), and the idle stamp moves only on a decoded frame
+  (`internal/net/events.go`), so both dribble attacks die.
+- **Span and metric names.** One `goathena.frame` span per client frame
+  (attributes `server`, `opcode` as `0x%04X`, `peer.address`; the handler
+  receives the span's context, so child spans link to it). Role child spans:
+  `db.auth.account`, `db.auth.session` (login), `db.char.list`, `db.char.load`,
+  `db.char.create` (char), `db.world.char_load`, `db.world.char_save`,
+  `db.world.item_write` (map). Four Prometheus instruments on the existing
+  `/metrics`: `goathena.frames` (counter), `goathena.frame.errors` (counter),
+  `goathena.frame.duration` (histogram, ms), `goathena.connections` (counter,
+  up on open, down on close). Tracers resolve lazily from the global provider
+  (`telemetry.Tracer`), so a test binary without Setup gets no-op defaults.
+  One ordering caveat (§6): the frame span ends when the handler returns
+  (`serveFrame`, `internal/net/server.go`), and the map role's `db.world.item_write`
+  child span opens on the shard goroutine afterwards — the insert runs through
+  `Shard.Post`, not inline — so that child reads as finishing after its parent
+  and the frame's duration excludes the database write.
+- **Env override formats.** `GOATHENA_AUTH_CHAR_SERVERS` replaces the file's
+  `auth.char_servers` with a comma-separated list of `ip:port` or
+  `name:ip:port` (a `CharServers` `UnmarshalText`; a malformed entry fails the
+  boot naming the variable) — the env walk never descends into slice elements,
+  so this is the only override that slice has. `GOATHENA_ZONE_DEFAULT_IP` and
+  `GOATHENA_ZONE_DEFAULT_PORT` override `zone.default`, which is what the map
+  StatefulSet sets from the downward API (`status.podIP`) so each shard
+  advertises its own address in `ZC_NPCACK_SERVERMOVE`.
+- **Loadgen flags and exit codes** (`cmd/loadgen`): `-login`, `-char`, `-map`
+  (addresses, defaults `127.0.0.1:6900/6121/5121`), `-users` (50), `-duration`
+  (30s, the hold time), `-account-prefix` (loadgen; session i logs in as
+  `<prefix>i` — each session needs its own account because the session store is
+  keyed by account), `-password` (secret), `-budget-p95` (0 disables), `-rate`
+  (keepalive frames per second, `CZ_TICK_SEND`), `-stop-after` (`login`,
+  `char` or `map`), `-json`. Exit 0 clean, 1 on any failed session or a stage
+  p95 over budget, 2 on a bad flag (`-rate` above 1e9 or an unknown
+  `-stop-after`) or a failed JSON write. The budget judges the protocol
+  stages only — the login, char and map stage p95s: `total` samples the whole
+  session wall time including the `-duration` hold, so it is reported in the
+  table but never judged.
+
+- **Loadgen seed recipe.** The tool logs in as `loadgen0`..`loadgen(N-1)` for `-users N` (session i is `<account-prefix><i>`, i from 0), so the seed
+  must cover exactly 0..N-1 — the earlier recipe seeded 1..N and left
+  `loadgen0` missing, failing one session with `login refused (code 0)`.
+  For 50 users:
+
+  ```sh
+  docker compose exec -T mariadb mariadb -ugoathena -pgoathena ragnarok -e \
+    "WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 49) \
+     INSERT INTO login (userid, user_pass, sex, email, character_slots) \
+     SELECT CONCAT('loadgen', n), 'secret', 'M', CONCAT('loadgen', n, '@example.com'), 15 FROM seq;"
+  ```
+
+- **k8s manifest set** (`deploy/k8s/`, listed by `kustomization.yaml`,
+  namespace `goathena`): `namespace`, `secret` (placeholder `CHANGE_ME`
+  values), `configmap`, `migration-job` (one-shot, `backoffLimit: 0`; the
+  primary mechanism is the per-pod `goathena migrate` init container),
+  `service-login`, `service-char` (pinned `clusterIP: 10.96.0.61`),
+  `service-map` (headless), `deployment-login`, `deployment-char`,
+  `statefulset-map` (`replicas: 1` — the map set is per-StatefulSet, not
+  per-pod), `pvc-gamedata` (optional; game-data paths stay empty until the PVC
+  is populated). The k8s README records the known limitations: no ingress for
+  the game ports, no PDB/NetworkPolicy/metrics Service, shards scale by adding
+  one StatefulSet per disjoint map set.
+
+---
+
+### M8: NPC dialog, kafra storage, warps
+
+- **The kafra inbound opcodes the M8 brief lists do not exist at this
+  PACKETVER.** `clif_packetdb.hpp` registers `clif_parse_MoveToKafra` and
+  `clif_parse_MoveFromKafra` many times and a later block overwrites the early
+  ones: 0x00F3 is `clif_parse_GlobalMessage`, 0x00F5 is `clif_parse_TakeItem`
+  and 0x00F7 is `clif_parse_MoveFromKafra` here. The live registrations are
+  **CZ_MOVE_ITEM_FROM_BODY_TO_STORE 0x08AC** (:1626, 8 bytes),
+  **CZ_MOVE_ITEM_FROM_STORE_TO_BODY 0x0874** (:1618, 8 bytes) and
+  **CZ_CLOSE_STORE 0x0193** (:503, 2 bytes). The fork has no
+  `DEFINE_PACKET_HEADER(CZ_MOVE_ITEM_FROM_*_STORE)`; only the clif.cpp doc
+  comments still name the old values. `internal/protocol/protocol_test.go`'s
+  `TestM8OpcodesAgainstTheFork` pins all three against `mapInboundLengths`.
+- **The dialog opcodes are the classic ones**, not the `>= 20220504` variants:
+  20250604 is a *main* number and `PACKETVER_MAIN_NUM` is 20250604, so
+  `PACKET_ZC_SAY_DIALOG2`/`WAIT_DIALOG2` are the `#else` branch that keeps
+  0x00B4/0x00B5. `clif_scriptmes` sends `sizeof(struct) + strlen + 1` =
+  8 + len + 1, so the text starts at wire offset 8 and the declared length
+  covers the NUL.
+- **`select` stores a 1-based index.** `clif_parse_NpcSelectMenu` rejects
+  `select == 0` and `select > sd->npc_menu`, and `buildin_select` accumulates
+  `menu_countoptions` from 1 and stores that number in `@menu`
+  (src/map/script.cpp:5270-5290). 0xFF is the cancel button. v1 stores the
+  client's byte unchanged, so `@menu == 1` is the first entry.
+- **`menu_countoptions` counts empty entries** (script.cpp:5061): `"a::b"` is
+  three entries, not two. `menuEntries` keeps that accounting, because the
+  range check would otherwise refuse a legal pick.
+- **An NPC is `objecttype` 6** for a `script` NPC: `clif_bl_type`'s BL_NPC arm
+  returns NPC_EVT_TYPE unless the sprite is a player job or a mob_db id
+  (src/map/clif.cpp:368-379). A mob sprite would make it 0xC, a player sprite
+  0x0.
+- **The storage window needs its framing packets even when empty.** Since
+  PACKETVER_MAIN_NUM >= 20181002 `clif_storagelist` wraps the rows in
+  `ZC_INVENTORY_START` (0x0B08) / `ZC_INVENTORY_END` (0x0B0B) and follows with
+  `ZC_NOTIFY_STOREITEM_COUNTINFO` (0x00F2) — `clif_updatestorageamount`
+  (src/map/clif.cpp:4888). The start packet's `invType` is `INVTYPE_STORAGE`
+  (2), and its name field is what the window's title shows.
+- **M7's missing inventory list does not break the kafra.** The window is two
+  panes; the burst above fills the storage half, and the inventory half stays
+  empty because M7 never sent `ZC_ITEMLIST_NORMAL`/`ZC_ITEMLIST_EQUIP`. That is
+  a cosmetic gap in a client this tree does not draw, not a protocol failure,
+  so M8 sends the storage half and records the inventory half as still owed
+  (§6).
+- **Storage rows are account-scoped and the fork takes `MAX_STORAGE` 600
+  without VIP** (`MIN_STORAGE = MAX_STORAGE` when `VIP_ENABLE` is off,
+  src/config/core.hpp:68). `persistence.Items.Storage`/`InsertStorage` already
+  keyed on `account_id`.
+- **A storage move is two rows and four packets.** `storage_storageadd` writes
+  the kafra row, then `pc_delitem(…, LOG_TYPE_STORAGE)` shrinks the inventory
+  row and sends `ZC_DELETE_ITEM_FROM_BODY` (0x07FA) with `deleteType` 4
+  (src/map/clif.cpp:2907). `storage_additem` sends `ZC_ADD_ITEM_TO_STORE`
+  (0x0B44 at this PACKETVER, 58 bytes) and the count line only when a new slot
+  was used. The reverse is `ZC_ITEM_PICKUP_ACK` (0x0B41) from `pc_additem`,
+  then `ZC_DELETE_ITEM_FROM_STORE` (0x00F6), then the count.
+- **The script subset is seven statements and refuses the rest.** `mes`,
+  `next`, `select("a:b")`, `input @n`, `close`, `warp "map",x,y` and `storage`.
+  `storage` is this tree's own name for the fork's `openstorage`; the fork's
+  real kafra file is `F_Kafra` with five arguments and menus, which is far past
+  the subset and is not parsed. Every other statement fails the load with
+  `file:line` and the statement text, the same contract `parseSpawns` has.
+- **`mes` text is sent as its literal bytes.** The fork rewrites `\n` and the
+  colour codes through `script_getstr`'s escape handling; v1 sends the
+  compiler's bytes unchanged, so a `\n` in a v1 script reaches the client as a
+  literal backslash-n. No demo script uses one.
+- **A warp to a map this shard does not serve is a cross-shard handoff.** Same
+  shard: `ZC_NPCACK_MAPMOVE` then the stand entry and the area (pc_setpos →
+  `clif_changemap`, then `clif_spawn`). Another shard: the zone directory resolves
+  the map, the player's row is saved with the destination cell, the player is
+  detached from this shard (its area gets `ZC_NOTIFY_VANISH`) and the client
+  gets `ZC_NPCACK_SERVERMOVE` (0x0AC7, 156 bytes). An unresolvable map is still a
+  refusal, with a log line saying which check failed. The script ends with the
+  warp: the client is dialling another process, so nothing else in that block is
+  sent to it.
+- **`warp` *lines* in `npc/pre-re/warps/` are not parsed.** Those are script
+  objects whose second field is a pair of coordinates, a different line shape
+  from the `script` NPCs the M8 loader reads; v1's warps are script-issued only.
+
+## 4. Facts established against the fork
+
+Read out of `third_party/rathenaThailand`, not assumed. Re-verify before
+relying on them elsewhere. File references are the fork's.
+
+### Protocol
+
+- **No packet obfuscation.** `src/map/clif_obfuscation.hpp` ends the key table
+  with `#elif PACKETVER > 20180307 … do not obfuscate packets anymore`, so the
+  keys are `0x00000000` ×3. `PACKET_OBFUSCATION` is still `#define`d, with
+  zero keys. The codec is an identity transform.
+- **`PACKETVER 20250604`** at `src/config/packets.hpp:16`. At that value
+  `PACKETVER_RE` is *not* defined (`src/config/packets.hpp:21` — the RE band
+  ends at `20211118`), so `PACKETVER_MAIN_NUM` applies and the main-server
+  branches of every `#if` in `src/common/packets.hpp` are the live ones.
+- **Client packets are fixed-size** and carry no length field. Some server
+  packets are self-describing (`packetLength`) and some are not.
+
+### Login opcodes (`src/common/packets.hpp`, registered in
+`src/login/loginclif.cpp:484`)
+
+| Opcode | Value | Struct | Handler |
+|---|---|---|---|
+| `CA_LOGIN` | `0x0064` | `PACKET_CA_LOGIN` | raw password |
+| `CA_LOGIN2` | `0x01DD` | `PACKET_CA_LOGIN2` | MD5 digest |
+| `CA_LOGIN3` | `0x01FA` | `PACKET_CA_LOGIN3` | MD5 digest |
+| `CA_LOGIN4` | `0x027C` | `PACKET_CA_LOGIN4` | MD5 digest |
+| `CA_LOGIN_PCBANG` | `0x0277` | `PACKET_CA_LOGIN_PCBANG` | raw password |
+| `CA_LOGIN_CHANNEL` | `0x02B0` | `PACKET_CA_LOGIN_CHANNEL` | raw password |
+| `CA_SSO_LOGIN_REQ` | `0x0825` | `PACKET_CA_SSO_LOGIN_REQ` | SSO token |
+| `CA_REQ_HASH` | `0x01DB` | `PACKET_CA_REQ_HASH` | asks for the salt |
+| `CA_CONNECT_INFO_CHANGED` | `0x0200` | | keepalive |
+| `CA_EXE_HASHCHECK` | `0x0204` | | client hash |
+| `CT_AUTH` | `0x0ACF` | `PACKET_CT_AUTH` | OTP login |
+
+`CA_LOGIN_PCBANG` and `CA_LOGIN_CHANNEL` carry the same clear-text password
+shape as `CA_LOGIN`, with extra `ip[16]`/`mac[13]` (and `is_gravity` for the
+channel variant) fields.
+
+### Login behaviour
+
+- **`PASSWORDENC` is 3**: a digest login is accepted as either
+  `md5(salt+pass)` or `md5(pass+salt)`. `src/login/loginclif.cpp:320` sets
+  `sd.passwdenc = PASSWORDENC` and stores the client's digest as hex.
+- **`use_MD5_passwords`** (`login_athena.conf`): the table stores
+  `md5(pass)`. In that mode a *digest* login is refused outright with code 3
+  (`src/login/loginclif.cpp:315`).
+- **The session salt is 20 bytes** — `sizeof(login_session_data::md5key)`
+  (`src/login/loginclif.cpp:380`).
+- **The IP ban is checked once, on connect**, before anything else
+  (`src/login/loginclif.cpp:512`); a banned address gets refusal code 3.
+- **Refusal codes** (`AC_REFUSE_LOGIN`, `0x083E`): 0 unregistered, 1 wrong
+  password, 2 expired, 3 rejected from server, 6 banned (with a 20-byte
+  unblock-time string).
+- **`web_auth_token`** is minted by the login server
+  (`src/login/account.cpp:651`, `SHA2(UUID()+RAND())`) and travels in
+  `AC_ACCEPT_LOGIN`. The char server does **not** check it — it authenticates
+  on the login ids alone (`src/char/char_clif.cpp:861`).
+
+### Char opcodes (`src/common/packets.hpp`)
+
+| Opcode | Value | Note |
+|---|---|---|
+| `CH_SELECT_CHAR` | `0x0066` | 3 bytes: slot |
+| `CH_MAKE_CHAR` | `0x0A39` | 34-byte body: name, slot, hair colour, hair style, job, sex |
+| `CH_DELETE_CHAR` | `0x01FB` | **not `0x0068`** — `0x0068` is the pre-`20040419` form. The body is `CID` + `key[50]` (50 bytes, so 54 body bytes) |
+| `CH_CHARLIST_REQ` | `0x09A1` | 2 bytes |
+| `CH_DELETE_CHAR3_RESERVED` | `0x0827` | delete-trio step 1 |
+| `CH_DELETE_CHAR3` | `0x0829` | delete-trio step 2 |
+| `CH_DELETE_CHAR3_CANCEL` | `0x082B` | delete-trio step 3 |
+| `CH_REQ_IS_VALID_CHARNAME` | `0x028D` | rename |
+| `CH_REQ_CHANGE_CHARNAME` | `0x08FC` | rename |
+| `HC_ACCEPT_ENTER` | `0x006B` | the character list |
+| `HC_REFUSE_ENTER` | `0x006C` | |
+| `HC_ACCEPT_ENTER2` | `0x082D` | the slot layout, sent *before* `0x006B` |
+| `HC_ACCEPT_MAKECHAR` | `0x0B6F` | |
+| `HC_REFUSE_MAKECHAR` | `0x006E` | |
+| `HC_ACCEPT_DELETECHAR` | `0x006F` | 2 bytes |
+| `HC_REFUSE_DELETECHAR` | `0x0070` | |
+| `HC_NOTIFY_ZONESVR` | `0x0AC5` | the map handoff |
+| `HC_CHARLIST_NOTIFY` | `0x09A0` | page count |
+| `HC_BLOCK_CHARACTER` | `0x020D` | blocked characters |
+| `HC_ACK_CHARINFO_PER_PAGE` | `0x099D` | the paged char list |
+
+### Char behaviour
+
+- **The char list is sent in this order** (`src/char/char_clif.cpp:477`):
+  `HC_ACCEPT_ENTER2` (`0x082D`), then `HC_ACCEPT_ENTER` (`0x006B`), then
+  `HC_CHARLIST_NOTIFY` (`0x09A0`), then `HC_BLOCK_CHARACTER` (`0x020D`).
+- **`HC_ACCEPT_ENTER2` fields**: `normal` = `MIN_CHARS`, `premium` =
+  `chars_vip`, `billing` = `chars_billing`, `producible` = the account's
+  `character_slots`, `total` = `MAX_CHARS`, plus a 20-byte `extension`.
+- **`HC_ACCEPT_ENTER` fields**: `total` = `MAX_CHARS`, `premium_start` =
+  `MIN_CHARS`, `premium_end` = `MIN_CHARS + chars_vip`, plus a 20-byte
+  `extension`, then the `CHARACTER_INFO` array.
+- **`HC_CHARLIST_NOTIFY.total`** = `max(char_slots / 3, 1)`.
+- **`MIN_CHARS` is 15 and `MAX_CHARS` is 15** at this PACKETVER
+  (`src/common/mmo.hpp:67`).
+- **`character_slots`** comes from the account row; 0 means `MIN_CHARS`, and
+  anything above `MAX_CHARS` is capped (`src/char/char_logif.cpp:344`).
+- **`HC_NOTIFY_ZONESVR`**: `CID`, `mapname` (the map name **with a `.gat`
+  extension**, `src/common/mapindex.cpp:45`), the IPv4 address, the port
+  (**little-endian on the wire** — `src/char/char_clif.cpp:910`), and a
+  128-byte `domain` (present from `PACKETVER >= 20170315`).
+- **The char server authenticates on the login ids alone** — it looks up the
+  auth node by account id and compares `login_id1`/`login_id2`. If the node
+  is missing it asks the login server over the inter-server socket
+  (`src/char/char_clif.cpp:861`).
+- **Deletion key.** `char_del_option` is `CHAR_DEL_BIRTHDATE` (2) when
+  `PACKETVER >= 20100803`, else `CHAR_DEL_EMAIL` (1)
+  (`src/char/char.cpp:2748`). The fork's `char_athena.conf` sets
+  `char_del_option: 2`, so the **birthdate** is the key.
+  - The birthdate key is the stored `YYYY-MM-DD` **with the century cut off
+    but the dashes kept** — `YY-MM-DD`, 8 characters. rAthena compares
+    against `sd->birthdate + 2` (`src/char/char_clif.cpp:685`), and the
+    `CH_DELETE_CHAR3` handler reconstructs the same `YY-MM-DD` from the
+    client's 6 raw digits (`src/char/char_clif.cpp:706`).
+  - The e-mail form compares case-insensitively, and an account whose e-mail
+    is the default `a@a.com` is accepted with an empty key.
+- **`login.birthdate` is a `DATE` column** (`sql-files/main.sql:783`), so it
+  reads back as `YYYY-MM-DD`. The char server learns it over the inter-server
+  socket, not from SQL (`src/char/char_logif.cpp:349`).
+- **Character names**: `char_name_min_length: 4`, `char_name_option: 2`
+  (`char_athena.conf`).
+- **Start items.** A new character receives its job's start items
+  (`src/char/char.cpp:1518` inserts them into `inventory`); the default for
+  the first job is item `1201`, the Knife (`src/char/char.cpp:2795`).
+
+### Map behaviour (M4)
+
+- **`ZC_ACCEPT_ENTER` packs `posDir` with `WBUFPOS`** (`src/map/clif.cpp:175`),
+  not with raw x/y bytes: `x>>2`, `(x<<6)|((y>>4)&0x3f)`, `(y<<4)|dir`. The
+  pre-M4 encoder wrote raw bytes, which a real client reads as a different
+  cell; `internal/protocol.PackPosDir` is now the only writer and
+  `TestPackingMatchesClifMacros` pins the bit patterns the C macros produce.
+- **`ZC_NOTIFY_PLAYERMOVE` uses `WBUFPOS2`** (`src/map/clif.cpp:182`): source
+  cell, destination cell, then two step nibbles. `clif_walkok` always passes
+  8/8.
+- **The stand entry is `ZC_NOTIFY_STANDENTRY11` (0x09FF)**, `packet_idle_unit`
+  at this PACKETVER: `sizeof` 108, `AID@5 GID@9 speed@13 … state@68 clevel@69
+  font@71 maxHP@73 HP@77 isBoss@81 body@82 name@84`. `objecttype` is 0
+  (`PC_TYPE`). `maxHP` and `HP` are `-1`: `clif_set_unit_idle` fills real
+  vitals only for a mob with the HP-bar config on, and `isBoss` is 0
+  (`BOSSTYPE_NONE`).
+- **Sit/stand is `ZC_NOTIFY_ACT` (0x08C8, 34 bytes) with `type` 2 and 3**
+  (`clif_sitting`/`clif_standing`). `div` stays 0; the field layout is
+  `srcID@2 targetID@6 serverTick@10 srcSpeed@14 dmgSpeed@18 damage@22
+  isSPDamage@26 div@27 type@29 damage2@30`. The fork echoes the state even
+  when the client is already in it.
+- **Zeny rides `ZC_LONGPAR_CHANGE` (0x00B1)**, not `ZC_PAR_CHANGE`:
+  `clif_updatestatus` routes `SP_ZENY` there. `ZC_PAR_CHANGE` (0x00B0) is 8
+  bytes: opcode, `varID` u16, `count` i32.
+- **Experience rides `ZC_LONGLONGPAR_CHANGE` (0x0ACB)**, 12 bytes: opcode,
+  `varID` u16, `amount` i64. It is the *only* status packet wide enough for
+  exp (`clif.cpp:3744`); `ZC_LONGPAR_CHANGE` truncates it. The struct has no
+  length field at `PACKETVER_MAIN_NUM >= 20170906`, so the opcode is a fixed
+  12 bytes in `lengths_out.go`. `SP_BASEEXP`/`SP_JOBEXP` carry the stored
+  totals. **M7 corrected this**: `SP_NEXTBASEEXP`/`SP_NEXTJOBEXP` now ride
+  `ZC_LONGLONGPAR_CHANGE` too, from `job_exp.yml` via `data.ExpTable`
+  (`BaseToNextLevel`/`JobToNextLevel`, `pc.cpp`'s `pc_nextbaseexp`). The tables
+  are keyed by level and every claiming row is read, because Novice's JobExp
+  lives in a later row than its BaseExp (`db/pre-re/job_exp.yml:564` vs `:88`).
+- **The six attributes and the weight pair ride `ZC_COUPLESTATUS` (0x0141)**,
+  14 bytes: opcode, `statusType` u32, `defaultStatus` i32, `plusStatus` i32
+  (`PACKET_ZC_COUPLESTATUS`, `src/map/packets_struct.hpp:390`). Without it the
+  client's status window draws an empty STR..LUK panel, because it only ever
+  sees the `ZC_PAR_CHANGE` bare values. The map role sends one per attribute
+  (`SP_STR` 13 .. `SP_LUK` 18) with the stored value as `defaultStatus` and 0
+  as `plusStatus`, then `SP_WEIGHT` (24) and `SP_MAXWEIGHT` (25).
+  `SP_WEIGHT` is the inventory sum (`status.cpp:3665`); `SP_MAXWEIGHT` is the
+  job's `MaxWeight` base plus `STR × 300` (`src/map/status.cpp:3663`), with
+  `job_stats.yml`'s 20000 default when a row omits it (`pc.cpp:13962`).
+  **M7 corrected this**: the base used to be 0.
+- **`ZC_STATUS` (0x00BD) is sent as of M7**, before the couple-status burst,
+  and the burst stays: `clif_initialstatus` sends one and then the per-stat
+  updates, so both are on the wire. `clif_initialstatus`
+  (`src/map/clif.cpp:4125`) sends it first, with the six stats, the standard
+  cost of one point each, atk/matk/def/mdef, HIT/FLEE/CRIT and ASPD. Every one
+  of those beyond the stored stats is a derived formula (`pc_need_status_point`,
+  `pc_leftside_atk`, …) that needs the stat tables, so v1 sends the
+  `ZC_COUPLESTATUS` burst instead. **M7 closed this**: the map role also sends
+  the 44-byte `ZC_STATUS` with the derived column filled from the pre-renewal
+  `pc_leftside_*`/`pc_rightside_*` macros (`src/map/pc.hpp:1260-1280`), so the
+  burst is now `1 + 8 + 9 + 1 + 4` packets.
+- **The char role sends `last_map`, not `save_map`** (`src/char/char_clif.cpp:907`
+  sends `last_point`), because the map role places the character on
+  `last_point` too (`pc_authok`). Sending the save point while the map server
+  placed the character on the last point made the client load one map's tiles
+  and stand on another.
+- **The character appears on `CZ_NOTIFY_ACTORINIT` (0x007D), not on
+  `ZC_ACCEPT_ENTER`.** The fork's dispatcher drops every client packet except
+  `0x007D` until the character is on the map (`src/map/clif.cpp:25885`), and
+  `clif_parse_LoadEndAck` is where `clif_spawn` runs. The map role sends
+  `ZC_ACCEPT_ENTER` and the status burst on `CZ_ENTER`, then
+  `ZC_NOTIFY_STANDENTRY11` on `CZ_LOAD_END_ACK`; no reply is needed to
+  `0x007D` itself, and any other packet in between is dropped.
+- **`ZC_NOTIFY_TIME` (0x007F)** answers `CZ_TICK_SEND` with the server tick.
+- **Walk validation and play are M5's.** The destination is checked and a
+  straight-line path is planned (rAthena runs a bounded A\*; a blocked cell ends
+  the plan), each cell costs the walk speed, a diagonal costs
+  `MOVE_DIAGONAL_COST/MOVE_COST` (14/10) times it, and a 20 ms shard tick plays
+  the path. A blocked or unreachable destination answers nothing, as
+  `clif_parse_WalkToXY` does. The moving actor's own client gets
+  `ZC_NOTIFY_PLAYERMOVE` (0x0087); the area gets `ZC_NOTIFY_MOVEENTRY11`
+  (0x09FD).
+
+### Network (gnet v2)
+
+- **`internal/net` runs one gnet engine per role listener**, gnet v2.10.0,
+  `Multicore: true` (one event loop per core, gnet's default). A connection is
+  pinned to one loop for its lifetime and its `OnTraffic` callbacks never run
+  concurrently for the same session, which is the guarantee the stdlib
+  goroutine-per-connection server gave the roles; different connections run on
+  different loops concurrently, exactly as before. `Session.Send` is the only
+  cross-goroutine entry (the world shard answers from its own loop): it appends
+  to the session's bounded `Out` channel and calls `Conn.Wake`, so the write
+  still happens on the owning loop and per-connection byte order is preserved.
+  `TestServerManyConnectionsInterleave` drives 16 clients × 40 frames under
+  `-race` and asserts every reply carries its own client id and sequence.
+- **A blocked handler now blocks its whole event loop**, not just one
+  connection. Under the stdlib server a blocked `Handle` stalled one goroutine
+  and one client; under gnet it stalls every connection assigned to that loop.
+  The roles were already written to do bounded work per frame (the world role
+  marshals to the shard with `Call`/`Post` instead of doing the work inline),
+  so this is a constraint to keep, not a bug.
+- **`Bind` probes the address, `Serve` hands it to gnet.** gnet's `Run`/`Rotate`
+  build their own socket from an address string — there is no
+  `net.Listener` option — so `Bind` listens and closes only to surface a bind
+  error early and to learn the port for `:0`. `Serve` closes that probe and
+  gives gnet `tcp://<addr>`. `BoundAddr` therefore waits up to 1 s for OnBoot
+  before returning, because between the two the port is momentarily unbound;
+  measured wait is ~1 ms. A server closed before or during `Serve` never starts
+  an engine (Close is sticky), and `Close` waits for `Serve` to unwind so the
+  port is free when it returns.
+- **gnet has no per-connection read deadline** (`Conn.SetReadDeadline` returns
+  `ErrUnsupportedOp`), so `IdleTimeout` is enforced by a reaper goroutine that
+  closes sessions whose last-traffic stamp is older than the timeout.
+- **Shutdown**: `Engine.Stop` closes every connection and runs its `OnClose`
+  before returning, so `Handler.Closed` (the world role's character save) still
+  runs on disconnect, and `Serve` returns nil once the context is cancelled.
+  `cmd/goathena` is unchanged: it still calls `Bind`, `Serve(ctx)`, `Close`.
+
+### World (M5)
+
+- **A refused `CZ_ENTER` is 0x006A, not `ZC_REFUSE_ENTER` 0x0074.**
+  rAthena hand-builds the refusal in `clif_parse_WantToConnection`
+  (`src/map/clif.cpp:10688`): `WFIFOW(fd,0)=0x6a; WFIFOB(fd,2)=err`, 23 bytes
+  from `packet(0x006a,23)` (`src/map/clif_packetdb.hpp:16`), zero elsewhere.
+  `clif_authrefuse` (`0x0074`, `src/map/clif.cpp:782`) has no call site at all,
+  and its codes mean mobile timeouts; M4 sent it, which a real client would
+  show as a time-out message. The codes are 2 invalid account, 3 invalid char
+  and 6 invalid sex (`clif_parse_WantToConnection_sub`). After the character
+  exists but auth fails the fork instead sends `SC_NOTIFY_BAN` 0x0081 and
+  closes (`clif_authfail_fd`, `src/map/clif.cpp:825`), which v1 does not reach:
+  every check here runs before a character is on the map.
+- **One goroutine owns the world.** `internal/world`'s shard (`state.go`) is
+  the only writer of entity state, the AOI grid, the timers and the simulation
+  clock; every handler post goes through `Shard.Call`/`Post`, and replies leave
+  through each session's out queue. There is no mutex in the game logic. The
+  guard is `assertOwner`, on under `ShardConfig.Debug`: it panics on any state
+  entry from another goroutine, and `TestShardRefusesSecondGoroutine` proves
+  it. An assertion beats a deliberate data race here because the race only
+  fires when the interleaving is observed, while the assertion is
+  deterministic; `-race` still covers the production shape.
+- **The tick is 20 ms** (50 Hz), one bucket at a time: due timers fire, then
+  every walker whose cell is due steps one cell.
+- **AOI is rAthena's `AREA_SIZE` 14** (`src/map/map.hpp:66`,
+  `conf/battle/client.conf:39`) over an 8×8 block grid (`BLOCK_SIZE`,
+  `src/map/map.cpp:120`). The square is `x ± 14` **inclusive**; the bucket scan
+  is a superset and `withinArea` filters it, exactly as `map_foreachinarea`
+  filters by `bl->x`/`bl->y`. `TestAOISquareBoundaryAtAreaSize` pins the edge
+  and the corner and counts the 29×29 cells.
+- **Entities carry the wire id ranges the fork reserves**: player = account id
+  (`START_ACCOUNT_NUM` 2000000), mob = NPC id from `START_NPC_NUM` 110000000
+  (`src/map/npc.hpp:245`), floor item from `MIN_FLOORITEM` 2
+  (`src/map/map.hpp:76`).
+- **Object type on the unit entry**: 0 `PC_TYPE` for a player, 5
+  `NPC_MOB_TYPE` for a mob (`clif_bl_type`, `src/map/clif.cpp:345`). The mob
+  entry is the same `packet_idle_unit` (0x09FF) the player entry is; the
+  walking form is `packet_unit_walking` (0x09FD, sizeof 114). Both sizes were
+  confirmed with a compiled `sizeof`/`offsetof` probe against the fork.
+- **The fork's spawn tree has no `npc/pre-re/mobs/prontera.txt`.** Spawn
+  scripts live in `npc/pre-re/mobs/fields/`, `dungeons/` and `citycleaners.txt`,
+  named after the *region*; `fields/prontera.txt` covers `prt_fild00`..`prt_fild09`,
+  not the town map. `citycleaners.txt` does carry `prontera,0,0 monster Wild
+  Rose 1261,1`, so the shipped `config.yaml` serves `prontera` (start map, one
+  mob) and `prt_fild08` (140 mobs from the field file), and `loadSpawns` logs a
+  warning naming the files and maps when a served map gets nothing.
+- **The start map is configured, not hardcoded.** `char.start_map/start_x/
+  start_y` (default `prontera,156,191`) is where a new character is created.
+  rAthena's own `start_point_pre` is `new_1-1,53,111`, but the shipped
+  `db/pre-re/map_cache.dat` holds eight maps and no `new_1-1`, so that start
+  lands a character on the one map where neither cell validation nor a spawn
+  exists. The default therefore points at a cached, spawn-covered map; a
+  deployment that wants the training ground sets the config and ships a cache
+  compiled from GRF with `src/tool/mapcache.cpp`.
+- **Spawn syntax is `monster` and `boss_monster` only.** The loader refuses
+  every other command with `file:line`, because the fork's mob tree mixes spawn
+  lines with `script` NPCs (niflheim, thor_v03, lhz_dun02) and a loose parser
+  would spawn a partial world silently. `map,x,y` and `map,x,y,xs,ys` are
+  accepted, as is `<id>,<count>,<delay1>`; `<delay2>`, the event, size and ai
+  are accepted and ignored. `count` is bounded 1..1000 and a `delay1` under
+  1000 ms falls back to 5000, both from `npc_parse_mob`
+  (`src/map/npc.cpp:5277`, `:5283`).
+- **Respawn default is 5000 ms**, `npc_parse_mob`'s own `delay = 5000`
+  (`src/map/npc.cpp:5222`). `mob_respawn_time` (1000,
+  `conf/battle/monster.conf:333`) is the floor a line's delay is checked
+  against, not the default.
+- **Drops come from `mob_db.yml`'s `Drops` table as of M6.** Every row rolls
+  independently (`rnd() % 10000 >= drop_rate`, `src/map/mob.cpp:3335`), so a
+  mob with a 7000/10000 Jellopy row drops one about 70% of the time and a
+  second Poring that day drops two items. The table is capped at `MAX_MOB_DROP`
+  10 rows and a 10000 rate (`src/map/mob.hpp:27`, `src/map/mob.cpp:2879`), the
+  AegisName is resolved to an id at load (`data.Items.ByAegisName`), and
+  `mob_getdroprate`'s LUK and renewal level modifiers are not applied. The M5
+  `map.drop_item`/`drop_amount` keys survive as the fallback for a mob
+  `mob_db.yml` does not know. The floor item expires after `flooritem_lifetime`
+  (60000 ms, `conf/battle/drops.conf:14`).
+- **Pickup is `CZ_ITEM_PICKUP` 0x0933 at this PACKETVER**, not the classic
+  0x009F: that value is `clif_parse_UseItem`'s last registration here
+  (`src/map/clif_packetdb.hpp:1205`), and 0x0933 is the last
+  `clif_parse_TakeItem` (`:1631`). The distance check is
+  `check_distance_bl(fitem, sd, 2)` (`pc_takeitem`), the answer is
+  `ZC_ITEM_PICKUP_ACK` 0x0B41, and a refusal is result 6 — the value
+  `clif_additem(sd,0,0,6)` uses because "the client REQUIRES a fail packet or
+  you can no longer pick items" (`src/map/clif.cpp:12054`).
+- **The inventory write goes through `persistence.Items.InsertInventory`**,
+  injected as a closure: the shard holds no database handle. A failed insert
+  leaves the item on the floor and answers the refusal.
+- **The map role arrives at the character through the database**, where
+  rAthena asks the char server over the inter-server socket. `CZ_ENTER` gives
+  account id, char id, `login_id1` and sex; the role checks a live session in
+  `internal/session` for `login_id1` and requires the character row's
+  `account_id` to match, then saves the position and clears `online` on
+  disconnect.
+- **`Characters.Create` had one value too many** for its 31-column list, so
+  every character creation failed with `Error 1136`. Found by the M4 e2e; the
+  repository tests skipped because they need a live DSN.
+
+### Combat (M6)
+
+- **The fork's default build is RENEWAL; v1 implements the pre-renewal
+  branches.** `src/config/renewal.hpp:24` does `#define RENEWAL` unless `PRERE`
+  is defined, and `configure.ac:136` defaults `enable_prere="no"`, so a stock
+  build of `third_party/rathenaThailand` is renewal. The plan of record and the
+  Thai Classic target are pre-renewal, so every formula below takes the
+  `#ifndef RENEWAL` branch and says so at the site. This is a **deliberate
+  divergence from the fork's default build**, not an oversight: where the two
+  differ the pre-re branch is the one that ships, and a reader comparing code to
+  `battle.cpp` must read the `#else`/`#ifndef` side.
+- **HIT and FLEE are `level+DEX` and `level+AGI`.** The familiar `+175`/`+100`
+  constants live in `status_calc_misc`'s `#ifdef RENEWAL` block
+  (`src/map/status.cpp:2640`); the `#else` branch is `stat += level + dex` and
+  `stat += level + agi` (`:2704`, `:2708`). `internal/world/combat.go`'s
+  `playerStats`/`mobStats` port the `#else` branch.
+- **The hit roll starts at 80%.** `hitrate = 80` is the `#else` of
+  `#ifdef RENEWAL` in `is_attack_hitting` (`src/map/battle.cpp:3236`), plus
+  HIT − FLEE, clamped to `min_hitrate` 5 / `max_hitrate` 100
+  (`battle.cpp:3312`, `conf/battle/battle.conf:78-79`). A renewal server starts
+  at 0.
+- **DEF reduction is the pre-renewal `#else` branch of
+  `battle_calc_defense_reduction`** (`src/map/battle.cpp:4885`): `def1` capped
+  at 100, damage × (100−def1)/100, minus the vitality defence, floored at 1 by
+  `battle_min_damage` (`:3578`). The vitality defence is the player formula
+  `[VIT*0.3] + rnd(0, [VIT²/150] − [VIT*0.3] − 1) + [VIT*0.5]`
+  (`:4805`, `#ifndef RENEWAL`) or the mob formula
+  `def2 + rnd(0, [def2/20]² − 1)` (`:4827`). The renewal branch is the
+  `def1*4000/(4000+10*def1)` curve and is not implemented.
+- **A pre-renewal critical ignores DEF and soft DEF, and carries no 1.4×
+  factor.** `attack_ignores_def` returns true for a critical in its
+  `#ifndef RENEWAL` head (`src/map/battle.cpp:3335`), so the defence reduction
+  is skipped. The `*14/10` at `battle.cpp:2629-2632` and the `1.4f` block at
+  `:5636-5650` are both `#ifdef RENEWAL`; pre-renewal a critical is
+  `atkmax + batk` with no multiplier, and the only reason the number moves is
+  that DEF is skipped. `resolveMelee` encodes exactly that.
+- **A mob has no `batk` and no `cri`.** `battle.conf:13` sets
+  `enable_baseatk: 0x9` = `BL_PC|BL_HOM` and `battle.conf:21` sets
+  `enable_critical: 17` = `0x11` = `BL_PC|BL_MER` (`src/map/map.hpp:299-303`).
+  `status_base_atk` returns 0 outside the mask (`src/map/status.cpp:2432`) and
+  `status_calc_misc` zeroes `cri` outside it (`:2724`, `:2734`), so a `BL_MOB`
+  attacker rolls `rnd(atkmin, atkmax)` alone and never crits;
+  `mob_critical_rate: 100` (`battle.conf:24`) only scales a nonzero cri, so it
+  never applies to a mob. A player keeps both (`BL_PC` is in both masks).
+- **The weapon roll is `rnd(atkmin, atkmax) + batk`** (`src/map/battle.cpp:2515`,
+  `:2625`). With no equipment a player's `atkmin = atkmax = DEX` (`:2569`) and
+  `batk = STR + (STR/10)² + DEX/5 + LUK/5` (`src/map/status.cpp:2479`, the
+  `BL_PC` arm of `status_base_atk`'s pre-re switch). **M7 fills the weapon half**
+  with the equipped row's `Attack`: `atkMin = atkMax = DEX + weapon.Attack`,
+  which is this tree's own choice — the fork's pre-re PC branch
+  (`battle.cpp:2545-2557`) leaves atkmin at DEX and atkmax at the weapon's
+  attack with no STR term.
+- **Attack speed is `amotion`, and a player's is the fist's 500 ms minus
+  `aspd_base*(4*AGI+DEX)/1000`** (`src/map/status.cpp:2404`, the `#ifndef
+  RENEWAL_ASPD` branch; the fist base comes from `job_aspd.yml`). A mob's is
+  `max(AttackDelay, AttackMotion)` (`src/map/mob.cpp:5441`, `:5617`), so a
+  Poring's cadence is its 1872 ms AttackDelay, not its 672 ms motion. The
+  shard gates the next attack on that value (`ud->attackabletime`,
+  `src/map/unit.cpp:3005`). **M7 wires the player's real value**: the equipped
+  weapon's `job_aspd.yml` base replaces the fist's 500 (`baseASPD`), and
+  `ZC_STATUS`'s ASPD field is `2000 - amotion`.
+- **Damage and death ride the existing packets.** `ZC_NOTIFY_ACT` 0x08C8
+  carries the hit (type 0 damage, 10 critical, damage 0 for a miss), and
+  `clif_damage` sends it with AREA, so both clients in the square see it. A
+  death is `ZC_NOTIFY_VANISH` 0x0080 with type 1 (CLR_DEAD) — to the dying
+  player's own client too, because `clif_clearunit_area` uses AREA for
+  CLR_DEAD and AREA_WOS otherwise (`src/map/clif.cpp:977`). A mob's death then
+  drops its loot and grants exp.
+- **Experience is the mob's own `BaseExp`/`JobExp` for a single killer.**
+  `mob_dead`'s share is `per = dmg/max_hp` clamped to 1
+  (`src/map/mob.cpp:3180`), so one attacker gets the row's value:
+  `apply_rate2(base_exp, 1, 1)` = `base_exp`. It arrives on
+  `ZC_LONGLONGPAR_CHANGE` (`SP_BASEEXP` 1 / `SP_JOBEXP` 2). Party split,
+  `SC_RICHMANKIM`, the first-attacker bonus and `RENEWAL_EXP`'s level penalty
+  are not applied. **No level-up**: `job_exp.yml`'s next-level curve is loaded
+  and sent as `SP_NEXTBASEEXP`/`SP_NEXTJOBEXP`, but crossing it does not raise
+  the level yet — that is `pc_gainexp`'s reset block and a `job_stats.yml` HP
+  re-read, which M8 takes with the script compiler.
+- **A dead player stays dead until `CZ_RESTART` (0x00B2) type 0.**
+  `clif_parse_Restart` (`src/map/clif.cpp:11859`) calls `pc_respawn`
+  (`src/map/pc.cpp:9722`), which stands the character, restores its HP and
+  warps it to the save point. v1 respawns it in place on the current map with
+  full HP, answers `ZC_NPCACK_MAPMOVE` (0x0091) plus the stand entry, and
+  and **respawns in place even when the save point is on another shard** (§6:
+  the cross-shard redirect exists, but the restart path does not call it). A
+  restart on a living character is refused, as the fork's `if (!pc_isdead)`
+  does.
+- **A mob fights back but does not chase.** `retaliate` re-arms a swing at the
+  mob's `adelay` while the attacker stays in range, which is
+  `mob_ai_sub_hard` → `unit_attack` → `unit_attack_timer` (`src/map/mob.cpp:2141`,
+  `src/map/unit.cpp:3005`). A mob whose target steps out of range simply stops:
+  the chase (`unit_walktobl`, `mob_ai_sub_hard`'s move branch) is not ported.
+- **`runTimers` detaches its list before firing.** A timer callback that
+  schedules another timer (a respawn, or a mob's re-armed attack) appended into
+  the slice the compactor was rewriting, and the new timer was silently
+  dropped. The fight test caught it; the fix is a two-list swap.
+- **Not ported, deliberately.** Size modifiers (a player's
+  `right_weapon.atkmods`, `src/map/status.cpp:4240`: no equipment in v1, so all
+  100), the element table (`attr_fix.yml` is not loaded, and a neutral attacker
+  against a neutral target is 100% anyway), race/class card bonuses, refine
+  bonuses, masteries, the agi and vit penalties for being mobbed
+  (`battle.cpp:3265`, `:4780`: they need a live attacker count), lucky dodge is
+  ported (`flee2`, `battle.cpp:5427`), skills, statuses, chase, mob skills and
+  the death penalty (`death_penalty_type: 1` in `conf/battle/exp.conf`).
+- **The e2e's fight is one command.** `cmd/e2e` walks to the nearest mob, swings
+  until it dies, and prints each damage packet, both sides' HP, the respawn, the
+  drop and the exp. A level-1 Novice cannot beat a Poring before dying, so the
+  loop also demonstrates death → `CZ_RESTART` → respawn live; the shipped run
+  seeds the character so the kill lands on the first swing.
+
+### Data
+
+- **`db/pre-re/` is authoritative.** Thai Classic is non-renewal, so the
+  pre-renewal formulas and data apply.
+- **EXP rides `ZC_LONGLONGPAR_CHANGE`** (int64, `0x0ACB`), never the 32-bit
+  `0x00B1`.
+- **Reserved-word columns.** `int`, `rename` and `key` need back-quoting in
+  MySQL.
+
+---
+
+## 5. Defects found and fixed
+
+All three were real bugs in code that had tests, and all three are worth
+remembering.
+
+**1. Queued packets were dropped on close.** `internal/net`'s `Session.Close`
+closed the connection while the write loop still owned it, so a refusal never
+reached the client — the connection died with the packet still in the queue.
+Under the stdlib server the write loop owned the connection and closed it after
+the last flush; under gnet the same guarantee comes from the engine, which
+flushes a connection's outbound buffer before it closes the socket
+(`eventloop.close` in gnet), and from `OnTraffic` flushing the session queue
+before it answers `gnet.Close`. The net package's own tests did not catch the
+original bug; the char end-to-end did.
+
+**2. The e2e tool wrote a length prefix on a fixed-size packet.** `CA_LOGIN`
+is 55 bytes with no length field; adding one made the server close the
+connection. The rule is in §4 above: client packets are fixed-size.
+
+**3. The character-delete key was checked against the wrong thing.** The
+check accepted the e-mail *or* any of three birthdate shapes, so it did not
+follow the fork's `char_del_option`. Worse, an account with no birthdate
+formatted to `0001-01-01`, and the `000101` shape was accepted — any account
+could be deleted by typing a zero-ish key. The check now follows
+`char_del_option` (the fork selects the birthdate), accepts only the
+`YY-MM-DD` shape rAthena compares against, and refuses when the account has
+no birthdate at all. The tests cover both modes
+(`internal/char/char_test.go`).
+
+---
+
+## 6. Open items
+
+| Item | Priority | Notes |
+|---|---|---|
+| Inventory + equipment leftovers (M7 closed) | Medium | Done: equip/unequip, `CZ_USE_ITEM` with `itemheal`, real weapon ATK, armour DEF1, `job_stats.yml` max weight, `job_exp.yml` next-level values and the full `ZC_STATUS`. Open: no full-list packets (`ZC_ITEMLIST_NORMAL`/`ZC_EQUIPMENT`), so inventory and equipment state lives server-side only; `Item.Script` implements `itemheal` alone (`data.ParseHeal`) — every other usable effect waits for M8's script compiler and is marked `ponytail:` in `internal/data/data.go`; no zeny (`SP_ZENY`) movement; no weight limit on pickup (`pc_additem`'s `MAX_WEIGHT` refusal). |
+| Combat leftovers | Medium | Deliberately not ported (see §4 "Combat"): chase, the element table, size modifiers, card/race/refine bonuses, the mobbed agi/vit penalties, party exp split, level-up, the death penalty, and a cross-map respawn (needs M9). |
+| Level-up on exp gain | Medium | `grantExp` adds to `BaseExp`/`JobExp` and saves, and `job_exp.yml`'s curve is loaded (`SP_NEXTBASEEXP`/`SP_NEXTJOBEXP` are on the wire), but crossing the threshold does not raise the level: that needs `pc_gainexp`'s reset block and `job_stats.yml`'s HP/SP re-read. |
+| NPC script subset leftovers (M8) | Medium | Done: `mes/next/select/input/close/warp/storage`, the dialog state machine, the kafra window (open, move in, move out, close, count), same-shard warps, and the map-role gate that drops walk/attack/pickup/use/equip while a dialog is open (`pc_cant_act`). Open: no `if`/`switch`/labels, so a `select` cannot branch — the 1-based index is stored in `@menu` and the script continues linearly; `input` only takes a number (`ZC_OPEN_EDITDLG`), not a string (0x01D4); no `cutin`, `set`, `while`, shops, or `F_Kafra`; the inventory pane of the kafra window stays empty (M7's missing list packets); `warp` lines from `npc/pre-re/warps/` are not parsed; cross-shard warps are M9's and are wired (§1). |
+| Cross-shard warp | ✅ | `internal/world/handoff.go`; see the M9 row in §1 and `TestHandoffReentersOnTheTargetShard` / `TestDialogWarpToAnotherShardRedirects`. Open: `CZ_RESTART` still respawns in place when the save point is on another shard (the same handoff applies, but the restart path does not call it); no inter-server socket, so the redirect is a straight handoff to the client rather than the fork's chrif round trip. |
+| Kafra demo NPC | Low | The fork's own kafra (`npc/pre-re/kafras/kafras.txt` → `F_Kafra`, five arguments, menus) is past the M8 subset and is not parsed. `scripts/npc_demo.txt` carries a Guide and a Kafra in the shard's script form at `prt_fild08` 197..203,200, beside the compose stack's start cell, and `map.npc_files` names it. |
+| Cross-shard redirect (M9) | ✅ | Done: `ZC_NPCACK_SERVERMOVE` 0x0AC7 (156 bytes, ip big-endian per `htonl`, port little-endian per `ntows(htons(…))`), resolved through `internal/zone`, driven by the script warp, proven by the two-shard compose e2e. The re-handoff credential is the login session record the login role already minted: `world.authenticate` accepts `CZ_ENTER` when `record.LoginID1 == enter.AuthCode`, which is true on every shard. No second ticket scheme. |
+| `CA_LOGIN_PCBANG` / `CA_LOGIN_CHANNEL` | Medium | Both are in the opcode table (`0x0277`, `0x02B0`) but the login role does not handle them. Their bodies are the `CA_LOGIN` shape plus `ip[16]`/`mac[13]` (and `is_gravity` for the channel variant), so the clear-text path can be extended to cover them. |
+| The delete trio | Medium | rAthena's char-delete is a three-packet exchange (`0x0827` → `0x0829` → `0x082B`) *and* a single-shot `CH_DELETE_CHAR` (`0x01FB`). The char role implements only the single-shot path; the trio is not handled. |
+| Character start items | ✅ | `char.start_items` (`1201,1,2:2301,1,16`, the fork's `char_athena.conf:125` pair) is seeded by `internal/char` on creation (`src/char/char.cpp:1518`), with the equip mask applied so the weapon is worn on entry. |
+| `HC_ACK_CHARINFO_PER_PAGE` (`0x099D`) | Medium | The paged character list (`CH_CHARLIST_REQ` → `0x099D`) is not implemented; the char role answers with the full `HC_ACCEPT_ENTER` list only. |
+| `char_del_option` is not configurable | Low | The char role honours `Server.DeleteOption`, but nothing sets it from the configuration; the fork's `char_athena.conf` value (2, the birthdate) is the default. |
+| `HC_NOTIFY_ACCESSIBLE_MAPNAME` | Low | rAthena lets the player pick a map when the character's own map has no server (`src/char/char_clif.cpp:1093`). The char role refuses instead. |
+| Rename | Low | `CH_REQ_IS_VALID_CHARNAME` (`0x028D`) and `CH_REQ_CHANGE_CHARNAME` (`0x08FC`) are not implemented. |
+| GRF→map-cache compile tool | Medium | `db/pre-re/map_cache.dat` holds eight maps (alberta, izlude, morocc, prontera, prt_church, prt_fild05, prt_fild08, prt_in) and no training ground, so `new_1-1` (rAthena's `start_point_pre`) is unplayable until a cache is compiled from GRF with `third_party/rathenaThailand/src/tool/mapcache.cpp`. The default start is `prontera` for that reason; compile the cache before pointing `char.start_map` back at `new_1-1`. |
+| Coverage gate | Low | Done in M10: `hack/coverage-gate.sh 60` over `internal/protocol`, `internal/data`, `internal/persistence`, wired into the CI integration job (`.github/workflows/ci.yml`). Green against the live stack: `internal/protocol` 74.5%, `internal/data` 81.2% and `internal/persistence` 77.9% all pass the 60% floor. |
+| Map item-write child span opens after the frame span | Low | The map role's `db.world.item_write` span opens on the shard goroutine, after the `goathena.frame` span has already ended (`serveFrame` ends it when the handler returns; the inventory insert runs through `Shard.Post`). The trace therefore shows the child finishing after its parent, and the frame's duration excludes the database write. Fixing it means ending the frame span after the posted work, or spanning the write from the handler's goroutine. |
+| Plant / infinite defence | Low | The fork's plant rule is keyed on `MD_IGNOREMELEE`, not on `Race: Plant`: `infdef = is_infinite_defense(...)` (`src/map/battle.cpp:5452`, defined at `:2890`) gates the `battle_calc_attack_plant` branch (`:4951`), and the mode comes from a mob's `Modes: IgnoreMelee: true` (`src/map/mob.cpp:5543-5571`). Poring has `Ai: 02` and no `Modes` block (`db/pre-re/mob_db.yml:134-177`), so it correctly takes normal damage. 45 mobs in the shipped `mob_db.yml` carry `IgnoreMelee: true` and would wrongly take full damage today. The mode is not read by `internal/world`; this is a recorded gap, not an implemented rule. |
+| Cross-role trace propagation | Low | M10 spans stop at the role boundary: `internal/session.Session` (`session.go`) carries `AccountID`, `LoginID1/2`, `Sex`, `IP`, `ExpiresAt` and no trace context, and each role's `goathena.frame` span starts from `context.Background()` (`internal/net/telemetry.go`), so one login→char→map flow is three unrelated traces. Linking them needs the traceparent carried in the session record (or the handoff packet). |
+| k8s manifests never applied against a live API server | Low | Only an offline render (`kubectl kustomize deploy/k8s`) and a YAML syntax parse have run (`.github/workflows/ci.yml`), so server-side schema correctness — and the init-container/migration path — is unverified. The char Service also pins `clusterIP: 10.96.0.61`, which requires the cluster's service CIDR to contain the address; `deploy/k8s/README.md` documents the prerequisite and the two places to change (the Service's `clusterIP:` and login's `GOATHENA_AUTH_CHAR_SERVERS`). |
+
+---
+
+## 7. Notes for the next session
+
+- **The plan file is the source of truth**, not this document. Read it first.
+- **The fork is the specification.** `third_party/rathenaThailand` is checked
+  out and readable offline. Do not transcribe a wire value from memory — read
+  it out of the source, and where the source is a table, generate from it the
+  way `internal/protocol/gen` already does for the map opcode table.
+- **Check the `#if` guards.** `src/common/packets.hpp` has version-conditional
+  packet definitions, and `PACKETVER_RE` is *not* defined at 20250604, so
+  the main-server branch is the live one. A packet's opcode value and body
+  both change across those guards.
+- **Three failed verify cycles on one issue → stop and hand back.** Do not
+  keep retrying.
+- **The sandbox denies compound shell commands** (`;`, `&&`, `|`), output
+  redirection and command substitution. Run single commands.
+- **`git push` needs the user's explicit go-ahead.** `git log`, `git show`,
+  `git diff` and `git ls-files` are fine.
+- The v1 history archive (`docs/history/2026-12-v1/`) was removed in
+  `3e0010b` — it described the deleted prior tree and was not carried into
+  this rebuild.
+
+---
+
+## 8. Commit ledger
+
+| Commit | What |
+|---|---|
+| `c69ce95` | The rebuild: protocol kernel, persistence, game data, login role, char role, shared stores, arch rules |
+| `55bf98f` | Ignore the e2e binary |
+| `3e0010b` | Remove the v1 history archive |
+| `a921c31` | Ignore `third_party/` |
+| `f32ead9` | `docs/handoff.md`; fix the character-delete key check |
+| this commit | M4: the map role (`internal/world`), the map wire packets, the config `map:` section, zone claims, and the `Characters.Create` column fix |
+| `2854227` | M5: World: the shard goroutine, AOI grid, 20 ms tick, spawn parser, mob spawn/respawn, hardcoded drop, pickup into the inventory, and the map packets they need |
+| this commit | M6: pre-renewal melee (`internal/world/combat.go`), the attack/cooldown/death/exp path (`attack.go`), `mob_db.yml` drops with real per-row rates, `CZ_RESTART` + `ZC_NPCACK_MAPMOVE` respawn, `ZC_NOTIFY_ACT` damage; evidence `go test -race ./...` and the e2e's `combat: you->mob hit 50` / `Poring died` / `drop item 909` / `base exp total 2` |
+| this commit | M8: the `script` NPC parser and the seven-statement compiler (`internal/world/npc.go`), the dialog state machine and same-shard warp (`dialog.go`), the kafra window (`kafra.go`), the dialog/kafra wire packets (`internal/protocol/npc.go`), `map.npc_files`, the `pc_cant_act` gate, and `scripts/npc_demo.txt`; evidence `go test -race ./...` and the e2e's kafra and dialog legs |
+| this commit | M9: the cross-shard handoff (`internal/world/handoff.go`), `ZC_NPCACK_SERVERMOVE` 0x0AC7 (`internal/protocol`), `Server.Zones` wired from `cmd/goathena/main.go`'s stores, `GOATHENA_MAP_MAPS`/`MAP_SPAWN_FILES`/`MAP_NPC_FILES` list overrides, and the `compose.shards.yml` two-shard overlay; evidence `go test -race ./...` and the e2e's `npc: shard move prontera.gat 156,191` → `redirect: second CZ_ENTER accepted, E2EHero at 156,191` |
+| this commit | M5 follow-up, three M4 fixes: refuse `CZ_ENTER` with the fork's 0x006A instead of the uncalled 0x0074, fill the status window with `ZC_COUPLESTATUS` (and record the `ZC_STATUS` deferral), and spawn from the fork's region-named field scripts with an explicit empty-map warning; the AOI corner test now goes through the announce path |
+| this commit | M10: the per-connection net limits (`internal/net`: token-bucket flood control, pending-bytes cap, frame-only idle stamp; `net:` config section with `GOATHENA_NET_*` overrides), the `goathena.frame` span and the four Prometheus instruments (`internal/net/telemetry.go`) with role database child spans, the load generator (`cmd/loadgen`, `internal/loadgen`), the Kubernetes manifest set (`deploy/k8s/`), the `GOATHENA_ZONE_DEFAULT_IP`/`GOATHENA_ZONE_DEFAULT_PORT`/`GOATHENA_AUTH_CHAR_SERVERS` overrides, and the CI coverage gate (`hack/coverage-gate.sh 60`) plus offline manifest check; evidence `go test -race ./...`, `./hack/coverage-gate.sh 60` green — measured `internal/protocol` 74.5%, `internal/data` 81.2%, `internal/persistence` 77.9% — and loadgen on the compose stack: 50/50 sessions OK, login p95 65.071ms / char p95 10.122ms / map p95 17.522ms, `RESULT: PASS` exit 0 at `-budget-p95 500ms`, `RESULT: FAIL` exit 1 at 1ms |

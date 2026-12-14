@@ -4,6 +4,7 @@ bin/
 /protocolgen
 /goathena
 /healthcheck
+/e2e
 *.exe
 *.dll
 *.so
@@ -24,6 +25,7 @@ coverage.*
 
 # Dependency directories
 vendor/
+third_party/
 .kilo/node_modules
 
 # IDE
