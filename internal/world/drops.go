@@ -99,6 +99,16 @@ func (s *Shard) Pickup(charID, itemAID uint32, insert func(itemID uint32, amount
 			s.sendPickupAck(charID, 0, 0, 0, pickupRefused)
 			return
 		}
+		// pc_additem's weight gate (src/map/pc.cpp:6069): `sd->weight + w >
+		// sd->max_weight` answers ADDITEM_OVERWEIGHT and leaves the item on
+		// the floor. party_share_loot runs it before clif_takeitem, so an
+		// over-weight pickup plays no animation and clears nothing.
+		if s.overWeight(player, e.itemID, e.amount) {
+			s.logger().Debug("world: pickup refused, over weight", "char", charID,
+				"item", e.itemID, "amount", e.amount)
+			s.sendPickupAck(charID, 0, 0, 0, pickupOverweight)
+			return
+		}
 		e.taken = true
 		row, err := insert(e.itemID, e.amount)
 		if err != nil {
@@ -134,11 +144,36 @@ func (s *Shard) Pickup(charID, itemAID uint32, insert func(itemID uint32, amount
 }
 
 // pickup results, from e_additem_result (src/map/pc.hpp:119): ADDITEM_SUCCESS
-// is 0 and ADDITEM_REFUSED_TIME is 6, the code clif_parse_TakeItem sends.
+// is 0, ADDITEM_OVERWEIGHT is 2 and ADDITEM_REFUSED_TIME is 6, the code
+// clif_parse_TakeItem sends when pc_takeitem itself picks nothing.
 const (
-	pickupOK      uint8 = 0
-	pickupRefused uint8 = 6
+	pickupOK         uint8 = 0
+	pickupOverweight uint8 = 2
+	pickupRefused    uint8 = 6
 )
+
+// overWeight is pc_additem's `sd->weight + w > sd->max_weight` (src/map/pc.cpp:
+// 6069), with the weight of the stack already held plus the new stack. The
+// item's own weight comes from item_db; an item the database does not know
+// weighs nothing, which is what itemdb_search's dummy row reports.
+func (s *Shard) overWeight(p *entity, itemID uint32, amount uint16) bool {
+	item, ok := s.item(itemID)
+	if !ok || item.Weight <= 0 {
+		return false
+	}
+	added := int32(item.Weight) * int32(amount) //nolint:gosec // item_db weight and a stack
+	return s.weightOf(p.inv)+added > s.maxWeight(p)
+}
+
+// maxWeight is status_get_max_weight, the status window's SP_MAXWEIGHT:
+// job_stats.yml's base plus STR × 300 (src/map/status.cpp:3663).
+func (s *Shard) maxWeight(p *entity) int32 {
+	var base int
+	if s.jobs != nil {
+		base = s.jobs.MaxWeight(data.JobName(p.char.Class))
+	}
+	return int32(base) + int32(p.char.Str)*300 //nolint:gosec // bounded by the tables
+}
 
 // sendPickupAck answers a pickup with ZC_ITEM_PICKUP_ACK. The index is the
 // server-side inventory slot, which is what the client stores for later use.
