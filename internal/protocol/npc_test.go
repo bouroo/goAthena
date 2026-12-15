@@ -41,8 +41,8 @@ func TestM8OpcodesAgainstTheFork(t *testing.T) {
 		{HeaderZCOpenEditDlg, 6, "ZC_OPEN_EDITDLG, packets.hpp:769"},
 		{HeaderZCInventoryStart, -1, "ZC_INVENTORY_START, packets_struct.hpp:1219"},
 		{HeaderZCInventoryEnd, 4, "ZC_INVENTORY_END, packets_struct.hpp:1236"},
-		{HeaderZCStoreItemListNormal, -1, "storageListNormalType 0x0B09, packets_struct.hpp:164"},
-		{HeaderZCStoreItemListEquip, -1, "storageListEquipType 0x0B0A, packets_struct.hpp:175"},
+		{HeaderZCItemListNormal, -1, "inventorylistnormalType == storageListNormalType 0x0B09, packets_struct.hpp:138, :168"},
+		{HeaderZCItemListEquip, -1, "inventorylistequipType == storageListEquipType 0x0B39, packets_struct.hpp:149, :175"},
 		{HeaderZCStoreItemCount, 6, "ZC_NOTIFY_STOREITEM_COUNTINFO, packets.hpp:1044"},
 		{HeaderZCAddItemToStore, 58, "ZC_ADD_ITEM_TO_STORE 0x0B44, packets_struct.hpp:2367"},
 		{HeaderZCDeleteItemFromStore, 8, "ZC_DELETE_ITEM_FROM_STORE, packets.hpp:1037"},
@@ -90,17 +90,23 @@ func TestZCMenuListIsColonSeparated(t *testing.T) {
 	}
 }
 
-// TestStorageListRowSizes pins the two row widths the storage list carries:
-// NORMALITEM_INFO 34 and EQUIPITEM_INFO 68 bytes, measured with sizeof.
-func TestStorageListRowSizes(t *testing.T) {
-	normal, err := ZCStoreItemListNormal{InvType: InvTypeStorage, Items: []StorageItem{
-		{Index: 1, ItemID: 501, Type: 0, Amount: 10, Identified: 1},
+// TestItemListRowLayouts pins the two row widths and the offsets the lists
+// carry: NORMALITEM_INFO 34 and EQUIPITEM_INFO 68 bytes, measured with sizeof
+// against the fork's packed structs (packets_struct.hpp:418, :457).
+//
+//nolint:gocyclo // one assertion per wire field; splitting hides the layout
+func TestItemListRowLayouts(t *testing.T) {
+	normal, err := ZCItemListNormal{InvType: InvTypeStorage, Items: []ItemRow{
+		{Index: 1, ItemID: 501, Type: 0, Amount: 10, Identified: 1, WearState: 0x10},
 	}}.Encode()
 	if err != nil {
 		t.Fatalf("normal Encode: %v", err)
 	}
 	if want := 4 + 1 + NormalItemInfoSize; len(normal) != want {
 		t.Fatalf("normal list = %d bytes, want %d", len(normal), want)
+	}
+	if got := binary.LittleEndian.Uint16(normal[2:]); got != uint16(len(normal)) {
+		t.Fatalf("declared length = %d, want %d", got, len(normal))
 	}
 	if normal[4] != InvTypeStorage {
 		t.Fatalf("invType = %d, want %d", normal[4], InvTypeStorage)
@@ -114,9 +120,16 @@ func TestStorageListRowSizes(t *testing.T) {
 	if got := binary.LittleEndian.Uint16(normal[12:]); got != 10 {
 		t.Fatalf("row amount = %d, want 10", got)
 	}
+	// WearState@9 is the item's own equip mask (clif_item_normal).
+	if got := binary.LittleEndian.Uint32(normal[14:]); got != 0x10 {
+		t.Fatalf("row wear state = 0x%X, want 0x10", got)
+	}
+	if got := normal[38]; got != 1 {
+		t.Fatalf("row identified flag = %d, want 1", got)
+	}
 
-	equip, err := ZCStoreItemListEquip{InvType: InvTypeStorage, Items: []StorageItem{
-		{Index: 1, ItemID: 1201, Type: 5, Amount: 1, Identified: 1, Location: 2},
+	equip, err := ZCItemListEquip{InvType: InvTypeInventory, Items: []ItemRow{
+		{Index: 2, ItemID: 1201, Type: 5, Amount: 1, Identified: 1, Location: 2, WearState: 2, Sprite: 9},
 	}}.Encode()
 	if err != nil {
 		t.Fatalf("equip Encode: %v", err)
@@ -124,8 +137,21 @@ func TestStorageListRowSizes(t *testing.T) {
 	if want := 4 + 1 + EquipItemInfoSize; len(equip) != want {
 		t.Fatalf("equip list = %d bytes, want %d", len(equip), want)
 	}
+	if got := binary.LittleEndian.Uint16(equip[0:]); got != 0x0B39 {
+		t.Fatalf("equip list opcode = 0x%04X, want 0x0B39 (inventorylistequipType)", got)
+	}
+	// location@7, WearState@11, wItemSpriteNumber@37, refine@65, flag@67.
 	if got := binary.LittleEndian.Uint32(equip[12:]); got != 2 {
 		t.Fatalf("row location = %d, want 2", got)
+	}
+	if got := binary.LittleEndian.Uint32(equip[16:]); got != 2 {
+		t.Fatalf("row wear state = %d, want 2", got)
+	}
+	if got := binary.LittleEndian.Uint16(equip[42:]); got != 9 {
+		t.Fatalf("row sprite = %d, want 9", got)
+	}
+	if got := equip[72]; got != 1 {
+		t.Fatalf("row identified flag = %d, want 1", got)
 	}
 }
 

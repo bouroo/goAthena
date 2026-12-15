@@ -359,6 +359,13 @@ func (s *Server) handleLoadEnd(sess *gonet.Session, st *state) error {
 		return err
 	}
 	st.storage = storage
+	// clif_parse_LoadEndAck's order: the inventory list comes before the stand
+	// entry (clif_inventorylist, then weight, then clif_spawn), so the client
+	// draws the inventory pane from the first burst it ever sees. The stand
+	// entry and the area follow from the shard.
+	if err := s.sendInventoryList(sess, st.inv); err != nil {
+		return err
+	}
 	shard.AddPlayer(Player{
 		ID: st.accountID, CharID: st.charID, Name: st.char.Name,
 		Map: st.mapName, Sess: sess, Char: st.char, Inventory: st.inv,

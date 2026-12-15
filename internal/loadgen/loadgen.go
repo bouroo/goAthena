@@ -584,10 +584,15 @@ func mapStage(r *reader, o Options, cred credential, choice *charChoice) (net.Co
 	}
 
 	// The character appears when the client says the map finished loading
-	// (cmd/e2e/main.go:339-347).
+	// (cmd/e2e/main.go:339-347). clif_parse_LoadEndAck sends the inventory
+	// list first, framed by ZC_INVENTORY_START and ZC_INVENTORY_END.
 	if err := writeFrame(conn, protocol.HeaderCZLoadEndAck, nil); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("map load end: %w", err)
+	}
+	if err := drainItemList(r, conn); err != nil {
+		_ = conn.Close()
+		return nil, err
 	}
 	if opcode, _, err = readMapPacket(r, conn); err != nil {
 		_ = conn.Close()
@@ -598,6 +603,24 @@ func mapStage(r *reader, o Options, cred credential, choice *charChoice) (net.Co
 		return nil, fmt.Errorf("after CZ_LOAD_END_ACK: opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderZCNotifyStandEntry)
 	}
 	return conn, nil
+}
+
+// drainItemList reads one framed list: ZC_INVENTORY_START, its rows, then
+// ZC_INVENTORY_END.
+func drainItemList(r *reader, conn net.Conn) error {
+	for {
+		opcode, _, err := readMapPacket(r, conn)
+		if err != nil {
+			return fmt.Errorf("inventory list: %w", err)
+		}
+		switch opcode {
+		case protocol.HeaderZCInventoryEnd:
+			return nil
+		case protocol.HeaderZCInventoryStart, protocol.HeaderZCItemListNormal, protocol.HeaderZCItemListEquip:
+		default:
+			return fmt.Errorf("inventory list: unexpected opcode 0x%04X", opcode)
+		}
+	}
 }
 
 // holdConn keeps the map connection open for Duration. A positive Rate sends

@@ -404,3 +404,84 @@ func TestPlanPathStopsAtAWall(t *testing.T) {
 		}
 	})
 }
+
+// TestInventoryListOverTCP is the item-list leg's wire proof: the load-end
+// burst frames the inventory (ZC_INVENTORY_START / ZC_INVENTORY_END), the worn
+// Knife takes the EQUIPITEM_INFO row with its location and its own wear state,
+// and the potion stack takes the NORMALITEM_INFO row. Client indices are the
+// server slot + 2 (client_index, src/map/clif.cpp:122).
+//
+//nolint:gocyclo // one assertion per wire field; splitting hides the layout
+func TestInventoryListOverTCP(t *testing.T) {
+	rows := []persistence.Item{
+		{ID: 1, NameID: 1201, Amount: 1, Identify: 1, Equip: eqpHandR}, // Knife, worn
+		{ID: 2, NameID: 501, Amount: 7, Identify: 1},                   // Red Potion
+	}
+	gs, _ := m7Server(t, rows)
+	conn := dial(t, gs)
+	write(t, conn, protocol.HeaderCZEnter, czEnter(testAccountID, testCharID, testAuthCode, 1))
+	readPacket(t, conn) // ZC_ACCEPT_ENTER
+	for range statusBurstSize {
+		readPacket(t, conn)
+	}
+	write(t, conn, protocol.HeaderCZLoadEndAck, nil)
+
+	opcode, start := readPacket(t, conn)
+	if opcode != protocol.HeaderZCInventoryStart {
+		t.Fatalf("first list packet 0x%04X, want ZC_INVENTORY_START", opcode)
+	}
+	if start[0] != protocol.InvTypeInventory {
+		t.Fatalf("invType = %d, want %d (INVTYPE_INVENTORY)", start[0], protocol.InvTypeInventory)
+	}
+
+	var normal, equip []byte
+	for {
+		opcode, body := readPacket(t, conn)
+		switch opcode {
+		case protocol.HeaderZCItemListNormal:
+			normal = body
+		case protocol.HeaderZCItemListEquip:
+			equip = body
+		case protocol.HeaderZCInventoryEnd:
+			goto done
+		default:
+			t.Fatalf("list burst: unexpected opcode 0x%04X", opcode)
+		}
+	}
+done:
+	if len(normal) != 1+protocol.NormalItemInfoSize {
+		t.Fatalf("normal rows = %d bytes, want one row", len(normal))
+	}
+	// index@1 item@3 type@7 amount@8 wearState@10 flag@34
+	if got := binary.LittleEndian.Uint16(normal[1:]); got != 3 {
+		t.Fatalf("potion index = %d, want 3 (server slot 1 + 2)", got)
+	}
+	if got := binary.LittleEndian.Uint32(normal[3:]); got != 501 {
+		t.Fatalf("potion item = %d, want 501", got)
+	}
+	if got := binary.LittleEndian.Uint16(normal[8:]); got != 7 {
+		t.Fatalf("potion amount = %d, want 7", got)
+	}
+	if got := binary.LittleEndian.Uint32(normal[10:]); got != 0 {
+		t.Fatalf("potion wear state = %d, want 0 (not worn)", got)
+	}
+	if normal[34] != 1 {
+		t.Fatalf("potion identified flag = %d, want 1", normal[34])
+	}
+
+	if len(equip) != 1+protocol.EquipItemInfoSize {
+		t.Fatalf("equip rows = %d bytes, want one row", len(equip))
+	}
+	if got := binary.LittleEndian.Uint16(equip[1:]); got != 2 {
+		t.Fatalf("knife index = %d, want 2 (server slot 0 + 2)", got)
+	}
+	if got := binary.LittleEndian.Uint32(equip[3:]); got != 1201 {
+		t.Fatalf("knife item = %d, want 1201", got)
+	}
+	if got := binary.LittleEndian.Uint32(equip[8:]); got != eqpHandR {
+		t.Fatalf("knife location = 0x%X, want EQP_HAND_R", got)
+	}
+	if got := binary.LittleEndian.Uint32(equip[12:]); got != eqpHandR {
+		t.Fatalf("knife wear state = 0x%X, want the stored equip mask", got)
+	}
+}

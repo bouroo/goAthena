@@ -228,13 +228,15 @@ const (
 	// clif.cpp:3020; 0x0B08 and 0x0B0B).
 	HeaderZCInventoryStart uint16 = 0x0B08
 	HeaderZCInventoryEnd   uint16 = 0x0B0B
-	// HeaderZCStoreItemListNormal is storageListNormalType at this
-	// PACKETVER: 0x0B09 (packets_struct.hpp:164), variable length with an
-	// invType byte and NORMALITEM_INFO rows.
-	HeaderZCStoreItemListNormal uint16 = 0x0B09
-	// HeaderZCStoreItemListEquip is storageListEquipType: 0x0B0A
-	// (packets_struct.hpp:175), EQUIPITEM_INFO rows.
-	HeaderZCStoreItemListEquip uint16 = 0x0B0A
+	// HeaderZCItemListNormal is inventorylistnormalType == storageListNormalType
+	// at this PACKETVER: 0x0B09 (packets_struct.hpp:138, :168), variable length
+	// with an invType byte and NORMALITEM_INFO rows.
+	HeaderZCItemListNormal uint16 = 0x0B09
+	// HeaderZCItemListEquip is inventorylistequipType == storageListEquipType
+	// at PACKETVER_MAIN_NUM >= 20200916: 0x0B39 (packets_struct.hpp:149, :175),
+	// EQUIPITEM_INFO rows. The earlier 0x0B0A (and 0x0B0A's storage twin) is
+	// the 20181002..20200915 arm, not the live one.
+	HeaderZCItemListEquip uint16 = 0x0B39
 	// HeaderZCStoreItemCount is ZC_NOTIFY_STOREITEM_COUNTINFO (0x00F2,
 	// 6 bytes: amount u16, max u16; packets.hpp:1044).
 	HeaderZCStoreItemCount uint16 = 0x00F2

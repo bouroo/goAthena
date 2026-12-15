@@ -92,7 +92,7 @@ func (s *Shard) addToStorage(p *entity, row persistence.Item, clientIndex uint16
 	// storage_additem's packets first (the row, then the count when a new
 	// slot was taken), then pc_delitem's: the inventory shrink, its weight
 	// update, and only then the dialog packet storage_storageadd sends.
-	it := s.storageItem(slot, uint16(target+1)) //nolint:gosec // bounded by maxStorage
+	it := itemRow(s.items, slot, uint16(target+1)) //nolint:gosec // bounded by maxStorage
 	s.sendEncoded(p, protocol.ZCAddItemToStore{
 		Index: it.Index, Amount: amount, ItemID: slot.NameID, Type: it.Type,
 		Identified: it.Identified, Damaged: it.Damaged, Refine: it.Refine,
@@ -172,7 +172,7 @@ func (s *Shard) MoveFromStorage(accountID uint32, clientIndex uint16, amount int
 		s.refreshStats(p)
 
 		inv := p.inv[invIdx]
-		it := s.storageItem(inv, uint16(invIdx+2)) //nolint:gosec // bounded by maxInventory
+		it := itemRow(s.items, inv, uint16(invIdx+2)) //nolint:gosec // bounded by maxInventory
 		s.sendEncoded(p, protocol.ZCItemPickupAck{
 			Index:      it.Index,
 			Amount:     inv.Amount,
@@ -273,8 +273,10 @@ func (s *Shard) sendStoreCount(p *entity) {
 	})
 }
 
-// maxInventory is MAX_INVENTORY (src/common/mmo.hpp:96).
-const maxInventory = 100
+// maxInventory is MAX_INVENTORY: INVENTORY_BASE_SIZE 100 plus
+// INVENTORY_EXPANSION_SIZE 100 at PACKETVER_MAIN_NUM >= 20181031
+// (src/common/mmo.hpp:46-59), so 200.
+const maxInventory = 200
 
 // stackable reports whether an item merges into one row. The fork's
 // itemdb_isstackable2 is true for everything but equipment (and the few

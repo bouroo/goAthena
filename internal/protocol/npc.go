@@ -183,40 +183,49 @@ func (p ZCInventoryEnd) Encode() ([]byte, error) {
 	return out, nil
 }
 
-// StorageItem is one kafra row as the storage list carries it. The wire uses
-// two different row shapes: NORMALITEM_INFO (index, item id, type, count, wear
-// state, cards, expiry, flag) for stackable items and EQUIPITEM_INFO (adds
-// location, bind, sprite, options and refine) for the rest.
-type StorageItem struct {
-	// Index is the client's storage slot (server index + 1,
-	// client_storage_index, src/map/clif.cpp:130).
+// ItemRow is one item as the list packets carry it. The wire uses two different
+// row shapes: NORMALITEM_INFO for stackable items and EQUIPITEM_INFO for the
+// rest (itemdb_isstackable2, src/map/itemdb.cpp:4934: weapon, armor, pet egg,
+// pet armor, shadow gear and charm are not stackable).
+type ItemRow struct {
+	// Index is the client's slot: client_index is the server's inventory slot
+	// + 2, client_storage_index the server's storage slot + 1
+	// (src/map/clif.cpp:122-136).
 	Index      uint16
 	ItemID     uint32
 	Type       uint8
 	Amount     uint16
 	Identified uint8
 	Damaged    uint8
-	Location   uint32
-	Refine     uint8
+	// WearState is the item's own `id->equip` mask, the slots the database
+	// says it may occupy (clif_item_normal/clif_item_equip's `p->WearState`).
+	WearState uint32
+	// Location is EQUIPITEM_INFO's `location`, which clif_inventorylist
+	// fills from pc_equippoint: the slots this character may wear it in.
+	Location uint32
+	// Sprite is wItemSpriteNumber, the item's View when its mask intersects
+	// EQP_VISIBLE (clif_item_equip).
+	Sprite uint16
+	Refine uint8
 	// Equippable selects the EQUIPITEM_INFO row.
 	Equippable bool
 }
 
-// Row sizes of the two storage row types at PACKETVER 20250604.
+// Row sizes of the two item row types at PACKETVER 20250604 (compiled sizeof).
 const (
 	NormalItemInfoSize = 34
 	EquipItemInfoSize  = 68
 )
 
-// ZCStoreItemListNormal is 0x0B09: one variable-length packet of stackable
-// rows.
-type ZCStoreItemListNormal struct {
+// ZCItemListNormal is inventorylistnormalType == storageListNormalType
+// (0x0B09): one variable-length packet of stackable rows.
+type ZCItemListNormal struct {
 	InvType uint8
-	Items   []StorageItem
+	Items   []ItemRow
 }
 
 // Encode writes the packet including the opcode and the length prefix.
-func (p ZCStoreItemListNormal) Encode() ([]byte, error) {
+func (p ZCItemListNormal) Encode() ([]byte, error) {
 	body := make([]byte, 1+NormalItemInfoSize*len(p.Items))
 	body[0] = p.InvType
 	for i, it := range p.Items {
@@ -225,22 +234,24 @@ func (p ZCStoreItemListNormal) Encode() ([]byte, error) {
 		binary.LittleEndian.PutUint32(row[2:], it.ItemID)
 		row[6] = it.Type
 		binary.LittleEndian.PutUint16(row[7:], it.Amount)
-		// WearState@9 and the card slots@13 stay zero: a stored item is not
-		// worn and v1 carries no cards.
+		binary.LittleEndian.PutUint32(row[9:], it.WearState)
+		// The card slots@13 and HireExpireDate@29 stay zero: v1 carries no
+		// cards and rents nothing.
 		row[33] = it.Identified // Flag: IsIdentified bit
 	}
-	return EncodeFrame(HeaderZCStoreItemListNormal, body)
+	return EncodeFrame(HeaderZCItemListNormal, body)
 }
 
-// ZCStoreItemListEquip is 0x0B0A: one variable-length packet of equippable
+// ZCItemListEquip is inventorylistequipType == storageListEquipType (0x0B39 at
+// PACKETVER_MAIN_NUM >= 20200916): one variable-length packet of equippable
 // rows.
-type ZCStoreItemListEquip struct {
+type ZCItemListEquip struct {
 	InvType uint8
-	Items   []StorageItem
+	Items   []ItemRow
 }
 
 // Encode writes the packet including the opcode and the length prefix.
-func (p ZCStoreItemListEquip) Encode() ([]byte, error) {
+func (p ZCItemListEquip) Encode() ([]byte, error) {
 	body := make([]byte, 1+EquipItemInfoSize*len(p.Items))
 	body[0] = p.InvType
 	for i, it := range p.Items {
@@ -249,11 +260,15 @@ func (p ZCStoreItemListEquip) Encode() ([]byte, error) {
 		binary.LittleEndian.PutUint32(row[2:], it.ItemID)
 		row[6] = it.Type
 		binary.LittleEndian.PutUint32(row[7:], it.Location)
-		// WearState@11 and the card slots@15 stay zero.
+		binary.LittleEndian.PutUint32(row[11:], it.WearState)
+		// The card slots@15, HireExpireDate@31 and bindOnEquipType@35 stay
+		// zero; wItemSpriteNumber@37 is the visible slot's sprite.
+		binary.LittleEndian.PutUint16(row[37:], it.Sprite)
+		// option_count@39 is 0: v1 has no random options.
 		row[65] = it.Refine
 		row[67] = it.Identified // Flag: IsIdentified bit
 	}
-	return EncodeFrame(HeaderZCStoreItemListEquip, body)
+	return EncodeFrame(HeaderZCItemListEquip, body)
 }
 
 // ZCStoreItemCount is ZC_NOTIFY_STOREITEM_COUNTINFO (0x00F2): the used slots

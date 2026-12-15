@@ -119,6 +119,8 @@ func TestHandoffReentersOnTheTargetShard(t *testing.T) {
 		readPacket(t, connB)
 	}
 	write(t, connB, protocol.HeaderCZLoadEndAck, nil)
+	// clif_parse_LoadEndAck sends the inventory list before clif_spawn.
+	readItemList(t, connB)
 	if opcode, _ := readPacket(t, connB); opcode != protocol.HeaderZCNotifyStandEntry {
 		t.Fatalf("shard B: after CZ_LOAD_END_ACK opcode = 0x%04X, want the stand entry", opcode)
 	}

@@ -76,8 +76,8 @@ var outgoingLengths = map[uint16]int{
 	// the end frame and the count line.
 	HeaderZCInventoryStart:      -1,
 	HeaderZCInventoryEnd:        4,
-	HeaderZCStoreItemListNormal: -1,
-	HeaderZCStoreItemListEquip:  -1,
+	HeaderZCItemListNormal:      -1,
+	HeaderZCItemListEquip:       -1,
 	HeaderZCStoreItemCount:      6,
 	HeaderZCAddItemToStore:      58,
 	HeaderZCDeleteItemFromStore: 8,
