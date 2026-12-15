@@ -75,7 +75,8 @@ func (s *LoginServer) Handle(ctx context.Context, sess *gonet.Session, f protoco
 	switch f.Opcode {
 	case protocol.HeaderCAReqHash:
 		return s.handleReqHash(sess, st)
-	case protocol.HeaderCALogin, protocol.HeaderCALogin2, protocol.HeaderCALogin3, protocol.HeaderCALogin4:
+	case protocol.HeaderCALogin, protocol.HeaderCALoginPCBang, protocol.HeaderCALoginChannel,
+		protocol.HeaderCALogin2, protocol.HeaderCALogin3, protocol.HeaderCALogin4:
 		return s.handleLogin(ctx, sess, st, f)
 	case protocol.HeaderCAConnectInfoChanged:
 		// The client reports a network change. rAthena only logs it.
@@ -204,6 +205,23 @@ func loginRequest(f protocol.Frame, salt string) (Request, error) {
 	switch f.Opcode {
 	case protocol.HeaderCALogin:
 		p, err := protocol.DecodeCALogin(f.Body)
+		if err != nil {
+			return Request{}, err
+		}
+		return Request{UserID: p.Username, Password: p.Password, Mode: PasswordPlain, Salt: salt}, nil
+	// CA_LOGIN_PCBANG and CA_LOGIN_CHANNEL are the same clear-text request
+	// with the client's ip/mac (and is_gravity) appended: the fork's
+	// logclif_parse_reqauth_raw template reads only name, password and client
+	// type from every one of the three (src/login/loginclif.cpp:266-283), so
+	// the tails are decoded and dropped.
+	case protocol.HeaderCALoginPCBang:
+		p, err := protocol.DecodeCALoginPCBang(f.Body)
+		if err != nil {
+			return Request{}, err
+		}
+		return Request{UserID: p.Username, Password: p.Password, Mode: PasswordPlain, Salt: salt}, nil
+	case protocol.HeaderCALoginChannel:
+		p, err := protocol.DecodeCALoginChannel(f.Body)
 		if err != nil {
 			return Request{}, err
 		}
