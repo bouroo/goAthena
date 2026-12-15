@@ -11,8 +11,8 @@ transcribed by hand, and the legacy database schema is the fork's own
 ## Status
 
 Scaffold, protocol kernel, persistence, game-data readers, the login, char and
-map roles, the world simulation (AOI, combat, inventory, NPC scripts) and the
-cross-shard handoff are done. Hardening has landed on the working tree:
+map roles, the world simulation (AOI, combat, inventory including the item-list
+burst and level-up, NPC scripts) and the cross-shard handoff are done. Hardening has landed on the working tree:
 OpenTelemetry frame spans and Prometheus metrics, per-connection net limits, a
 load generator and Kubernetes manifests. See `.kilo/plans/` and
 `docs/handoff.md`.
@@ -32,7 +32,7 @@ load generator and Kubernetes manifests. See `.kilo/plans/` and
 | `internal/mapcache` | Reader for `db/pre-re/map_cache.dat`. |
 | `internal/auth` | Login role: credential check, session mint. |
 | `internal/char` | Char role: character list, creation, deletion. |
-| `internal/world` | Map role: enter, status burst, entities, AOI, tick, combat, NPCs, shard handoff. |
+| `internal/world` | Map role: enter, status and item-list bursts, entities, AOI, tick, combat, level-up, NPCs, shard handoff. |
 | `internal/session` | The login-to-char handoff, in memory or in Valkey. |
 | `internal/zone` | Which map server serves which map. |
 | `internal/loadgen` | The load generator's session flow and latency summary. |

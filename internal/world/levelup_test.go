@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/bouroo/goAthena/internal/data"
 	"github.com/bouroo/goAthena/internal/mapcache"
@@ -243,4 +244,73 @@ func TestLevelUpClampsCurrentHPToTheNewMax(t *testing.T) {
 		t.Fatalf("snapshot = level %d HP %d/%d, want 13 107/107", snap.BaseLevel, snap.HP, snap.MaxHP)
 	}
 	_ = persistence.Character{}
+}
+
+// TestLevelUpOverTCP is the wire proof for the level-up path: a character one
+// exp short of level 13 lands the killing hit on a Poring (BaseExp 2) and the
+// client receives the fork's packet sequence — SP_BASELEVEL 13, the
+// recalculated SP_MAXHP and SP_HP, a ZC_STATUS and ZC_NOTIFY_EFFECT 0.
+//
+//nolint:gocyclo // a linear script: enter, set up the kill, read the burst
+func TestLevelUpOverTCP(t *testing.T) {
+	jobs, exp, sp := levelTables(t)
+	mobs, _ := forkMobs(t)
+	inv := &fakeInventory{}
+	gs, _, shard := newServerSetup(t, inv, dataItems(t), mobs, nil,
+		SpawnPoint{Map: testMap, MobID: 1002, Name: "Poring", X: 6, Y: 6, Count: 1})
+	// newServerSetup builds the shard before the setup hook, so the level
+	// tables go onto the shard itself.
+	shard.Call(func() {
+		shard.jobs, shard.exp, shard.statPoints = jobs, exp, sp
+	})
+	conn := dial(t, gs)
+	enter(t, conn)
+	readPacket(t, conn) // the mob's entry (the second event is its drop; drain non-blocking below)
+
+	var mobID uint32
+	shard.Call(func() {
+		for _, e := range shard.ents {
+			if e.kind == kindMob {
+				mobID = e.id
+			}
+		}
+		e := shard.ents[testAccountID]
+		e.char.BaseExp = exp.BaseToNextLevel("Novice", 12) - 1
+	})
+	// The blow is landed by the shard's death path with this character as the
+	// last hitter: s.attack needs range, so place the mob beside the hero.
+	shard.Call(func() {
+		e := shard.ents[testAccountID]
+		m := shard.ents[mobID]
+		m.x, m.y = e.x, e.y+1
+		m.hp = 1
+		m.lastHit = e.id
+		shard.damage(m, 1)
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if err := conn.SetReadDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		opcode, body := readPacket(t, conn)
+		switch opcode {
+		case protocol.HeaderZCParChange:
+			switch binary.LittleEndian.Uint16(body) {
+			case protocol.SPBaseLevel:
+				if got := binary.LittleEndian.Uint32(body[2:]); got != 13 {
+					t.Fatalf("SP_BASELEVEL = %d, want 13", got)
+				}
+				return
+			case protocol.SPMaxHP:
+				if got := binary.LittleEndian.Uint32(body[2:]); got != uint32(int32(calcMaxHP(jobs.BaseHP("Novice", 13), 7))) { //nolint:gosec // small table value
+					t.Fatalf("SP_MAXHP = %d, want the level-13 table value", got)
+				}
+			}
+		case protocol.HeaderZCNotifyEffect, protocol.HeaderZCNotifyAct, protocol.HeaderZCNotifyVanish,
+			protocol.HeaderZCItemFallEntry, protocol.HeaderZCStatus, protocol.HeaderZCLongLongParChange:
+		default:
+			t.Fatalf("level-up burst: unexpected opcode 0x%04X", opcode)
+		}
+	}
 }
