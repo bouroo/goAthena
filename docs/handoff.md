@@ -147,6 +147,8 @@ enters at whatever position the previous run saved, so the M8 NPC leg walks to
 
 ```
 status: atk 19..19 def 2 hit 2 flee 2 cri 1 aspd 647
+inventory: 3 rows
+stand entry: E2EHero at 200,200 (104 bytes)
 area: mob Poring (#...) at ...,...
 combat: you->mob hit 19 (sum 19)
 combat: mob->you hit 6 (sum 19)
