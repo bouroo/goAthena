@@ -169,6 +169,10 @@ const (
 	// HeaderZCStatus is ZC_STATUS (0x00BD, 44 bytes; packets.hpp:909-939):
 	// the status window's stat, attack, defence, HIT/FLEE/CRIT and ASPD block.
 	HeaderZCStatus uint16 = 0x00BD
+	// HeaderZCNotifyEffect is ZC_NOTIFY_EFFECT (0x019B, 10 bytes: aid u32,
+	// effectId u32; src/map/packets.hpp:1120-1125), which clif_misceffect
+	// sends to AREA for a level-up.
+	HeaderZCNotifyEffect uint16 = 0x019B
 	// --- M8: NPC dialog, kafra storage, warps ---
 
 	// HeaderCZContactNPC is CZ_CONTACTNPC (0x0090, 7 bytes: int16 opcode,

@@ -56,6 +56,8 @@ var outgoingLengths = map[uint16]int{
 	HeaderZCItemPickupAck:    70,
 	// ZC_STATUS is 44 bytes: 2 opcode + 2 point + 12 stat/need bytes + 14 i16.
 	HeaderZCStatus: StatusSize,
+	// ZC_NOTIFY_EFFECT is 10 bytes: 2 opcode + 4 aid + 4 effectId.
+	HeaderZCNotifyEffect: 10,
 	// ZC_USE_ITEM_ACK2 (15), ZC_REQ_WEAR_EQUIP_ACK (11) and
 	// ZC_REQ_TAKEOFF_EQUIP_ACK (9), each measured with sizeof against the
 	// fork's packed structs.

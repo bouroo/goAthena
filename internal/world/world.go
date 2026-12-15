@@ -85,8 +85,12 @@ type Server struct {
 	Jobs  *data.JobStats
 	Items *data.Items
 	// Exp answers the next level's requirement for SP_NEXTBASEEXP and
-	// SP_NEXTJOBEXP. Nil leaves both at 0.
+	// SP_NEXTJOBEXP, and drives the level-up loop. Nil leaves both at 0 and
+	// never levels a character up.
 	Exp *data.ExpTable
+	// StatPoints is statpoint.yml: the status points a base level-up grants.
+	// Nil grants none.
+	StatPoints *data.StatPoints
 	// Inventory is the repository a pickup persists the item through.
 	Inventory Inventory
 	// Storage is the kafra repository: an account's stored rows.

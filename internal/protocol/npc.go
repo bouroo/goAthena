@@ -361,3 +361,28 @@ func (p ZCDeleteItemFromBody) Encode() ([]byte, error) {
 	binary.LittleEndian.PutUint16(out[6:], uint16(p.Count)) //nolint:gosec // signed by design
 	return out, nil
 }
+
+// e_notify_effect values the map role sends (src/map/clif.hpp:805-812).
+const (
+	// NotifyEffectBaseLevelUp is NOTIFYEFFECT_BASE_LEVEL_UP.
+	NotifyEffectBaseLevelUp uint32 = 0
+	// NotifyEffectJobLevelUp is NOTIFYEFFECT_JOB_LEVEL_UP.
+	NotifyEffectJobLevelUp uint32 = 1
+)
+
+// ZCNotifyEffect is PACKET_ZC_NOTIFY_EFFECT (0x019B, 10 bytes: aid@2 and
+// effectId@6; src/map/packets.hpp:1120-1125). clif_misceffect sends it with
+// AREA, so the whole view sees the level-up sparkle.
+type ZCNotifyEffect struct {
+	AID      uint32
+	EffectID uint32
+}
+
+// Encode writes the packet including its 2-byte opcode.
+func (p ZCNotifyEffect) Encode() ([]byte, error) {
+	out := make([]byte, 10)
+	putLE16(out, HeaderZCNotifyEffect)
+	binary.LittleEndian.PutUint32(out[2:], p.AID)
+	binary.LittleEndian.PutUint32(out[6:], p.EffectID)
+	return out, nil
+}

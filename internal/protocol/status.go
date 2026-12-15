@@ -30,6 +30,15 @@ const (
 	SPNextBaseExp uint16 = 22
 	SPNextJobExp  uint16 = 23
 	SPJobLevel    uint16 = 55
+	// The derived status values clif_updatestatus reports after a status
+	// recalculation (enum _sp, src/map/map.hpp:509-510).
+	SPAtk1     uint16 = 41
+	SPAtk2     uint16 = 42
+	SPHit      uint16 = 49
+	SPFlee1    uint16 = 50
+	SPFlee2    uint16 = 51
+	SPCritical uint16 = 52
+	SPASPD     uint16 = 53
 )
 
 // DefaultWalkSpeed is DEFAULT_WALK_SPEED from src/common/mmo.hpp.
