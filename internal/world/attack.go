@@ -293,11 +293,15 @@ func (s *Shard) grantExp(killer, mob *entity) {
 }
 
 // gainBaseExp is pc_gainexp's Base EXP half: add, then pc_checkbaselevelup's
-// loop (src/map/pc.cpp:8313). Each level consumes the current requirement,
-// caps the overcarry at requirement-1 (multi_level_up_base 0 means the cap
-// applies from level 1, exp.conf:24), adds the stat points of the level just
-// left (pc_gets_status_point, pc.cpp:8327), increments the level, and repeats
-// while the remainder still covers the next requirement.
+// loop (src/map/pc.cpp:8313). Each level consumes the current requirement and
+// adds the stat points of the level just left (pc_gets_status_point,
+// pc.cpp:8327), then the loop continues while the remainder still covers the
+// next requirement. The overcarry cap the fork carries (`next-1`) applies only
+// when `battle_config.multi_level_up` is off or the level is past
+// `multi_level_up_base`; conf/battle/exp.conf:19-25 ships multi_level_up: yes
+// and multi_level_up_base: 0 (unlimited), so the cap never fires and one grant
+// can raise several levels. Reaching the max level clamps the remainder to
+// MAX_LEVEL_BASE_EXP (99999999, pc.cpp:8332).
 //
 // The packet order is the fork's (pc.cpp:8348-8357): SP_STATUSPOINT,
 // SP_BASELEVEL, SP_BASEEXP, SP_NEXTBASEEXP, then status_calc_pc's diff burst
@@ -307,10 +311,16 @@ func (s *Shard) grantExp(killer, mob *entity) {
 //
 //nolint:gocyclo // one diff per packet the fork re-sends; splitting hides the order
 func (s *Shard) gainBaseExp(e *entity, amount uint64) {
-	e.char.BaseExp = min64(e.char.BaseExp+amount, maxExp)
 	ch := &e.char
 	job := data.JobName(ch.Class)
 	maxBase := s.maxBaseLevel(job)
+	if int(ch.BaseLevel) >= maxBase {
+		// pc_gainexp clamps an already-max-level character's total to
+		// MAX_LEVEL_BASE_EXP (pc.cpp:8552).
+		ch.BaseExp = min64(ch.BaseExp+amount, maxLevelBaseExp)
+	} else {
+		ch.BaseExp = min64(ch.BaseExp+amount, maxExp)
+	}
 	levels := 0
 	for {
 		next := s.expToNextBase(job, int(ch.BaseLevel))
@@ -318,12 +328,13 @@ func (s *Shard) gainBaseExp(e *entity, amount uint64) {
 			break
 		}
 		ch.BaseExp -= next
-		if ch.BaseExp > next-1 {
-			ch.BaseExp = next - 1
-		}
 		ch.StatusPoint += s.statPoints.Gain(int(ch.BaseLevel))
 		ch.BaseLevel++
 		levels++
+		if int(ch.BaseLevel) >= maxBase {
+			ch.BaseExp = min64(ch.BaseExp, maxLevelBaseExp)
+			break
+		}
 	}
 	if levels == 0 {
 		s.sendLongLong(e, protocol.SPBaseExp, int64(ch.BaseExp)) //nolint:gosec // capped at maxExp
@@ -375,15 +386,23 @@ func (s *Shard) gainBaseExp(e *entity, amount uint64) {
 }
 
 // gainJobExp is the Job EXP half: pc_checkjoblevelup (src/map/pc.cpp:8386)
-// consumes the job requirement, grants one skill point per job level and caps
-// the overcarry the same way. Job level does not move the HP/SP table, so the
-// fork's status_calc_pc emits nothing; it ends with clif_misceffect's
-// ZC_NOTIFY_EFFECT 1 to the area.
+// consumes the job requirement and grants one skill point per job level. With
+// conf/battle/exp.conf's shipped multi_level_up: yes the remainder carries and
+// the loop continues; at the max job level the remainder is clamped to
+// MAX_LEVEL_JOB_EXP (999999999, pc.cpp:8406). Job level does not move the
+// HP/SP table, so the fork's status_calc_pc emits nothing; it ends with
+// clif_misceffect's ZC_NOTIFY_EFFECT 1 to the area.
 func (s *Shard) gainJobExp(e *entity, amount uint64) {
-	e.char.JobExp = min64(e.char.JobExp+amount, maxExp)
 	ch := &e.char
 	job := data.JobName(ch.Class)
 	maxJob := s.maxJobLevel(job)
+	if int(ch.JobLevel) >= maxJob {
+		// pc_gainexp clamps an already-max-level character's total to
+		// MAX_LEVEL_JOB_EXP (pc.cpp:8558).
+		ch.JobExp = min64(ch.JobExp+amount, maxLevelJobExp)
+	} else {
+		ch.JobExp = min64(ch.JobExp+amount, maxExp)
+	}
 	levels := 0
 	for {
 		next := s.expToNextJob(job, int(ch.JobLevel))
@@ -391,12 +410,13 @@ func (s *Shard) gainJobExp(e *entity, amount uint64) {
 			break
 		}
 		ch.JobExp -= next
-		if ch.JobExp > next-1 {
-			ch.JobExp = next - 1
-		}
 		ch.JobLevel++
 		ch.SkillPoint++
 		levels++
+		if int(ch.JobLevel) >= maxJob {
+			ch.JobExp = min64(ch.JobExp, maxLevelJobExp)
+			break
+		}
 	}
 	if levels == 0 {
 		s.sendLongLong(e, protocol.SPJobExp, int64(ch.JobExp)) //nolint:gosec // capped at maxExp
@@ -494,12 +514,20 @@ func (s *Shard) expToNextBase(job string, level int) uint64 {
 	if s.exp == nil {
 		return 0
 	}
+	if level >= s.maxBaseLevel(job) {
+		// pc_nextbaseexp returns MAX_LEVEL_BASE_EXP at max level (pc.cpp:8714).
+		return maxLevelBaseExp
+	}
 	return s.exp.BaseToNextLevel(job, level)
 }
 
 func (s *Shard) expToNextJob(job string, level int) uint64 {
 	if s.exp == nil {
 		return 0
+	}
+	if level >= s.maxJobLevel(job) {
+		// pc_nextjobexp returns MAX_LEVEL_JOB_EXP at max job level (pc.cpp:8736).
+		return maxLevelJobExp
 	}
 	return s.exp.JobToNextLevel(job, level)
 }
@@ -524,6 +552,14 @@ func (s *Shard) maxJobLevel(job string) int {
 // maxExp is MAX_EXP at PACKETVER >= 20170830: INT64_MAX
 // (src/config/const.hpp:65). The earlier 32-bit cap was the pre-20170830 arm.
 const maxExp uint64 = 1<<63 - 1
+
+// maxLevelBaseExp and maxLevelJobExp are MAX_LEVEL_BASE_EXP / MAX_LEVEL_JOB_EXP
+// (src/config/const.hpp:73-75): the exp a max-level character's total is
+// clamped to.
+const (
+	maxLevelBaseExp uint64 = 99999999
+	maxLevelJobExp  uint64 = 999999999
+)
 
 func min64(a, b uint64) uint64 {
 	if a < b {

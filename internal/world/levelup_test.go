@@ -92,7 +92,8 @@ func drainPackets(sess *gonet.Session) [][]byte {
 
 // TestBaseLevelUpRereadsHPAndSP is pc_checkbaselevelup's proof: a base level
 // from 12 to 13 consumes job_exp.yml's requirement for level 12 (Novice: 413),
-// caps overcarry at next-1, adds statpoint.yml's 13->14 delta (95-90 = 5), and
+// keeps the 47 overcarry (multi_level_up: yes is the shipped default,
+// exp.conf:19-25), adds statpoint.yml's 13->14 delta (95-90 = 5), and
 // re-reads job_basepoints.yml: Novice level 13's BaseHp is 100, times
 // (1 + VIT 7*0.01) = 107, truncated. Level 12 was 95 * 1.07 = 101.65 -> 101.
 //
@@ -101,8 +102,7 @@ func TestBaseLevelUpRereadsHPAndSP(t *testing.T) {
 	s, e, out := levelShard(t)
 
 	need := s.exp.BaseToNextLevel("Novice", 12)
-	// A grant that crosses exactly one threshold and leaves 47 over, which is
-	// below requirement-1, so the overcarry cap does not bite.
+	// A grant that crosses one threshold and leaves 47 over.
 	grant := need + 47
 	s.Call(func() {
 		e.char.BaseExp = 0
@@ -312,5 +312,74 @@ func TestLevelUpOverTCP(t *testing.T) {
 		default:
 			t.Fatalf("level-up burst: unexpected opcode 0x%04X", opcode)
 		}
+	}
+}
+
+// TestBaseLevelUpKeepsOvercarryAcrossLevels is the multi_level_up: yes proof:
+// a grant large enough for several levels carries the remainder through each
+// threshold (no next-1 cap) and can raise several levels in one go.
+func TestBaseLevelUpKeepsOvercarryAcrossLevels(t *testing.T) {
+	s, e, _ := levelShard(t)
+	need12 := s.exp.BaseToNextLevel("Novice", 12)
+	need13 := s.exp.BaseToNextLevel("Novice", 13)
+	if need12 == 0 || need13 == 0 {
+		t.Skip("job_exp.yml has no Novice requirements past 13")
+	}
+	s.Call(func() {
+		e.char.BaseExp = 0
+		s.gainBaseExp(e, need12+need13+7)
+	})
+	if e.char.BaseLevel != 14 {
+		t.Fatalf("BaseLevel = %d, want 14 (two levels from one grant)", e.char.BaseLevel)
+	}
+	if e.char.BaseExp != 7 {
+		t.Fatalf("BaseExp = %d, want 7 carried across both levels", e.char.BaseExp)
+	}
+	// statpoint.yml: level 13's total 95 (90 + 5), level 14's delta.
+	wantPoints := s.statPoints.Gain(12) + s.statPoints.Gain(13)
+	if e.char.StatusPoint != wantPoints {
+		t.Fatalf("StatusPoint = %d, want %d", e.char.StatusPoint, wantPoints)
+	}
+}
+
+// TestMaxLevelClampsExp: at the last level a grant clamps the total to
+// MAX_LEVEL_BASE_EXP (99999999, const.hpp:73) and keeps the level.
+func TestMaxLevelClampsExp(t *testing.T) {
+	s, e, _ := levelShard(t)
+	job := data.JobName(e.char.Class)
+	maxBase := s.maxBaseLevel(job)
+	if maxBase <= 0 {
+		t.Skip("no base level cap")
+	}
+	s.Call(func() {
+		e.char.BaseLevel = uint16(maxBase) //nolint:gosec // the level cap is well below uint16
+		e.char.BaseExp = 0
+		s.gainBaseExp(e, 2*maxLevelBaseExp)
+	})
+	if int(e.char.BaseLevel) != maxBase {
+		t.Fatalf("BaseLevel = %d, want cap at %d", e.char.BaseLevel, maxBase)
+	}
+	if e.char.BaseExp != maxLevelBaseExp {
+		t.Fatalf("BaseExp = %d, want clamp to %d", e.char.BaseExp, maxLevelBaseExp)
+	}
+}
+
+// TestJobLevelUpKeepsOvercarryAcrossLevels: the job half carries overcarry too.
+func TestJobLevelUpKeepsOvercarryAcrossLevels(t *testing.T) {
+	s, e, _ := levelShard(t)
+	need1 := s.exp.JobToNextLevel("Novice", 1)
+	need2 := s.exp.JobToNextLevel("Novice", 2)
+	if need1 == 0 || need2 == 0 {
+		t.Skip("job_exp.yml has no Novice job requirements past 2")
+	}
+	s.Call(func() {
+		e.char.JobExp = 0
+		s.gainJobExp(e, need1+need2+3)
+	})
+	if e.char.JobLevel != 3 {
+		t.Fatalf("JobLevel = %d, want 3 (two levels from one grant)", e.char.JobLevel)
+	}
+	if e.char.JobExp != 3 {
+		t.Fatalf("JobExp = %d, want 3 carried across both levels", e.char.JobExp)
 	}
 }
