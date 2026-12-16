@@ -532,26 +532,42 @@ func (s *Shard) expToNextJob(job string, level int) uint64 {
 	return s.exp.JobToNextLevel(job, level)
 }
 
+// maxBaseLevel is JobDatabase::get_maxBaseLv. The cap lives in job_stats.yml
+// in the fork (pc.cpp:14130-14160) but the shipped pre-re table names it only
+// in job_exp.yml, on the same row that carries the BaseExp curve (Novice: 99,
+// job_exp.yml:141), so the tighter of the two wins. Both loaders default to
+// MAX_LEVEL 275 when no row names a cap.
 func (s *Shard) maxBaseLevel(job string) int {
+	if s.jobs == nil && s.exp == nil {
+		return maxLevel
+	}
+	level := maxLevel
 	if s.jobs != nil {
-		return s.jobs.MaxBaseLevel(job)
+		level = min(level, s.jobs.MaxBaseLevel(job))
 	}
 	if s.exp != nil {
-		return s.exp.MaxBaseLevel(job)
+		level = min(level, s.exp.MaxBaseLevel(job))
 	}
-	return 275
+	return level
 }
 
+// maxJobLevel is JobDatabase::get_maxJobLv: only the job_db rows (source of
+// our ExpTable) name it; job_stats.yml in pre-re does not (Novice: 10,
+// job_exp.yml:567).
 func (s *Shard) maxJobLevel(job string) int {
 	if s.exp != nil {
 		return s.exp.MaxJobLevel(job)
 	}
-	return 275
+	return maxLevel
 }
 
 // maxExp is MAX_EXP at PACKETVER >= 20170830: INT64_MAX
 // (src/config/const.hpp:65). The earlier 32-bit cap was the pre-20170830 arm.
 const maxExp uint64 = 1<<63 - 1
+
+// maxLevel is MAX_LEVEL (src/map/map.hpp:78): the fallback when the tables
+// name no cap.
+const maxLevel = 275
 
 // maxLevelBaseExp and maxLevelJobExp are MAX_LEVEL_BASE_EXP / MAX_LEVEL_JOB_EXP
 // (src/config/const.hpp:73-75): the exp a max-level character's total is

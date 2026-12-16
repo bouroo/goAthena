@@ -342,14 +342,15 @@ func TestBaseLevelUpKeepsOvercarryAcrossLevels(t *testing.T) {
 	}
 }
 
-// TestMaxLevelClampsExp: at the last level a grant clamps the total to
-// MAX_LEVEL_BASE_EXP (99999999, const.hpp:73) and keeps the level.
+// TestMaxLevelClampsExp uses the shipped cap: job_exp.yml:141 caps Novice at
+// base level 99, so a grant past it clamps the total to MAX_LEVEL_BASE_EXP
+// (99999999, const.hpp:73) and keeps the level.
 func TestMaxLevelClampsExp(t *testing.T) {
 	s, e, _ := levelShard(t)
 	job := data.JobName(e.char.Class)
 	maxBase := s.maxBaseLevel(job)
-	if maxBase <= 0 {
-		t.Skip("no base level cap")
+	if maxBase != 99 {
+		t.Skipf("job_exp.yml's Novice cap = %d, this test wants 99", maxBase)
 	}
 	s.Call(func() {
 		e.char.BaseLevel = uint16(maxBase) //nolint:gosec // the level cap is well below uint16
@@ -361,6 +362,10 @@ func TestMaxLevelClampsExp(t *testing.T) {
 	}
 	if e.char.BaseExp != maxLevelBaseExp {
 		t.Fatalf("BaseExp = %d, want clamp to %d", e.char.BaseExp, maxLevelBaseExp)
+	}
+	// pc_nextbaseexp at max level reports MAX_LEVEL_BASE_EXP (pc.cpp:8714).
+	if got := s.expToNextBase(job, maxBase); got != maxLevelBaseExp {
+		t.Fatalf("next base exp at the cap = %d, want %d", got, maxLevelBaseExp)
 	}
 }
 
