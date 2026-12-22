@@ -13,6 +13,7 @@ type Handoff struct {
 	CharID    uint32
 	Map       string
 	X, Y      uint16
+	Revive    bool
 	Sess      *gonetSession
 }
 
@@ -27,7 +28,7 @@ type Handoff struct {
 // is written would be placed on the stale cell.
 func (s *Server) redirect(h Handoff) {
 	if h.Sess == nil || s.Characters == nil || s.Zones == nil {
-		s.log().Warn("world: script warp refused, the shard has no zone directory or repository",
+		s.log().Warn("world: shard handoff refused, the shard has no zone directory or repository",
 			"map", h.Map, "account", h.AccountID)
 		return
 	}
@@ -41,17 +42,17 @@ func (s *Server) redirect(h Handoff) {
 	ep, found, err := s.Zones.Endpoint(s.context(), h.Map)
 	switch {
 	case err != nil:
-		s.log().Warn("world: script warp refused, the zone directory failed",
+		s.log().Warn("world: shard handoff refused, the zone directory failed",
 			"map", h.Map, "account", h.AccountID, "err", err)
 		return
 	case !found:
-		s.log().Warn("world: script warp refused, no shard serves this map",
+		s.log().Warn("world: shard handoff refused, no shard serves this map",
 			"map", h.Map, "account", h.AccountID)
 		return
 	}
 	ip, ok := ep.IPv4()
 	if !ok {
-		s.log().Warn("world: script warp refused, the zone endpoint is not an ipv4 address",
+		s.log().Warn("world: shard handoff refused, the zone endpoint is not an ipv4 address",
 			"map", h.Map, "endpoint", ep.Addr(), "account", h.AccountID)
 		return
 	}
@@ -60,7 +61,7 @@ func (s *Server) redirect(h Handoff) {
 		return
 	}
 	s.log().Info("world: shard handoff", "account", h.AccountID, "char", h.CharID,
-		"map", h.Map, "x", h.X, "y", h.Y, "endpoint", ep.Addr())
+		"map", h.Map, "x", h.X, "y", h.Y, "revive", h.Revive, "endpoint", ep.Addr())
 }
 
 // publishHandoff saves the destination row, removes the player from this shard
@@ -84,6 +85,9 @@ func (s *Server) publishHandoff(st *state, h Handoff, ip [4]byte, port uint16) (
 	if !found {
 		st.handoffMu.Unlock()
 		return false, false
+	}
+	if h.Revive {
+		ch.HP = max(ch.MaxHP, 1)
 	}
 	ch.LastMap, ch.LastX, ch.LastY = h.Map, h.X, h.Y
 	if err := s.Characters.Save(s.context(), ch); err != nil {

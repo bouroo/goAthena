@@ -43,9 +43,12 @@ type Shard struct {
 	mobs  *data.Mobs
 	items *data.Items
 	jobs  *data.JobStats
-	// exp answers SP_NEXTBASEEXP/SP_NEXTJOBEXP. Nil leaves both at 0.
+	// exp answers SP_NEXTBASEEXP/SP_NEXTJOBEXP and the level-up loop's
+	// requirements. Nil leaves both at 0 and never levels a character up.
 	exp *data.ExpTable
-	log *slog.Logger
+	// statPoints is statpoint.yml's cumulative table. Nil grants none.
+	statPoints *data.StatPoints
+	log        *slog.Logger
 
 	respawnMS  int64
 	dropItem   uint32
@@ -99,7 +102,10 @@ type ShardConfig struct {
 	Jobs *data.JobStats
 	// Exp answers the next level's requirement. Nil leaves both at 0.
 	Exp *data.ExpTable
-	Log *slog.Logger
+	// StatPoints is statpoint.yml: the status points a level-up grants. Nil
+	// grants none, which is what a tree without the file reports.
+	StatPoints *data.StatPoints
+	Log        *slog.Logger
 	// ManualTicks keeps run's ticker off, so a test drives Advance itself.
 	ManualTicks bool
 	// Debug enables the owner-goroutine assertion.
@@ -136,6 +142,7 @@ func newShard(cfg ShardConfig) *Shard {
 		items:      cfg.Items,
 		jobs:       cfg.Jobs,
 		exp:        cfg.Exp,
+		statPoints: cfg.StatPoints,
 		log:        cfg.Log,
 		respawnMS:  cfg.RespawnMS,
 		dropItem:   cfg.DropItem,

@@ -94,3 +94,22 @@ func (p Provider) Shutdown(ctx context.Context) error {
 	}
 	return firstErr
 }
+
+// InjectTraceParent serializes the span context in ctx as a W3C traceparent
+// string, or returns "" when ctx carries no valid span context.
+func InjectTraceParent(ctx context.Context) string {
+	carrier := propagation.MapCarrier{}
+	propagation.TraceContext{}.Inject(ctx, carrier)
+	return carrier.Get("traceparent")
+}
+
+// ExtractTraceParent parses a W3C traceparent string onto ctx so callers can
+// link cross-role spans back to the originating login trace. An empty or
+// invalid value returns ctx unchanged.
+func ExtractTraceParent(ctx context.Context, traceParent string) context.Context {
+	if traceParent == "" {
+		return ctx
+	}
+	carrier := propagation.MapCarrier{"traceparent": traceParent}
+	return propagation.TraceContext{}.Extract(ctx, carrier)
+}

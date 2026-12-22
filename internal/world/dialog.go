@@ -1,7 +1,6 @@
 package world
 
 import (
-	"github.com/bouroo/goAthena/internal/data"
 	"github.com/bouroo/goAthena/internal/persistence"
 	"github.com/bouroo/goAthena/internal/protocol"
 )
@@ -336,29 +335,13 @@ func (s *Shard) leaveArea(p *entity) {
 // (storage_storageopen -> clif_storagelist + clif_updatestorageamount,
 // src/map/storage.cpp:139-150).
 //
-// The window is sent even though M7 never sent an inventory list: the client
-// draws both panes from the same burst, and a storage window without its own
-// list shows an empty kafra, not a broken one. See docs/handoff.md §6.
+// The window carries both panes: the fork's clif_storagelist wraps only the
+// storage half in INVTYPE_STORAGE, and the client fills the inventory half
+// from the list the load-end burst already sent (clif_inventorylist).
 func (s *Shard) openStorage(p *entity) {
 	rows := s.storageRows(p.id)
-	var normal, equip []protocol.StorageItem
-	for i, row := range rows {
-		it := s.storageItem(row, uint16(i+1)) //nolint:gosec // bounded by storageRows
-		if it.Equippable {
-			equip = append(equip, it)
-		} else {
-			normal = append(normal, it)
-		}
-	}
 	// The name is the fork's storage_getName(0) default.
-	s.sendEncoded(p, protocol.ZCInventoryStart{InvType: protocol.InvTypeStorage, Name: "Storage"})
-	if len(normal) > 0 {
-		s.sendEncoded(p, protocol.ZCStoreItemListNormal{InvType: protocol.InvTypeStorage, Items: normal})
-	}
-	if len(equip) > 0 {
-		s.sendEncoded(p, protocol.ZCStoreItemListEquip{InvType: protocol.InvTypeStorage, Items: equip})
-	}
-	s.sendEncoded(p, protocol.ZCInventoryEnd{InvType: protocol.InvTypeStorage})
+	s.sendListPackets(p, protocol.InvTypeStorage, "Storage", rows, invIndex(1))
 	s.sendEncoded(p, protocol.ZCStoreItemCount{
 		Amount: uint16(len(rows)), //nolint:gosec // bounded by the storage cap
 		Max:    maxStorage,
@@ -377,26 +360,6 @@ func (s *Shard) storageRows(accountID uint32) []persistence.Item {
 		return p.storage
 	}
 	return nil
-}
-
-// storageItem turns a stored row into its wire row. Equippable items take the
-// EQUIPITEM_INFO shape (itemdb_isstackable2's inverse), everything else the
-// NORMALITEM_INFO shape.
-func (s *Shard) storageItem(row persistence.Item, clientIndex uint16) protocol.StorageItem {
-	it := protocol.StorageItem{
-		Index:      clientIndex,
-		ItemID:     row.NameID,
-		Amount:     row.Amount,
-		Identified: boolBit(row.Identify != 0),
-		Damaged:    row.Attribute,
-		Location:   row.Equip,
-		Refine:     row.Refine,
-	}
-	if item, ok := s.item(row.NameID); ok {
-		it.Type = uint8(itemTypeOf(string(item.Type))) //nolint:gosec // itemtype() fits a byte
-		it.Equippable = item.Type == data.ItemTypeWeapon || item.Type == data.ItemTypeArmor
-	}
-	return it
 }
 
 // sendEncoded encodes one packet and queues it, logging an encode failure: a

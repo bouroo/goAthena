@@ -1323,3 +1323,53 @@ func TestM7InboundDecoders(t *testing.T) {
 		t.Fatalf("DecodeCZReqTakeoffEquip = %+v (err %v), want index 4", gotOff, err)
 	}
 }
+
+// TestDecodeRawLoginVariants pins the three logclif_parse_reqauth_raw shapes:
+// CA_LOGIN, CA_LOGIN_PCBANG (ip[16] and mac[13] appended) and CA_LOGIN_CHANNEL
+// (is_gravity appended too). The shared head is identical; a wrong body size
+// is an error.
+//
+//nolint:gocyclo // one assertion per field and per variant
+func TestDecodeRawLoginVariants(t *testing.T) {
+	base := make([]byte, 53)
+	binary.LittleEndian.PutUint32(base, 20250604)
+	copy(base[4:], "hero")
+	copy(base[4+NameLength:], "secret")
+	base[52] = 7
+
+	login, err := DecodeCALogin(base)
+	if err != nil || login.Username != "hero" || login.Password != "secret" || login.ClientType != 7 {
+		t.Fatalf("DecodeCALogin = %+v, %v", login, err)
+	}
+
+	pcb := make([]byte, 82)
+	copy(pcb, base)
+	copy(pcb[53:], "10.1.2.3")
+	copy(pcb[69:], "aa:bb:cc:dd") // 11 bytes, inside the 13-byte field
+	got, err := DecodeCALoginPCBang(pcb)
+	if err != nil {
+		t.Fatalf("DecodeCALoginPCBang: %v", err)
+	}
+	if got.Username != "hero" || got.Password != "secret" || got.ClientType != 7 ||
+		got.IP != "10.1.2.3" || got.MAC != "aa:bb:cc:dd" {
+		t.Fatalf("DecodeCALoginPCBang = %+v", got)
+	}
+
+	ch := make([]byte, 83)
+	copy(ch, pcb)
+	ch[82] = 1
+	gotCh, err := DecodeCALoginChannel(ch)
+	if err != nil {
+		t.Fatalf("DecodeCALoginChannel: %v", err)
+	}
+	if gotCh.Username != "hero" || gotCh.Password != "secret" || gotCh.IsGravity != 1 {
+		t.Fatalf("DecodeCALoginChannel = %+v", gotCh)
+	}
+
+	if _, err := DecodeCALoginPCBang(base); err == nil {
+		t.Fatal("DecodeCALoginPCBang accepted a CA_LOGIN-sized body")
+	}
+	if _, err := DecodeCALoginChannel(pcb); err == nil {
+		t.Fatal("DecodeCALoginChannel accepted a PCBANG-sized body")
+	}
+}

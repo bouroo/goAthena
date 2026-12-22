@@ -342,34 +342,37 @@ func (s *Server) log() *slog.Logger {
 	return slog.Default()
 }
 
-// drain decodes every whole frame in buf and returns what is left over. It is
-// the only decode path in the package.
-func (s *Server) drain(sess *Session, buf []byte, log *slog.Logger) ([]byte, error) {
+// drain decodes every whole frame in buf and returns what is left over and
+// whether at least one complete frame was decoded. It is the only decode path
+// in the package.
+func (s *Server) drain(sess *Session, buf []byte, log *slog.Logger) ([]byte, bool, error) {
+	decoded := false
 	for {
 		frame, rest, err := sess.dec.ReadFrame(buf)
 		if errors.Is(err, protocol.ErrShortFrame) {
-			return buf, nil
+			return buf, decoded, nil
 		}
 		if err != nil {
-			return nil, err
+			return nil, decoded, err
 		}
 		if len(rest) == len(buf) {
-			return buf, nil // nothing consumed
+			return buf, decoded, nil // nothing consumed
 		}
+		decoded = true
 		// The bucket is checked per whole frame, which also bounds how many
 		// frames one inbound event may process: a burst of frames sitting in a
 		// single read drains the bucket and closes the connection mid-loop.
 		if !sess.takeToken(s.FrameRate, s.FrameBurst) {
 			log.Warn("frame rate exceeded", "remote", sess.Remote.String())
-			return nil, errFlood
+			return nil, decoded, errFlood
 		}
 		buf = rest
 		if err := s.serveFrame(sess, frame); err != nil {
 			log.Debug("frame rejected", "opcode", fmt.Sprintf("0x%04X", frame.Opcode), "err", err)
-			return nil, err
+			return nil, decoded, err
 		}
 		if len(buf) == 0 {
-			return buf, nil
+			return buf, decoded, nil
 		}
 	}
 }
@@ -420,7 +423,11 @@ func (s *Session) takeToken(rate, burst int) bool {
 		// dribble outrun the sustained rate. The remainder stays banked so the
 		// average rate holds.
 		whole := int(elapsed / time.Second)
-		s.tokens = min(burst, s.tokens+whole)
+		if s.tokens >= burst || whole > (burst-s.tokens)/rate {
+			s.tokens = burst
+		} else {
+			s.tokens += whole * rate
+		}
 		s.refillAt = s.refillAt.Add(time.Duration(whole) * time.Second)
 	}
 	if s.tokens <= 0 {

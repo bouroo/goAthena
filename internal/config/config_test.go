@@ -229,6 +229,31 @@ func TestApplyEnvReadsUnsignedFields(t *testing.T) {
 	}
 }
 
+func TestCharDeleteOptionOverrideAndValidation(t *testing.T) {
+	cfg := Default()
+	if cfg.Char.DeleteOption != 2 {
+		t.Fatalf("default DeleteOption = %d, want 2", cfg.Char.DeleteOption)
+	}
+	if err := applyEnv(&cfg, func(name string) (string, bool) {
+		if name == EnvPrefix+"_CHAR_DELETE_OPTION" {
+			return "1", true
+		}
+		return "", false
+	}); err != nil {
+		t.Fatalf("applyEnv: %v", err)
+	}
+	if cfg.Char.DeleteOption != 1 {
+		t.Fatalf("DeleteOption = %d, want 1", cfg.Char.DeleteOption)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate(1): %v", err)
+	}
+	cfg.Char.DeleteOption = 3
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Validate(3) succeeded, want error")
+	}
+}
+
 // TestApplyEnvReadsTheMapList covers GOATHENA_MAP_MAPS: the two-shard compose
 // stack gives each map process its own comma-separated set, and an empty value
 // must mean "no maps", not "leave the file's list in place".

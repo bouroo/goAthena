@@ -1,6 +1,9 @@
 package world
 
 import (
+	"math"
+
+	"github.com/bouroo/goAthena/internal/data"
 	"github.com/bouroo/goAthena/internal/persistence"
 	"github.com/bouroo/goAthena/internal/protocol"
 )
@@ -256,7 +259,8 @@ func (s *Shard) scheduleSwing(mob, target *entity) {
 func (e *entity) isSelf(want *entity) bool { return e != nil && e == want }
 
 // grantExp is mob_dead's experience block for a single killer
-// (src/map/mob.cpp:3121):
+// (src/map/mob.cpp:3121) followed by pc_gainexp's level-up loop
+// (src/map/pc.cpp:8521):
 //
 //	per  = dmg/max_hp, clamped to 1              (exp_calc_type 0, the default)
 //	base = cap(apply_rate2(base_exp, per, 1), 1, MAX_EXP)
@@ -265,9 +269,7 @@ func (e *entity) isSelf(want *entity) bool { return e != nil && e == want }
 // One attacker lands every hit, so per is 1 and the grant is the mob's own
 // BaseExp/JobExp. The fork's extra bonuses (party, SC_RICHMANKIM, star
 // targets, exp_bonus_attacker) need state v1 does not have, and RENEWAL_EXP's
-// level penalty is compiled out pre-renewal. Level-up is not applied: it needs
-// job_exp.yml's next-level curve and job_stats.yml's HP, and v1 loads neither
-// into the map role. That is M7's.
+// level penalty is compiled out pre-renewal.
 func (s *Shard) grantExp(killer, mob *entity) {
 	var base, job uint64
 	if s.mobs != nil && mob.spawn != nil {
@@ -279,25 +281,301 @@ func (s *Shard) grantExp(killer, mob *entity) {
 	if base == 0 && job == 0 {
 		return
 	}
-	killer.char.BaseExp += base
-	killer.char.JobExp += job
-	for _, p := range []protocol.ZCLongLongParChange{
-		{Var: protocol.SPBaseExp, Value: int64(min64(killer.char.BaseExp, maxExp))}, //nolint:gosec // clamped
-		{Var: protocol.SPJobExp, Value: int64(min64(killer.char.JobExp, maxExp))},   //nolint:gosec // clamped
-	} {
-		pkt, err := p.Encode()
-		if err != nil {
-			continue
-		}
-		s.sendTo(killer, pkt)
+	if base > 0 {
+		s.gainBaseExp(killer, base)
+	}
+	if job > 0 {
+		s.gainJobExp(killer, job)
 	}
 	s.persistPlayer(killer)
 	s.logger().Info("exp granted", "char", killer.charID, "mob", mob.name,
 		"base", base, "job", job, "base_total", killer.char.BaseExp)
 }
 
-// maxExp is MAX_EXP: the cap pc_gainexp applies (src/map/pc.cpp).
-const maxExp uint64 = 2_000_000_000
+// gainBaseExp is pc_gainexp's Base EXP half: add, then pc_checkbaselevelup's
+// loop (src/map/pc.cpp:8313). Each level consumes the current requirement and
+// adds the stat points of the level just left (pc_gets_status_point,
+// pc.cpp:8327), then the loop continues while the remainder still covers the
+// next requirement. The overcarry cap the fork carries (`next-1`) applies only
+// when `battle_config.multi_level_up` is off or the level is past
+// `multi_level_up_base`; conf/battle/exp.conf:19-25 ships multi_level_up: yes
+// and multi_level_up_base: 0 (unlimited), so the cap never fires and one grant
+// can raise several levels. Reaching the max level clamps the remainder to
+// MAX_LEVEL_BASE_EXP (99999999, pc.cpp:8332).
+//
+// The packet order is the fork's (pc.cpp:8348-8357): SP_STATUSPOINT,
+// SP_BASELEVEL, SP_BASEEXP, SP_NEXTBASEEXP, then status_calc_pc's diff burst
+// (which re-reads the HP/SP table and emits SP_MAXHP/SP_MAXSP and the clamped
+// SP_HP/SP_SP), then status_percent_heal(100,100)'s SP_HP/SP_SP, then
+// clif_misceffect's ZC_NOTIFY_EFFECT 0 to the area.
+//
+//nolint:gocyclo // one diff per packet the fork re-sends; splitting hides the order
+func (s *Shard) gainBaseExp(e *entity, amount uint64) {
+	ch := &e.char
+	job := data.JobName(ch.Class)
+	maxBase := s.maxBaseLevel(job)
+	if int(ch.BaseLevel) >= maxBase {
+		// pc_gainexp clamps an already-max-level character's total to
+		// MAX_LEVEL_BASE_EXP (pc.cpp:8552).
+		ch.BaseExp = min64(ch.BaseExp+amount, maxLevelBaseExp)
+	} else {
+		ch.BaseExp = min64(ch.BaseExp+amount, maxExp)
+	}
+	levels := 0
+	for {
+		next := s.expToNextBase(job, int(ch.BaseLevel))
+		if next == 0 || ch.BaseExp < next || int(ch.BaseLevel) >= maxBase {
+			break
+		}
+		ch.BaseExp -= next
+		ch.StatusPoint += s.statPoints.Gain(int(ch.BaseLevel))
+		ch.BaseLevel++
+		levels++
+		if int(ch.BaseLevel) >= maxBase {
+			ch.BaseExp = min64(ch.BaseExp, maxLevelBaseExp)
+			break
+		}
+	}
+	if levels == 0 {
+		s.sendLongLong(e, protocol.SPBaseExp, int64(ch.BaseExp)) //nolint:gosec // capped at maxExp
+		return
+	}
+	// pc_checkbaselevelup's own status updates.
+	s.sendParChange(e, protocol.SPStatusPoint, int32(ch.StatusPoint)) //nolint:gosec // a pre-renewal total is far below int32
+	s.sendParChange(e, protocol.SPBaseLevel, int32(ch.BaseLevel))
+	s.sendLongLong(e, protocol.SPBaseExp, int64(ch.BaseExp))                                                        //nolint:gosec // capped at maxExp
+	s.sendLongLong(e, protocol.SPNextBaseExp, int64(min64(s.expToNextBase(job, int(ch.BaseLevel)), math.MaxInt64))) //nolint:gosec // clamped
+
+	// status_calc_pc's diff burst: the new maxima, current HP/SP clamped to
+	// them, and the derived stats that moved with the level.
+	oldMaxHP, oldMaxSP, oldHP, oldSP := int32(ch.MaxHP), int32(ch.MaxSP), e.hp, e.sp //nolint:gosec // schema uint32
+	oldHit, oldFlee, oldAtkMax := e.stats.hit, e.stats.flee, e.stats.atkMax
+	s.recalcVitals(e)
+	if int32(ch.MaxHP) != oldMaxHP { //nolint:gosec // schema uint32
+		s.sendParChange(e, protocol.SPMaxHP, int32(ch.MaxHP)) //nolint:gosec // schema uint32
+	}
+	if int32(ch.MaxSP) != oldMaxSP { //nolint:gosec // schema uint32
+		s.sendParChange(e, protocol.SPMaxSP, int32(ch.MaxSP)) //nolint:gosec // schema uint32
+	}
+	if e.hp != oldHP {
+		s.sendParChange(e, protocol.SPHP, e.hp)
+	}
+	if e.sp != oldSP {
+		s.sendParChange(e, protocol.SPSP, e.sp)
+	}
+	if e.stats.hit != oldHit {
+		s.sendParChange(e, protocol.SPHit, e.stats.hit)
+	}
+	if e.stats.flee != oldFlee {
+		s.sendParChange(e, protocol.SPFlee1, e.stats.flee)
+	}
+	if e.stats.atkMax != oldAtkMax {
+		s.sendParChange(e, protocol.SPAtk1, e.stats.batk+e.stats.atkMax)
+	}
+	s.sendStatus(e)
+
+	// status_percent_heal(sd, 100, 100): full HP and SP, answered with
+	// pc_heal's clif_updatestatus(SP_HP) and SP_SP.
+	if e.hp != int32(ch.MaxHP) || e.sp != int32(ch.MaxSP) { //nolint:gosec // schema uint32
+		e.hp, e.sp = int32(ch.MaxHP), int32(ch.MaxSP) //nolint:gosec // schema uint32
+		ch.HP, ch.SP = ch.MaxHP, ch.MaxSP
+		s.sendParChange(e, protocol.SPHP, e.hp)
+		s.sendParChange(e, protocol.SPSP, e.sp)
+	}
+	s.sendLevelUpEffect(e, protocol.NotifyEffectBaseLevelUp, levels)
+}
+
+// gainJobExp is the Job EXP half: pc_checkjoblevelup (src/map/pc.cpp:8386)
+// consumes the job requirement and grants one skill point per job level. With
+// conf/battle/exp.conf's shipped multi_level_up: yes the remainder carries and
+// the loop continues; at the max job level the remainder is clamped to
+// MAX_LEVEL_JOB_EXP (999999999, pc.cpp:8406). Job level does not move the
+// HP/SP table, so the fork's status_calc_pc emits nothing; it ends with
+// clif_misceffect's ZC_NOTIFY_EFFECT 1 to the area.
+func (s *Shard) gainJobExp(e *entity, amount uint64) {
+	ch := &e.char
+	job := data.JobName(ch.Class)
+	maxJob := s.maxJobLevel(job)
+	if int(ch.JobLevel) >= maxJob {
+		// pc_gainexp clamps an already-max-level character's total to
+		// MAX_LEVEL_JOB_EXP (pc.cpp:8558).
+		ch.JobExp = min64(ch.JobExp+amount, maxLevelJobExp)
+	} else {
+		ch.JobExp = min64(ch.JobExp+amount, maxExp)
+	}
+	levels := 0
+	for {
+		next := s.expToNextJob(job, int(ch.JobLevel))
+		if next == 0 || ch.JobExp < next || int(ch.JobLevel) >= maxJob {
+			break
+		}
+		ch.JobExp -= next
+		ch.JobLevel++
+		ch.SkillPoint++
+		levels++
+		if int(ch.JobLevel) >= maxJob {
+			ch.JobExp = min64(ch.JobExp, maxLevelJobExp)
+			break
+		}
+	}
+	if levels == 0 {
+		s.sendLongLong(e, protocol.SPJobExp, int64(ch.JobExp)) //nolint:gosec // capped at maxExp
+		return
+	}
+	// pc_checkjoblevelup's own status updates.
+	s.sendParChange(e, protocol.SPJobLevel, int32(ch.JobLevel))
+	s.sendLongLong(e, protocol.SPJobExp, int64(ch.JobExp))                                                       //nolint:gosec // capped at maxExp
+	s.sendLongLong(e, protocol.SPNextJobExp, int64(min64(s.expToNextJob(job, int(ch.JobLevel)), math.MaxInt64))) //nolint:gosec // clamped
+	s.sendParChange(e, protocol.SPSkillPoint, int32(ch.SkillPoint))                                              //nolint:gosec // a pre-renewal total is far below int32
+	s.sendLevelUpEffect(e, protocol.NotifyEffectJobLevelUp, levels)
+}
+
+// sendLongLong queues one ZC_LONGLONGPAR_CHANGE.
+func (s *Shard) sendLongLong(e *entity, variable uint16, value int64) {
+	pkt, err := protocol.ZCLongLongParChange{Var: variable, Value: value}.Encode()
+	if err != nil {
+		return
+	}
+	s.sendTo(e, pkt)
+}
+
+// recalcVitals re-reads the job HP/SP tables for the character's current base
+// level and VIT/INT, the way status_calc_pc's status_calc_maxhp_pc and
+// status_calc_maxsp_pc do (src/map/status.cpp:4375, :4388): the table base
+// times (1 + stat*0.01), truncated to uint32, then current HP/SP capped at the
+// new maxima. The character row and the live entity both move, and the combat
+// matrix is rebuilt because base level moves HIT, FLEE and ATK.
+func (s *Shard) recalcVitals(e *entity) {
+	if s.jobs == nil {
+		return
+	}
+	job := data.JobName(e.char.Class)
+	level := int(e.char.BaseLevel)
+	maxHP := calcMaxHP(s.jobs.BaseHP(job, level), int(e.char.Vit))
+	maxSP := calcMaxSP(s.jobs.BaseSP(job, level), int(e.char.Int))
+	e.char.MaxHP, e.char.MaxSP = maxHP, maxSP
+	if e.hp > int32(maxHP) { //nolint:gosec // bounded by the table
+		e.hp = int32(maxHP) //nolint:gosec // same
+	}
+	if e.sp > int32(maxSP) { //nolint:gosec // same
+		e.sp = int32(maxSP) //nolint:gosec // same
+	}
+	e.char.HP, e.char.SP = uint32(maxInt(int(e.hp), 0)), uint32(maxInt(int(e.sp), 0)) //nolint:gosec // non-negative
+	s.refreshStats(e)
+}
+
+// calcMaxHP is status_calc_maxhp_pc (src/map/status.cpp:3511): the table's base
+// HP for the level times (1 + VIT*0.01), cast to uint32 (truncation), floored
+// at 1. The equipment, status and rate bonuses are zero/100 in v1, and the
+// max_hp_lv99 330000 cap (conf/battle/player.conf:98) is above every
+// pre-renewal table value at the levels v1 serves, so nothing clamps there.
+func calcMaxHP(base, vit int) uint32 {
+	if base <= 0 {
+		return 1
+	}
+	dmax := float64(base)
+	if vit > 0 {
+		dmax *= 1.0 + float64(vit)*0.01
+	}
+	if dmax < 1.0 {
+		dmax = 1.0
+	}
+	return uint32(dmax) //nolint:gosec // bounded by the table
+}
+
+// calcMaxSP is status_calc_maxsp_pc (src/map/status.cpp:3562) with INT.
+func calcMaxSP(base, intel int) uint32 {
+	if base <= 0 {
+		return 1
+	}
+	dmax := float64(base)
+	if intel > 0 {
+		dmax *= 1.0 + float64(intel)*0.01
+	}
+	if dmax < 1.0 {
+		dmax = 1.0
+	}
+	return uint32(dmax) //nolint:gosec // bounded by the table
+}
+
+// sendLevelUpEffect broadcasts ZC_NOTIFY_EFFECT for a level-up to the area,
+// which is clif_misceffect's AREA target (src/map/clif.cpp:4371).
+func (s *Shard) sendLevelUpEffect(e *entity, effect uint32, levels int) {
+	if pkt, err := (protocol.ZCNotifyEffect{AID: e.id, EffectID: effect}).Encode(); err == nil {
+		s.sendArea(e, pkt)
+	}
+	s.logger().Info("level up", "char", e.charID, "base", e.char.BaseLevel,
+		"job", e.char.JobLevel, "effect", effect, "levels", levels)
+}
+
+// expToNextBase is pc_nextbaseexp: 0 past the table, so the loop stops. A nil
+// ExpTable never levels anyone, which is what a test without the file wants.
+func (s *Shard) expToNextBase(job string, level int) uint64 {
+	if s.exp == nil {
+		return 0
+	}
+	if level >= s.maxBaseLevel(job) {
+		// pc_nextbaseexp returns MAX_LEVEL_BASE_EXP at max level (pc.cpp:8714).
+		return maxLevelBaseExp
+	}
+	return s.exp.BaseToNextLevel(job, level)
+}
+
+func (s *Shard) expToNextJob(job string, level int) uint64 {
+	if s.exp == nil {
+		return 0
+	}
+	if level >= s.maxJobLevel(job) {
+		// pc_nextjobexp returns MAX_LEVEL_JOB_EXP at max job level (pc.cpp:8736).
+		return maxLevelJobExp
+	}
+	return s.exp.JobToNextLevel(job, level)
+}
+
+// maxBaseLevel is JobDatabase::get_maxBaseLv. The cap lives in job_stats.yml
+// in the fork (pc.cpp:14130-14160) but the shipped pre-re table names it only
+// in job_exp.yml, on the same row that carries the BaseExp curve (Novice: 99,
+// job_exp.yml:141), so the tighter of the two wins. Both loaders default to
+// MAX_LEVEL 275 when no row names a cap.
+func (s *Shard) maxBaseLevel(job string) int {
+	if s.jobs == nil && s.exp == nil {
+		return maxLevel
+	}
+	level := maxLevel
+	if s.jobs != nil {
+		level = min(level, s.jobs.MaxBaseLevel(job))
+	}
+	if s.exp != nil {
+		level = min(level, s.exp.MaxBaseLevel(job))
+	}
+	return level
+}
+
+// maxJobLevel is JobDatabase::get_maxJobLv: only the job_db rows (source of
+// our ExpTable) name it; job_stats.yml in pre-re does not (Novice: 10,
+// job_exp.yml:567).
+func (s *Shard) maxJobLevel(job string) int {
+	if s.exp != nil {
+		return s.exp.MaxJobLevel(job)
+	}
+	return maxLevel
+}
+
+// maxExp is MAX_EXP at PACKETVER >= 20170830: INT64_MAX
+// (src/config/const.hpp:65). The earlier 32-bit cap was the pre-20170830 arm.
+const maxExp uint64 = 1<<63 - 1
+
+// maxLevel is MAX_LEVEL (src/map/map.hpp:78): the fallback when the tables
+// name no cap.
+const maxLevel = 275
+
+// maxLevelBaseExp and maxLevelJobExp are MAX_LEVEL_BASE_EXP / MAX_LEVEL_JOB_EXP
+// (src/config/const.hpp:73-75): the exp a max-level character's total is
+// clamped to.
+const (
+	maxLevelBaseExp uint64 = 99999999
+	maxLevelJobExp  uint64 = 999999999
+)
 
 func min64(a, b uint64) uint64 {
 	if a < b {
@@ -350,6 +628,13 @@ func (s *Shard) PlayerSnapshot(accountID uint32) (ch persistence.Character, ok b
 // It returns the cell and map to enter, and false when the player is not dead
 // (the fork refuses a restart for a living character).
 func (s *Shard) Restart(accountID uint32) (x, y uint16, mapName string, ok bool) {
+	x, y, mapName, ok, _ = s.restart(accountID)
+	return x, y, mapName, ok
+}
+
+// restart is Restart plus a redirected flag when the character's save point is
+// served by another shard and the handoff goroutine owns the response.
+func (s *Shard) restart(accountID uint32) (x, y uint16, mapName string, ok, redirected bool) {
 	s.Call(func() {
 		e, found := s.ents[accountID]
 		if !found || !e.isPlayer() || !e.dead {
@@ -360,16 +645,23 @@ func (s *Shard) Restart(accountID uint32) (x, y uint16, mapName string, ok bool)
 		if saveMap == "" || saveX == 0 || saveY == 0 {
 			saveMap, saveX, saveY = e.m.name, e.x, e.y
 		}
-		if saveMap != e.m.name {
-			// A cross-map respawn needs the client moved and the shard's
-			// entity rebuilt on the other map: M9's zone handoff. v1
-			// respawns in place and says so.
+		if saveMap != e.m.name && !s.served[saveMap] {
+			if s.handoff != nil {
+				go s.handoff(Handoff{
+					AccountID: e.id, CharID: e.charID,
+					Map: saveMap, X: saveX, Y: saveY,
+					Revive: true, Sess: e.sess,
+				})
+				x, y, mapName, ok, redirected = saveX, saveY, saveMap, true, true
+				return
+			}
+			// No zone directory configured: fall back to respawning in place.
 			saveMap, saveX, saveY = e.m.name, e.x, e.y
 		}
 		s.respawn(e, saveMap, saveX, saveY)
 		x, y, mapName, ok = e.x, e.y, e.m.name, true
 	})
-	return x, y, mapName, ok
+	return x, y, mapName, ok, redirected
 }
 
 // respawn revives a dead player and re-enters it, the way pc_respawn ->

@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
 	gonet "github.com/bouroo/goAthena/internal/net"
 	"github.com/bouroo/goAthena/internal/persistence"
 	"github.com/bouroo/goAthena/internal/platform/telemetry"
@@ -125,6 +127,8 @@ type state struct {
 	authed    bool
 	// account is the account row, loaded once when the client connects.
 	account persistence.Account
+	// traceParent is the login session's W3C traceparent, linked from child spans.
+	traceParent string
 }
 
 // Handle serves one decoded client frame. ctx carries the frame's span, so the
@@ -186,6 +190,7 @@ func (s *Server) handleConnect(ctx context.Context, sess *gonet.Session, st *sta
 	st.loginID1 = conn.LoginID1
 	st.loginID2 = conn.LoginID2
 	st.sex = conn.Sex
+	st.traceParent = record.TraceParent
 	st.authed = true
 
 	// rAthena echoes the account id back before the character list.
@@ -196,6 +201,19 @@ func (s *Server) handleConnect(ctx context.Context, sess *gonet.Session, st *sta
 	return s.sendCharList(ctx, sess, st)
 }
 
+// traceLinkOptions returns a span link back to the login session's trace when
+// one was recorded.
+func traceLinkOptions(traceParent string) []trace.SpanStartOption {
+	if traceParent == "" {
+		return nil
+	}
+	link := trace.LinkFromContext(telemetry.ExtractTraceParent(context.Background(), traceParent))
+	if !link.SpanContext.IsValid() {
+		return nil
+	}
+	return []trace.SpanStartOption{trace.WithLinks(link)}
+}
+
 // sendCharList sends the character list the way rAthena does: the slot layout
 // first, then the list itself, the page count and the blocked characters.
 func (s *Server) sendCharList(ctx context.Context, sess *gonet.Session, st *state) error {
@@ -203,7 +221,7 @@ func (s *Server) sendCharList(ctx context.Context, sess *gonet.Session, st *stat
 		return errors.New("char: not authenticated")
 	}
 
-	ctx, span := dbTracer.Start(ctx, "db.char.list")
+	ctx, span := dbTracer.Start(ctx, "db.char.list", traceLinkOptions(st.traceParent)...)
 	chars, err := s.Characters.ListByAccount(ctx, st.accountID)
 	span.End()
 	if err != nil {
@@ -275,7 +293,7 @@ func (s *Server) handleSelect(ctx context.Context, sess *gonet.Session, st *stat
 		return err
 	}
 
-	ctx, span := dbTracer.Start(ctx, "db.char.load")
+	ctx, span := dbTracer.Start(ctx, "db.char.load", traceLinkOptions(st.traceParent)...)
 	ch, err := s.Characters.BySlot(ctx, st.accountID, sel.Slot)
 	span.End()
 	if err != nil {

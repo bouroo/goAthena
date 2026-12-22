@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -218,14 +219,15 @@ func buildGameServers(
 			return nil, err
 		}
 		charSrv := &char.Server{
-			Characters: persistence.Characters{DB: db},
-			Accounts:   persistence.Accounts{DB: db},
-			Sessions:   shared.sessions,
-			Zones:      shared.zones,
-			Start:      start,
-			StartItems: startItemRows(startItems),
-			Inventory:  persistence.Items{DB: db},
-			Log:        log,
+			Characters:   persistence.Characters{DB: db},
+			Accounts:     persistence.Accounts{DB: db},
+			Sessions:     shared.sessions,
+			Zones:        shared.zones,
+			Start:        start,
+			StartItems:   startItemRows(startItems),
+			DeleteOption: cfg.Char.DeleteOption,
+			Inventory:    persistence.Items{DB: db},
+			Log:          log,
 		}
 		servers = append(servers, &gonet.Server{
 			Addr:            cfg.Listen.Char,
@@ -314,7 +316,7 @@ func newMapServer(
 	if err != nil {
 		return nil, err
 	}
-	mobs, items, jobs, exp := loadGameData(cfg.Map.DataDir, log)
+	mobs, items, jobs, exp, statPoints := loadGameData(cfg.Map.DataDir, log)
 
 	advertiseMap(ctx, cfg, shared.zones, log)
 	return &world.Server{
@@ -332,6 +334,7 @@ func newMapServer(
 		Items:      items,
 		Jobs:       jobs,
 		Exp:        exp,
+		StatPoints: statPoints,
 		Inventory:  persistence.Items{DB: db},
 		Storage:    persistence.Items{DB: db},
 		Context:    ctx,
@@ -418,15 +421,15 @@ func startItemRows(items []config.StartItem) []char.StartItem {
 // unreadable tree is a warning, not a stop: the shard still spawns and drops,
 // with the packet defaults, an ETC drop type, a bare hand's 500 ms and no next
 // level requirement.
-func loadGameData(dir string, log *slog.Logger) (*data.Mobs, *data.Items, *data.JobStats, *data.ExpTable) {
+func loadGameData(dir string, log *slog.Logger) (*data.Mobs, *data.Items, *data.JobStats, *data.ExpTable, *data.StatPoints) {
 	if dir == "" {
 		log.Warn("map.data_dir is empty: mob stats, item types and job tables use their defaults")
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
 	root, err := data.Open(dir)
 	if err != nil {
 		log.Warn("map data dir unusable: defaults apply", "dir", dir, "err", err)
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
 	// Items first: a mob's drop table names its drops, so the mob load needs
 	// the item index to resolve them.
@@ -450,7 +453,15 @@ func loadGameData(dir string, log *slog.Logger) (*data.Mobs, *data.Items, *data.
 		log.Warn("experience table unusable", "dir", dir, "err", err)
 		exp = nil
 	}
-	return mobs, items, jobs, exp
+	// statpoint.yml is optional: without it a level-up grants no status
+	// points, which is the fork's own get_table_point answer for a missing
+	// level (src/map/pc.cpp:8808).
+	statPoints, err := root.LoadStatPoints()
+	if err != nil {
+		log.Warn("statpoint table unusable", "dir", dir, "err", err)
+		statPoints = nil
+	}
+	return mobs, items, jobs, exp, statPoints
 }
 
 // advertiseMap claims every configured map at this shard's listener address,
@@ -628,5 +639,9 @@ func controlPlane(ready *health.Registry, tel telemetry.Provider) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/", ready.Handler())
 	mux.Handle("GET /metrics", tel.Metrics())
+	mux.HandleFunc("GET /version", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(telemetry.Info())
+	})
 	return mux
 }

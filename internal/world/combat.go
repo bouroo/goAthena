@@ -203,6 +203,14 @@ func resolveMelee(attacker, target *stats, rolls [4]int32) meleeAttack {
 	if !out.Critical && !isHit(attacker, target, rolls[2]) {
 		return out
 	}
+	// is_infinite_defense / battle_calc_attack_plant (battle.cpp:2901, :4951,
+	// :5452, :5763): a target with MD_IGNOREMELEE takes 1 damage from any
+	// connecting short-range weapon hit, skipping damage math and DEF.
+	if target.ignoreMelee {
+		out.Damage = minDamage
+		out.Hit = true
+		return out
+	}
 	raw := weaponDamage(attacker, out.Critical, rolls[3])
 	// A pre-renewal critical ignores DEF and soft DEF entirely:
 	// `#ifndef RENEWAL if (is_attack_critical(...)) return true;` at the head
@@ -302,23 +310,24 @@ func mobStats(m data.Mob) stats {
 	str := int32(m.Str)     //nolint:gosec // same
 	luk := int32(m.Luk)     //nolint:gosec // same
 	s := stats{
-		level:      level,
-		str:        str,
-		agi:        agi,
-		vit:        vit,
-		intel:      int32(m.Int), //nolint:gosec // same
-		dex:        dex,
-		luk:        luk,
-		def1:       int32(m.Defense), //nolint:gosec // a mob_db uint16
-		hit:        min32(level+dex, math.MaxInt16),
-		flee:       min32(level+agi, math.MaxInt16),
-		def2:       min32(vit, math.MaxInt16),
-		cri:        0,
-		flee2:      0,
-		batk:       0,
-		atkMin:     int32(m.AttackMin()),            //nolint:gosec // a mob_db uint16
-		atkMax:     int32(m.AttackMax()),            //nolint:gosec // same
-		rangeCells: int32(maxInt(m.AttackRange, 1)), //nolint:gosec // a mob_db range is a uint16
+		level:       level,
+		str:         str,
+		agi:         agi,
+		vit:         vit,
+		intel:       int32(m.Int), //nolint:gosec // same
+		dex:         dex,
+		luk:         luk,
+		def1:        int32(m.Defense), //nolint:gosec // a mob_db uint16
+		hit:         min32(level+dex, math.MaxInt16),
+		flee:        min32(level+agi, math.MaxInt16),
+		def2:        min32(vit, math.MaxInt16),
+		cri:         0,
+		flee2:       0,
+		batk:        0,
+		atkMin:      int32(m.AttackMin()),            //nolint:gosec // a mob_db uint16
+		atkMax:      int32(m.AttackMax()),            //nolint:gosec // same
+		rangeCells:  int32(maxInt(m.AttackRange, 1)), //nolint:gosec // a mob_db range is a uint16
+		ignoreMelee: m.Modes["IgnoreMelee"],
 	}
 	return s
 }

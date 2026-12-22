@@ -61,6 +61,8 @@ char:
   # equipped with). The fork's pre-renewal default: the Knife at EQP_WEAPON and
   # the Cotton Shirt at EQP_ARMOR.
   start_items: "1201,1,2:2301,1,16"
+  # char_athena.conf's char_del_option: 1 = email, 2 = birthdate (YY-MM-DD).
+  delete_option: 2
 
 map:
   # The maps this shard serves. The shard registers each one in the zone

@@ -178,7 +178,7 @@ func readMapPacket(r *reader, conn net.Conn) (uint16, []byte, error) {
 	switch opcode {
 	// M8: variable-length dialog and list packets, each with its own uint16
 	// length at offset 2.
-	case 0x00B4, 0x00B7, 0x0B08, 0x0B09, 0x0B0A:
+	case 0x00B4, 0x00B7, 0x0B08, 0x0B09, 0x0B39:
 		lenBuf := make([]byte, 2)
 		if err := r.readFull(conn, lenBuf); err != nil {
 			return 0, nil, err

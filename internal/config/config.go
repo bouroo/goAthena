@@ -201,6 +201,9 @@ type Char struct {
 	// triples separated by ':'. The equip field is the EQP_* mask the item is
 	// created equipped with, 0 for a loose item.
 	StartItems string `yaml:"start_items" env:"CHAR_START_ITEMS"`
+	// DeleteOption mirrors char_athena.conf's char_del_option: 1 checks the
+	// account's email, 2 checks the birthdate (YY-MM-DD). Zero defaults to 2.
+	DeleteOption uint8 `yaml:"delete_option" env:"CHAR_DELETE_OPTION"`
 }
 
 // ParseStartItems reads char_athena.conf's `start_items` format
@@ -319,7 +322,8 @@ func Default() Config {
 			// char_athena.conf's start_items_pre: the Knife at EQP_WEAPON and
 			// the Cotton Shirt at EQP_ARMOR (conf/char_athena.conf:125),
 			// which the fork's default build uses nothing else of.
-			StartItems: "1201,1,2:2301,1,16",
+			StartItems:   "1201,1,2:2301,1,16",
+			DeleteOption: 2,
 		},
 		Listen: Listen{Login: ":6900", Char: ":6121", Map: ":5121"},
 		Net: Net{
@@ -485,6 +489,9 @@ func (c Config) validateChar() []error {
 	}
 	if _, err := ParseStartItems(c.Char.StartItems); err != nil {
 		errs = append(errs, err)
+	}
+	if c.Char.DeleteOption != 0 && c.Char.DeleteOption != 1 && c.Char.DeleteOption != 2 {
+		errs = append(errs, fmt.Errorf("char.delete_option %d: want 1 (email) or 2 (birthdate)", c.Char.DeleteOption))
 	}
 	return errs
 }

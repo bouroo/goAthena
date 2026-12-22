@@ -7,6 +7,7 @@ package data
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -182,14 +183,33 @@ func (r Root) LoadItems() (*Items, error) {
 	return out, nil
 }
 
+// HpStep and SpStep are one level of job_basepoints.yml's BaseHp/BaseSp table.
+type HpStep struct {
+	Level int `yaml:"Level"`
+	Hp    int `yaml:"Hp"`
+}
+
+// SpStep is one level of job_basepoints.yml's BaseSp table.
+type SpStep struct {
+	Level int `yaml:"Level"`
+	Sp    int `yaml:"Sp"`
+}
+
 // JobRow is one job_stats.yml row: the job set it claims plus the fields v1
 // reads. Defaults are the loader's own (src/map/pc.cpp:13962-13990).
 type JobRow struct {
-	Jobs       map[string]bool `yaml:"Jobs"`
-	MaxWeight  int             `yaml:"MaxWeight"`
-	HpFactor   int             `yaml:"HpFactor"`
-	SpIncrease int             `yaml:"SpIncrease"`
-	BaseASPD   map[string]int  `yaml:"BaseASPD"`
+	Jobs         map[string]bool `yaml:"Jobs"`
+	MaxWeight    int             `yaml:"MaxWeight"`
+	HpFactor     int             `yaml:"HpFactor"`
+	HpIncrease   int             `yaml:"HpIncrease"`
+	SpFactor     int             `yaml:"SpFactor"`
+	SpIncrease   int             `yaml:"SpIncrease"`
+	BaseASPD     map[string]int  `yaml:"BaseASPD"`
+	MaxBaseLevel int             `yaml:"MaxBaseLevel"`
+	// BaseHp and BaseSp are job_basepoints.yml's per-level tables, merged
+	// into the same row set the way db/job_stats.yml imports that file.
+	BaseHp []HpStep `yaml:"BaseHp"`
+	BaseSp []SpStep `yaml:"BaseSp"`
 }
 
 // JobStats answers the per-job numbers the status formulas read: the base
@@ -199,8 +219,11 @@ type JobStats struct {
 	rows []JobRow
 }
 
-// LoadJobs reads job_stats.yml, then merges job_aspd.yml over it by job token.
-// job_aspd.yml is optional: without it every job keeps the fist's 500 ms.
+// LoadJobs reads job_stats.yml, then merges job_aspd.yml and
+// job_basepoints.yml over it, which is the order db/job_stats.yml imports them
+// in. Both extra files are optional: without job_aspd.yml every job keeps the
+// fist's 500 ms, and without job_basepoints.yml the HP/SP curve falls back to
+// calc_basehp/calc_basesp (src/map/pc.cpp:13813, :13858).
 func (r Root) LoadJobs() (*JobStats, error) {
 	rows, err := readDatabase[JobRow](filepath.Join(r.Dir, "job_stats.yml"))
 	if err != nil {
@@ -209,13 +232,16 @@ func (r Root) LoadJobs() (*JobStats, error) {
 	if len(rows) == 0 {
 		return nil, errors.New("data: job stats table is empty")
 	}
-	aspdPath := filepath.Join(r.Dir, "job_aspd.yml")
-	if _, err := os.Stat(aspdPath); err == nil {
-		aspd, err := readDatabase[JobRow](aspdPath)
+	for _, name := range []string{"job_aspd.yml", "job_basepoints.yml"} {
+		path := filepath.Join(r.Dir, name)
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
+		extra, err := readDatabase[JobRow](path)
 		if err != nil {
 			return nil, err
 		}
-		rows = append(rows, aspd...)
+		rows = append(rows, extra...)
 	}
 	return &JobStats{rows: rows}, nil
 }
@@ -251,6 +277,162 @@ func (j *JobStats) BaseASPD(job, weapon string) int {
 		}
 	}
 	return 500
+}
+
+// MaxBaseLevel is JobDatabase::get_maxBaseLv: the job's MaxBaseLevel, MAX_LEVEL
+// 275 when no row names it (src/map/pc.cpp:14144, src/map/map.hpp:78).
+func (j *JobStats) MaxBaseLevel(job string) int {
+	for _, row := range j.rows {
+		if !row.Jobs[job] || row.MaxBaseLevel == 0 {
+			continue
+		}
+		return row.MaxBaseLevel
+	}
+	return maxLevel
+}
+
+// maxLevel is MAX_LEVEL (src/map/map.hpp:78).
+const maxLevel = 275
+
+// BaseHP is JobDatabase::calc_basehp for a level: the job_basepoints.yml row's
+// Hp for that level when the table names one, else the formula
+// (src/map/pc.cpp:13813):
+//
+//	base_hp = 35 + floor(level * hp_increase/100)
+//	        + sum(i=2..level, floor(hp_factor/100 * i + 0.5))
+//
+// The pre-renewal Ninja/Gunslinger +90 at level 10 and the Summoner/Super
+// Novice bonuses are not applied: v1 serves the first six classes (JobName).
+func (j *JobStats) BaseHP(job string, level int) int {
+	if level < 1 {
+		return 0
+	}
+	var (
+		hp       int
+		have     bool
+		increase int
+		factor   int
+	)
+	for _, row := range j.rows {
+		if !row.Jobs[job] {
+			continue
+		}
+		for _, s := range row.BaseHp {
+			if s.Level == level && s.Hp > 0 {
+				hp, have = s.Hp, true
+			}
+		}
+		if row.HpIncrease != 0 {
+			increase = row.HpIncrease
+		}
+		if row.HpFactor != 0 {
+			factor = row.HpFactor
+		}
+	}
+	if have {
+		return hp
+	}
+	if increase == 0 {
+		increase = 500 // pc.cpp:13992's default
+	}
+	return calcBasePoint(level, 35, increase, factor)
+}
+
+// BaseSP is JobDatabase::calc_basesp with job_basepoints.yml's BaseSp table
+// when it names the level; the formula starts at 10 (src/map/pc.cpp:13858).
+func (j *JobStats) BaseSP(job string, level int) int {
+	if level < 1 {
+		return 0
+	}
+	var (
+		sp       int
+		have     bool
+		increase int
+		factor   int
+	)
+	for _, row := range j.rows {
+		if !row.Jobs[job] {
+			continue
+		}
+		for _, s := range row.BaseSp {
+			if s.Level == level && s.Sp > 0 {
+				sp, have = s.Sp, true
+			}
+		}
+		if row.SpIncrease != 0 {
+			increase = row.SpIncrease
+		}
+		if row.SpFactor != 0 {
+			factor = row.SpFactor
+		}
+	}
+	if have {
+		return sp
+	}
+	if increase == 0 {
+		increase = 100 // pc.cpp:14028's default
+	}
+	return calcBasePoint(level, 10, increase, factor)
+}
+
+// calcBasePoint is the shared body of calc_basehp/calc_basesp: a linear term
+// plus the rounded per-level factor sum.
+func calcBasePoint(level, base, increase, factor int) int {
+	out := float64(base) + math.Floor(float64(level)*float64(increase)/100)
+	for i := 2; i <= level; i++ {
+		out += math.Floor(float64(factor)/100*float64(i) + 0.5)
+	}
+	return int(out)
+}
+
+// StatPoint is PlayerStatPointDatabase::get_table_point
+// (src/map/pc.cpp:8808): the total status points granted through base level.
+type StatPoint struct {
+	Level  int `yaml:"Level"`
+	Points int `yaml:"Points"`
+}
+
+// StatPoints is statpoint.yml: level to cumulative status points.
+type StatPoints struct {
+	byLevel map[int]int
+}
+
+// LoadStatPoints reads statpoint.yml, which is optional: without it a level-up
+// grants no status points.
+func (r Root) LoadStatPoints() (*StatPoints, error) {
+	rows, err := readDatabase[StatPoint](filepath.Join(r.Dir, "statpoint.yml"))
+	if err != nil {
+		return nil, err
+	}
+	out := &StatPoints{byLevel: make(map[int]int, len(rows))}
+	for _, row := range rows {
+		if row.Level > 0 {
+			out.byLevel[row.Level] = row.Points
+		}
+	}
+	return out, nil
+}
+
+// At is get_table_point: the cumulative total at a level, 0 when absent.
+func (s *StatPoints) At(level int) int {
+	if s == nil {
+		return 0
+	}
+	return s.byLevel[level]
+}
+
+// Gain is pc_gets_status_point (src/map/pc.cpp:8824): the points a level-up
+// from level to level+1 grants, which is the table's next total minus its
+// current one, never negative.
+func (s *StatPoints) Gain(level int) uint32 {
+	if s == nil {
+		return 0
+	}
+	delta := s.byLevel[level+1] - s.byLevel[level]
+	if delta <= 0 {
+		return 0
+	}
+	return uint32(delta) //nolint:gosec // the table's totals are small
 }
 
 // healScript matches the item script v1 executes: `itemheal <args>;`. The
@@ -590,6 +772,38 @@ func (e *ExpTable) JobToNextLevel(job string, jobLevel int) uint64 {
 		out = stepExp(row.JobExp, jobLevel)
 	}
 	return out
+}
+
+// MaxJobLevel is JobDatabase::get_maxJobLv (src/map/pc.cpp:8660): the
+// MaxJobLevel of the first row claiming the job, MAX_LEVEL when none names one.
+func (e *ExpTable) MaxJobLevel(job string) int {
+	if e != nil {
+		for _, row := range e.rows {
+			if len(row.Jobs) > 0 && !row.Jobs[job] {
+				continue
+			}
+			if row.MaxJobLevel > 0 {
+				return row.MaxJobLevel
+			}
+		}
+	}
+	return maxLevel
+}
+
+// MaxBaseLevel is the base half of MaxJobLevel; job_stats.yml names it, so
+// this is the job_exp.yml fallback for a caller without a JobStats.
+func (e *ExpTable) MaxBaseLevel(job string) int {
+	if e != nil {
+		for _, row := range e.rows {
+			if len(row.Jobs) > 0 && !row.Jobs[job] {
+				continue
+			}
+			if row.MaxBaseLevel > 0 {
+				return row.MaxBaseLevel
+			}
+		}
+	}
+	return maxLevel
 }
 
 // JobName normalises a job id to the token job_exp.yml and the client use.

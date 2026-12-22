@@ -543,7 +543,7 @@ func readPacket(t *testing.T, conn net.Conn) (uint16, []byte) {
 		readFull(t, conn, rest)
 		return opcode, rest
 	case protocol.HeaderZCSayDialog, protocol.HeaderZCMenuList, protocol.HeaderZCInventoryStart,
-		protocol.HeaderZCStoreItemListNormal, protocol.HeaderZCStoreItemListEquip:
+		protocol.HeaderZCItemListNormal, protocol.HeaderZCItemListEquip:
 		lenBuf := make([]byte, 2)
 		readFull(t, conn, lenBuf)
 		body := make([]byte, int(binary.LittleEndian.Uint16(lenBuf))-4)
@@ -652,11 +652,35 @@ func enter(t *testing.T, conn net.Conn) (accept, stand []byte, par map[uint16]in
 	}
 
 	write(t, conn, protocol.HeaderCZLoadEndAck, nil)
+	// clif_parse_LoadEndAck sends the inventory list before clif_spawn.
+	readItemList(t, conn)
 	opcode, body := readPacket(t, conn)
 	if opcode != protocol.HeaderZCNotifyStandEntry {
 		t.Fatalf("after CZ_LOAD_END_ACK: opcode = 0x%04X, want ZC_NOTIFY_STANDENTRY11", opcode)
 	}
 	return accept, body, par
+}
+
+// readItemList drains one framed list (ZC_INVENTORY_START, its rows,
+// ZC_INVENTORY_END) and returns the row count, so a caller can assert what the
+// burst carried.
+func readItemList(t *testing.T, conn net.Conn) int {
+	t.Helper()
+	rows := 0
+	for {
+		opcode, body := readPacket(t, conn)
+		switch opcode {
+		case protocol.HeaderZCInventoryStart:
+		case protocol.HeaderZCItemListNormal:
+			rows += (len(body) - 1) / protocol.NormalItemInfoSize
+		case protocol.HeaderZCItemListEquip:
+			rows += (len(body) - 1) / protocol.EquipItemInfoSize
+		case protocol.HeaderZCInventoryEnd:
+			return rows
+		default:
+			t.Fatalf("item list: unexpected opcode 0x%04X", opcode)
+		}
+	}
 }
 
 // enterAs enters a second, distinct character: its own session, its own accept
@@ -681,6 +705,7 @@ func enterAs(t *testing.T, conn net.Conn, accountID, charID uint32, x, y uint16)
 		readPacket(t, conn)
 	}
 	write(t, conn, protocol.HeaderCZLoadEndAck, nil)
+	readItemList(t, conn)
 	opcode, _ = readPacket(t, conn)
 	if opcode != protocol.HeaderZCNotifyStandEntry {
 		t.Fatalf("enterAs %d: after CZ_LOAD_END_ACK opcode = 0x%04X", accountID, opcode)
@@ -1393,9 +1418,11 @@ func TestMapPacketsBeforeLoadEndAreDropped(t *testing.T) {
 	protocol.PackPosDir(body, 7, 6, 0)
 	write(t, conn, protocol.HeaderCZRequestWalk, body)
 
-	// No answer to the early walk: the next reply on the wire is the stand
-	// entry that follows CZ_LOAD_END_ACK, and it still reports 5,5.
+	// No answer to the early walk: the first reply on the wire is the
+	// inventory list and the stand entry that follow CZ_LOAD_END_ACK, and the
+	// entry still reports 5,5.
 	write(t, conn, protocol.HeaderCZLoadEndAck, nil)
+	readItemList(t, conn)
 	opcode, stand := readPacket(t, conn)
 	if opcode != protocol.HeaderZCNotifyStandEntry {
 		t.Fatalf("opcode = 0x%04X, want the stand entry", opcode)

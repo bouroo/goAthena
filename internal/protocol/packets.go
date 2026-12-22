@@ -3,6 +3,7 @@ package protocol
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 )
 
 // This file holds the PACKETVER 20250604 wire layouts used by the v1 flows.
@@ -15,6 +16,8 @@ import (
 //   CH_SELECT_CHAR         3   slot@2
 //   CH_MAKE_CHAR          36   name@2 slot@26 hair_color@27 hair_style@29
 //                              job@31 sex@35
+//   CA_LOGIN_PCBANG       84   CA_LOGIN plus ip[16]@55 mac[13]@71
+//   CA_LOGIN_CHANNEL      85   CA_LOGIN_PCBANG plus is_gravity@84
 //   CH_DELETE_CHAR        56   CID@2 key@6
 //   HC_ACCEPT_ENTER       27   total@4 premium_start@5 premium_end@6
 //                              extension@7 characters@27
@@ -49,6 +52,73 @@ func DecodeCALogin(body []byte) (CALogin, error) {
 		Password:   cString(body[4+NameLength : 4+2*NameLength]),
 		ClientType: body[52],
 	}, nil
+}
+
+// CALoginPCBang is CA_LOGIN_PCBANG (0x0277): the CA_LOGIN shape plus the
+// client's ip[16] and mac[13] (PACKET_CA_LOGIN_PCBANG, packets.hpp:390-399).
+// rAthena's logclif_parse_reqauth_raw reads only username, password and
+// clienttype, so the extra fields travel unread (loginclif.cpp:266-283).
+type CALoginPCBang struct {
+	CALogin
+	IP  string // 16 bytes
+	MAC string // 13 bytes
+}
+
+// DecodeCALoginPCBang parses a CA_LOGIN_PCBANG body (82 bytes: 53 shared plus
+// ip[16] and mac[13]).
+func DecodeCALoginPCBang(body []byte) (CALoginPCBang, error) {
+	const ipLen, macLen = 16, 13
+	if len(body) != rawLoginSize+ipLen+macLen {
+		return CALoginPCBang{}, fmt.Errorf("protocol: CA_LOGIN_PCBANG body must be %d bytes", rawLoginSize+ipLen+macLen)
+	}
+	tail := body[rawLoginSize:]
+	return CALoginPCBang{
+		CALogin: decodeRawLogin(body),
+		IP:      cString(tail[:ipLen]),
+		MAC:     cString(tail[ipLen : ipLen+macLen]),
+	}, nil
+}
+
+// CALoginChannel is CA_LOGIN_CHANNEL (0x02B0): CA_LOGIN_PCBANG plus the
+// is_gravity byte (PACKET_CA_LOGIN_CHANNEL, packets.hpp:454-463).
+type CALoginChannel struct {
+	CALoginPCBang
+	IsGravity uint8
+}
+
+// DecodeCALoginChannel parses a CA_LOGIN_CHANNEL body (83 bytes).
+func DecodeCALoginChannel(body []byte) (CALoginChannel, error) {
+	const ipLen, macLen = 16, 13
+	// The tail after the shared head: ip[16], mac[13], is_gravity.
+	size := rawLoginSize + ipLen + macLen + 1
+	if len(body) != size {
+		return CALoginChannel{}, fmt.Errorf("protocol: CA_LOGIN_CHANNEL body must be %d bytes", size)
+	}
+	tail := body[rawLoginSize:size]
+	return CALoginChannel{
+		CALoginPCBang: CALoginPCBang{
+			CALogin: decodeRawLogin(body),
+			IP:      cString(tail[:ipLen]),
+			MAC:     cString(tail[ipLen : ipLen+macLen]),
+		},
+		IsGravity: tail[ipLen+macLen],
+	}, nil
+}
+
+// rawLoginSize is the CA_LOGIN body width: version@0, name@4, password@28 and
+// clienttype@52.
+const rawLoginSize = 53
+
+// decodeRawLogin reads the fields every clear-text login packet shares: the
+// version, the name, the password and the client type. Each variant validates
+// its own width first and reads its tail after this head.
+func decodeRawLogin(body []byte) CALogin {
+	return CALogin{
+		Version:    binary.LittleEndian.Uint32(body[0:]),
+		Username:   cString(body[4 : 4+NameLength]),
+		Password:   cString(body[4+NameLength : 4+2*NameLength]),
+		ClientType: body[52],
+	}
 }
 
 // CALogin2 is the 47-byte MD5 login request.

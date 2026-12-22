@@ -339,6 +339,14 @@ func enterWalk(mapAddr, mapAddr2 string, aid, charID, authCode uint32, sex uint8
 	if err := writeFrame(conn, 0x007D, nil); err != nil {
 		return fmt.Errorf("map load end: %w", err)
 	}
+	// clif_parse_LoadEndAck sends the inventory list first
+	// (clif_inventorylist), framed by ZC_INVENTORY_START and
+	// ZC_INVENTORY_END.
+	items, err := readItemList(conn)
+	if err != nil {
+		return fmt.Errorf("inventory list: %w", err)
+	}
+	fmt.Printf("inventory: %d rows\n", items)
 	if opcode, body, err = readMapPacket(conn); err != nil {
 		return fmt.Errorf("stand entry: %w", err)
 	}
@@ -405,6 +413,8 @@ func finishNPC(conn net.Conn, units []unit, mapAddr2 string, p player) error {
 // followRedirect is M9's client half: read ZC_NPCACK_SERVERMOVE, connect to the
 // address it names and enter there with the same login session. The connect and
 // the accept are the evidence; the printed packet is not.
+//
+//nolint:gocyclo // a linear script: each step is one protocol exchange
 func followRedirect(mapAddr2 string, red *redirect, p player) error {
 	// The redirect's port is what the zone directory holds for the other
 	// shard. Comparing it with -map2 proves the endpoint came from the
@@ -457,6 +467,9 @@ func followRedirect(mapAddr2 string, red *redirect, p player) error {
 	}
 	if err := writeFrame(conn, 0x007D, nil); err != nil { // CZ_LOAD_END_ACK
 		return fmt.Errorf("redirect: load end: %w", err)
+	}
+	if _, err := readItemList(conn); err != nil {
+		return fmt.Errorf("redirect: inventory list: %w", err)
 	}
 	opcode, body, err = readMapPacket(conn)
 	if err != nil {
@@ -1380,6 +1393,32 @@ func readDialog(conn net.Conn, stage string) error {
 	}
 }
 
+// readItemList drains the inventory burst clif_parse_LoadEndAck sends and
+// reports how many rows it carried.
+func readItemList(conn net.Conn) (int, error) {
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return 0, err
+	}
+	rows := 0
+	for {
+		opcode, body, err := readMapPacket(conn)
+		if err != nil {
+			return rows, err
+		}
+		switch opcode {
+		case 0x0B08: // ZC_INVENTORY_START
+		case 0x0B09: // stackable rows, 34 bytes each
+			rows += (len(body) - 1) / 34
+		case 0x0B39: // equippable rows, 68 bytes each
+			rows += (len(body) - 1) / 68
+		case 0x0B0B: // ZC_INVENTORY_END
+			return rows, nil
+		default:
+			return rows, fmt.Errorf("inventory list: unexpected opcode 0x%04X", opcode)
+		}
+	}
+}
+
 // readStorageWindow drains the open burst and prints the row count.
 func readStorageWindow(conn net.Conn) error {
 	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
@@ -1394,11 +1433,10 @@ func readStorageWindow(conn net.Conn) error {
 		switch opcode {
 		case 0x0B08: // start: invType@0, the name after it
 			fmt.Printf("kafra: window %q\n", cString(body[1:]))
-		case 0x0B09, 0x0B0A: // rows
+		case 0x0B09: // stackable rows, 34 bytes each
 			rows += (len(body) - 1) / 34
-			if opcode == 0x0B0A {
-				rows += (len(body) - 1) / 68
-			}
+		case 0x0B39: // equippable rows, 68 bytes each
+			rows += (len(body) - 1) / 68
 		case 0x0B0B: // end
 			fmt.Printf("kafra: %d rows\n", rows)
 		case 0x00F2: // count
@@ -1644,7 +1682,7 @@ func readMapPacket(conn net.Conn) (uint16, []byte, error) {
 	switch opcode {
 	// M8: variable-length dialog and list packets, each with its own uint16
 	// length at offset 2.
-	case 0x00B4, 0x00B7, 0x0B08, 0x0B09, 0x0B0A:
+	case 0x00B4, 0x00B7, 0x0B08, 0x0B09, 0x0B39:
 		lenBuf := make([]byte, 2)
 		if err := readFull(conn, lenBuf); err != nil {
 			return 0, nil, err

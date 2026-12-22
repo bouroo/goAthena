@@ -167,6 +167,10 @@ type stats struct {
 	// player selects the player branch of the vitality-defence roll
 	// (battle.cpp:4805 vs :4827) and the player half of status_calc_misc.
 	player bool
+	// ignoreMelee marks MD_IGNOREMELEE (Modes: IgnoreMelee: true), so short-
+	// range weapon hits deal 1 damage (is_infinite_defense, battle.cpp:2901,
+	// battle_calc_attack_plant, battle.cpp:4951).
+	ignoreMelee bool
 }
 
 func (e *entity) isPlayer() bool { return e.kind == kindPlayer }

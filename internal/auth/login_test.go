@@ -224,3 +224,82 @@ func cString(b []byte) string {
 	}
 	return string(b)
 }
+
+// caLoginPCBang builds the 84-byte CA_LOGIN_PCBANG packet: CA_LOGIN plus
+// ip[16] and mac[13] (packets.hpp:390-399).
+func caLoginPCBang(user, pass string) []byte {
+	out := make([]byte, 2+82)
+	binary.LittleEndian.PutUint16(out, protocol.HeaderCALoginPCBang)
+	binary.LittleEndian.PutUint32(out[2:], 84)
+	copy(out[6:], user)
+	copy(out[6+protocol.NameLength:], pass)
+	copy(out[55:], "10.1.2.3")
+	copy(out[71:], "aa:bb:cc:dd:ee")
+	return out
+}
+
+// caLoginChannel builds the 85-byte CA_LOGIN_CHANNEL packet: CA_LOGIN_PCBANG
+// plus is_gravity (packets.hpp:454-463).
+func caLoginChannel(user, pass string) []byte {
+	out := make([]byte, 2+83)
+	binary.LittleEndian.PutUint16(out, protocol.HeaderCALoginChannel)
+	binary.LittleEndian.PutUint32(out[2:], 85)
+	copy(out[6:], user)
+	copy(out[6+protocol.NameLength:], pass)
+	copy(out[55:], "10.1.2.3")
+	copy(out[71:], "aa:bb:cc:dd:ee")
+	out[84] = 1
+	return out
+}
+
+// TestLoginAcceptsPCBangAndChannel is the clear-text sibling proof: both
+// opcodes run the same logclif_parse_reqauth_raw path and mint a session for
+// the same account.
+func TestLoginAcceptsPCBangAndChannel(t *testing.T) {
+	accs := &fakeAccounts{byUserID: map[string]persistence.Account{"hero": {AccountID: 2000001, UserID: "hero", UserPass: "secret", Sex: "M"}}}
+	store := session.NewMemory()
+	login := &LoginServer{
+		Auth:       Authenticator{Accounts: accs},
+		Sessions:   store,
+		SessionTTL: time.Minute,
+		Log:        slog.New(slog.DiscardHandler),
+	}
+	addr := startLogin(t, login)
+
+	for _, c := range []struct {
+		name string
+		pkt  []byte
+	}{
+		{"CA_LOGIN_PCBANG", caLoginPCBang("hero", "secret")},
+		{"CA_LOGIN_CHANNEL", caLoginChannel("hero", "secret")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			conn := dialLogin(t, addr)
+			if _, err := conn.Write(c.pkt); err != nil {
+				t.Fatal(err)
+			}
+			opcode, body := readFramed(t, conn)
+			if opcode != protocol.HeaderACAcceptLogin {
+				t.Fatalf("opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderACAcceptLogin)
+			}
+			if got := binary.LittleEndian.Uint32(body[4:]); got != 2000001 {
+				t.Fatalf("AID = %d, want 2000001", got)
+			}
+			// A wrong password on the same packet is still refused as wrong.
+			conn2 := dialLogin(t, addr)
+			bad := append([]byte(nil), c.pkt...)
+			copy(bad[6+protocol.NameLength:], "wrong")
+			for i := 6 + protocol.NameLength + 5; i < 6+2*protocol.NameLength; i++ {
+				bad[i] = 0
+			}
+			if _, err := conn2.Write(bad); err != nil {
+				t.Fatal(err)
+			}
+			opcode, body = readFixed(t, conn2, 26)
+			// AC_REFUSE_LOGIN: opcode, uint32 error@2, 20-byte time.
+			if opcode != protocol.HeaderACRefuseLogin || binary.LittleEndian.Uint32(body) != 1 {
+				t.Fatalf("wrong password: opcode 0x%04X code %d, want refusal 1", opcode, binary.LittleEndian.Uint32(body))
+			}
+		})
+	}
+}

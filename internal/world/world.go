@@ -18,6 +18,8 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/bouroo/goAthena/internal/data"
 	"github.com/bouroo/goAthena/internal/mapcache"
 	gonet "github.com/bouroo/goAthena/internal/net"
@@ -85,8 +87,12 @@ type Server struct {
 	Jobs  *data.JobStats
 	Items *data.Items
 	// Exp answers the next level's requirement for SP_NEXTBASEEXP and
-	// SP_NEXTJOBEXP. Nil leaves both at 0.
+	// SP_NEXTJOBEXP, and drives the level-up loop. Nil leaves both at 0 and
+	// never levels a character up.
 	Exp *data.ExpTable
+	// StatPoints is statpoint.yml: the status points a base level-up grants.
+	// Nil grants none.
+	StatPoints *data.StatPoints
 	// Inventory is the repository a pickup persists the item through.
 	Inventory Inventory
 	// Storage is the kafra repository: an account's stored rows.
@@ -298,7 +304,10 @@ func (s *Server) handleEnter(ctx context.Context, sess *gonet.Session, st *state
 	}
 
 	ctx, span := dbTracer.Start(ctx, "db.world.char_load")
-	ch, code, err := s.authenticate(ctx, enter)
+	ch, traceParent, code, err := s.authenticate(ctx, enter)
+	if link := traceLink(traceParent); link.SpanContext.IsValid() {
+		span.AddLink(link)
+	}
 	span.End()
 	if err != nil {
 		return err
@@ -335,6 +344,25 @@ func (s *Server) handleEnter(ctx context.Context, sess *gonet.Session, st *state
 	return nil
 }
 
+// traceLink returns a span link back to the login session's trace when one was
+// recorded.
+func traceLink(traceParent string) trace.Link {
+	if traceParent == "" {
+		return trace.Link{}
+	}
+	return trace.LinkFromContext(telemetry.ExtractTraceParent(context.Background(), traceParent))
+}
+
+// startAsyncItemSpan opens a root span for a shard-goroutine database write,
+// linked to the originating frame span so the DB span never outlives its parent.
+func startAsyncItemSpan(ctx context.Context) (context.Context, trace.Span) {
+	opts := []trace.SpanStartOption{trace.WithNewRoot()}
+	if link := trace.LinkFromContext(ctx); link.SpanContext.IsValid() {
+		opts = append(opts, trace.WithLinks(link))
+	}
+	return dbTracer.Start(context.WithoutCancel(ctx), "db.world.item_write", opts...)
+}
+
 // handleLoadEnd spawns the character. The client sends CZ_NOTIFY_ACTORINIT
 // (0x007D) once the map finished loading, and the fork makes the character
 // appear only then: clif_parse_LoadEndAck ends in clif_spawn, and the packet
@@ -359,6 +387,13 @@ func (s *Server) handleLoadEnd(sess *gonet.Session, st *state) error {
 		return err
 	}
 	st.storage = storage
+	// clif_parse_LoadEndAck's order: the inventory list comes before the stand
+	// entry (clif_inventorylist, then weight, then clif_spawn), so the client
+	// draws the inventory pane from the first burst it ever sees. The stand
+	// entry and the area follow from the shard.
+	if err := s.sendInventoryList(sess, st.inv); err != nil {
+		return err
+	}
 	shard.AddPlayer(Player{
 		ID: st.accountID, CharID: st.charID, Name: st.char.Name,
 		Map: st.mapName, Sess: sess, Char: st.char, Inventory: st.inv,
@@ -374,31 +409,31 @@ func (s *Server) handleLoadEnd(sess *gonet.Session, st *state) error {
 // set, the sex byte sane, a live session must carry this login_id1, and the
 // character must belong to the account. A non-zero code is the error byte of
 // the 0x006A refusal to send.
-func (s *Server) authenticate(ctx context.Context, enter protocol.CZEnter) (persistence.Character, uint8, error) {
+func (s *Server) authenticate(ctx context.Context, enter protocol.CZEnter) (persistence.Character, string, uint8, error) {
 	switch {
 	case enter.AccountID == 0:
-		return persistence.Character{}, refuseBadAccount, nil
+		return persistence.Character{}, "", refuseBadAccount, nil
 	case enter.CharID == 0:
-		return persistence.Character{}, refuseBadChar, nil
+		return persistence.Character{}, "", refuseBadChar, nil
 	case enter.Sex > 1:
-		return persistence.Character{}, refuseBadSex, nil
+		return persistence.Character{}, "", refuseBadSex, nil
 	}
 
 	record, found, err := s.Sessions.Get(ctx, enter.AccountID)
 	if err != nil {
-		return persistence.Character{}, 0, err
+		return persistence.Character{}, "", 0, err
 	}
 	if !found || record.LoginID1 != enter.AuthCode {
 		s.log().Warn("map session refused", "account", enter.AccountID)
-		return persistence.Character{}, refuseBadAccount, nil
+		return persistence.Character{}, "", refuseBadAccount, nil
 	}
 
 	ch, err := s.Characters.ByID(ctx, enter.CharID)
 	if err != nil || ch.AccountID != enter.AccountID {
 		s.log().Warn("map character refused", "account", enter.AccountID, "char", enter.CharID, "err", err)
-		return persistence.Character{}, refuseBadChar, nil
+		return persistence.Character{}, record.TraceParent, refuseBadChar, nil
 	}
-	return ch, 0, nil
+	return ch, record.TraceParent, 0, nil
 }
 
 // sendStatus is the initial status burst, in clif_initialstatus's order
@@ -750,7 +785,7 @@ func (s *Server) handlePickup(ctx context.Context, _ *gonet.Session, st *state, 
 		}
 		// The shard runs this on its own goroutine, so the child span opens
 		// here, not on the connection's.
-		ctx, span := dbTracer.Start(ctx, "db.world.item_write")
+		ctx, span := startAsyncItemSpan(ctx)
 		row := persistence.Item{NameID: itemID, Amount: amount, Identify: 1}
 		id, err := s.Inventory.InsertInventory(ctx, charID, row)
 		span.End()
@@ -781,8 +816,8 @@ func (s *Server) handleRestart(_ context.Context, sess *gonet.Session, st *state
 		// The shard places the character and re-announces it with
 		// ZC_NOTIFY_STANDENTRY11, so the client sees itself again without a
 		// map reload.
-		x, y, mapName, ok := st.shard.Restart(st.accountID)
-		if !ok {
+		x, y, mapName, ok, redirected := st.shard.restart(st.accountID)
+		if !ok || redirected {
 			return nil
 		}
 		st.x, st.y, st.mapName, st.sitting = x, y, mapName, false
@@ -879,7 +914,7 @@ func (s *Server) handleUseItem(ctx context.Context, _ *gonet.Session, st *state,
 		}
 		// The shard runs this on its own goroutine, so the child span opens
 		// here, not on the connection's.
-		ctx, span := dbTracer.Start(ctx, "db.world.item_write")
+		ctx, span := startAsyncItemSpan(ctx)
 		var err error
 		if remove {
 			err = s.Inventory.DeleteInventory(ctx, row.ID)
@@ -908,7 +943,7 @@ func (s *Server) handleEquip(ctx context.Context, _ *gonet.Session, st *state, f
 		if s.Inventory == nil {
 			return errors.New("world: no inventory repository configured")
 		}
-		ctx, span := dbTracer.Start(ctx, "db.world.item_write")
+		ctx, span := startAsyncItemSpan(ctx)
 		err := s.Inventory.UpdateInventoryEquip(ctx, row.ID, equip)
 		span.End()
 		return err
@@ -932,7 +967,7 @@ func (s *Server) handleUnequip(ctx context.Context, _ *gonet.Session, st *state,
 		if s.Inventory == nil {
 			return errors.New("world: no inventory repository configured")
 		}
-		ctx, span := dbTracer.Start(ctx, "db.world.item_write")
+		ctx, span := startAsyncItemSpan(ctx)
 		err := s.Inventory.UpdateInventoryEquip(ctx, row.ID, equip)
 		span.End()
 		return err
