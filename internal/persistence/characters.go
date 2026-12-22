@@ -131,6 +131,40 @@ func (c Characters) MarkDeleted(ctx context.Context, charID uint32, when uint32)
 	return nil
 }
 
+// Rename updates a character's name.
+func (c Characters) Rename(ctx context.Context, charID uint32, name string) error {
+	if _, err := c.DB.ExecContext(ctx, "UPDATE `char` SET name = ? WHERE char_id = ?", name, charID); err != nil {
+		return fmt.Errorf("persistence: rename character %d: %w", charID, err)
+	}
+	return nil
+}
+
+// MoveSlot moves charID to slot toSlot, swapping with swapCharID when non-zero
+// inside a transaction (matching chclif_parse_moveCharSlot).
+func (c Characters) MoveSlot(ctx context.Context, charID uint32, fromSlot, toSlot uint8, swapCharID uint32) error {
+	if swapCharID == 0 {
+		if _, err := c.DB.ExecContext(ctx, "UPDATE `char` SET char_num = ? WHERE char_id = ?", toSlot, charID); err != nil {
+			return fmt.Errorf("persistence: move character %d to slot %d: %w", charID, toSlot, err)
+		}
+		return nil
+	}
+	tx, err := c.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("persistence: begin move slot tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, "UPDATE `char` SET char_num = ? WHERE char_id = ?", toSlot, charID); err != nil {
+		return fmt.Errorf("persistence: move character %d to slot %d: %w", charID, toSlot, err)
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE `char` SET char_num = ? WHERE char_id = ?", fromSlot, swapCharID); err != nil {
+		return fmt.Errorf("persistence: swap character %d to slot %d: %w", swapCharID, fromSlot, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("persistence: commit move slot tx: %w", err)
+	}
+	return nil
+}
+
 // SetOnline flips the `online` flag rAthena keeps for crash recovery.
 func (c Characters) SetOnline(ctx context.Context, charID uint32, online bool) error {
 	var v uint8

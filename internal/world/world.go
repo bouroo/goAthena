@@ -228,6 +228,15 @@ func (s *Server) handlers() map[uint16]frameHandler {
 			return s.handleTick(sess, st)
 		},
 		protocol.HeaderCZRestart: s.handleRestart,
+		protocol.HeaderCZBlockingPlayCancel: func(context.Context, *gonet.Session, *state, protocol.Frame) error {
+			return nil
+		},
+		protocol.HeaderCZCashPointItemList: func(context.Context, *gonet.Session, *state, protocol.Frame) error {
+			return nil
+		},
+		protocol.HeaderCZPingLive: func(context.Context, *gonet.Session, *state, protocol.Frame) error {
+			return nil
+		},
 		protocol.HeaderPing: func(context.Context, *gonet.Session, *state, protocol.Frame) error {
 			return nil
 		},

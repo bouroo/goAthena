@@ -6,6 +6,12 @@ log:
   level: info
   format: json
 
+protocol:
+  # Optional path to a YAML opcode profile for a different client PACKETVER
+  # (generated with `go run ./internal/protocol/gen -packetver <N> -format yaml`).
+  # Empty uses the built-in PACKETVER 20250604 table.
+  opcode_file: ""
+
 http:
   addr: ":8080"
 

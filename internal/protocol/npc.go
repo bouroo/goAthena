@@ -140,7 +140,7 @@ type ZCDialogButton struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCDialogButton) Encode() ([]byte, error) {
 	out := make([]byte, 6)
-	putLE16(out, p.Header)
+	putOpcode(out, p.Header)
 	binary.LittleEndian.PutUint32(out[2:], p.NPCID)
 	return out, nil
 }
@@ -178,7 +178,7 @@ type ZCInventoryEnd struct{ InvType uint8 }
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCInventoryEnd) Encode() ([]byte, error) {
 	out := make([]byte, 4)
-	putLE16(out, HeaderZCInventoryEnd)
+	putOpcode(out, HeaderZCInventoryEnd)
 	out[2] = p.InvType
 	return out, nil
 }
@@ -281,7 +281,7 @@ type ZCStoreItemCount struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCStoreItemCount) Encode() ([]byte, error) {
 	out := make([]byte, 6)
-	putLE16(out, HeaderZCStoreItemCount)
+	putOpcode(out, HeaderZCStoreItemCount)
 	binary.LittleEndian.PutUint16(out[2:], p.Amount)
 	binary.LittleEndian.PutUint16(out[4:], p.Max)
 	return out, nil
@@ -303,7 +303,7 @@ type ZCAddItemToStore struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCAddItemToStore) Encode() ([]byte, error) {
 	out := make([]byte, 58)
-	putLE16(out, HeaderZCAddItemToStore)
+	putOpcode(out, HeaderZCAddItemToStore)
 	binary.LittleEndian.PutUint16(out[2:], p.Index)
 	binary.LittleEndian.PutUint32(out[4:], uint32(p.Amount)) //nolint:gosec // signed by design
 	binary.LittleEndian.PutUint32(out[8:], p.ItemID)
@@ -322,7 +322,7 @@ type ZCDeleteItemFromStore struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCDeleteItemFromStore) Encode() ([]byte, error) {
 	out := make([]byte, 8)
-	putLE16(out, HeaderZCDeleteItemFromStore)
+	putOpcode(out, HeaderZCDeleteItemFromStore)
 	binary.LittleEndian.PutUint16(out[2:], p.Index)
 	binary.LittleEndian.PutUint32(out[4:], uint32(p.Amount)) //nolint:gosec // signed by design
 	return out, nil
@@ -334,7 +334,7 @@ type ZCCloseStore struct{}
 // Encode writes the packet including its 2-byte opcode.
 func (ZCCloseStore) Encode() ([]byte, error) {
 	out := make([]byte, 2)
-	putLE16(out, HeaderZCCloseStore)
+	putOpcode(out, HeaderZCCloseStore)
 	return out, nil
 }
 
@@ -355,7 +355,7 @@ type ZCDeleteItemFromBody struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCDeleteItemFromBody) Encode() ([]byte, error) {
 	out := make([]byte, 8)
-	putLE16(out, HeaderZCDeleteItemFromBody)
+	putOpcode(out, HeaderZCDeleteItemFromBody)
 	binary.LittleEndian.PutUint16(out[2:], uint16(p.Reason)) //nolint:gosec // signed by design
 	binary.LittleEndian.PutUint16(out[4:], p.Index)
 	binary.LittleEndian.PutUint16(out[6:], uint16(p.Count)) //nolint:gosec // signed by design
@@ -381,7 +381,7 @@ type ZCNotifyEffect struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCNotifyEffect) Encode() ([]byte, error) {
 	out := make([]byte, 10)
-	putLE16(out, HeaderZCNotifyEffect)
+	putOpcode(out, HeaderZCNotifyEffect)
 	binary.LittleEndian.PutUint32(out[2:], p.AID)
 	binary.LittleEndian.PutUint32(out[6:], p.EffectID)
 	return out, nil

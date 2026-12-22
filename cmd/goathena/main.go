@@ -80,8 +80,17 @@ func serve(configPath, roleOverride string) error {
 		}
 	}
 
+	if cfg.Protocol.OpcodeFile != "" {
+		prof, err := protocol.LoadProfileFile(cfg.Protocol.OpcodeFile)
+		if err != nil {
+			return err
+		}
+		protocol.SetActiveProfile(prof)
+	}
+
 	log := logging.New(os.Stdout, cfg.Level(), cfg.Log.Format)
 	slog.SetDefault(log)
+	log.Info("protocol profile active", "packet_version", protocol.ActivePacketVersion(), "opcode_file", cfg.Protocol.OpcodeFile)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

@@ -29,7 +29,8 @@ ledger.
 - **Char (`:6121`)**: session handoff, full character list (`0x082D`, `0x006B`,
   `0x09A0`, `0x020D`), paged list reply (`CH_CHARLIST_REQ` `0x09A1` →
   `HC_ACK_CHARINFO_PER_PAGE` `0x0B72`), character creation with `char.start_items`,
-  single-shot deletion (`0x01FB`) with configurable `char.delete_option`
+  single-shot deletion (`0x01FB`) and 3-step delete trio (`0x0827`/`0x0829`/
+  `0x082B` → `0x0828`/`0x082A`/`0x082C`) with configurable `char.delete_option`
   (`1` email / `2` birthdate), character select → `HC_NOTIFY_ZONESVR` (`0x0AC5`).
 - **Map (`:5121`)**: `CZ_ENTER` (`0x0888`) → `ZC_ACCEPT_ENTER`, status and
   inventory/equipment list bursts (`0x0B08`, `0x0B09`, `0x0B39`, `0x0B0B`),
@@ -39,11 +40,13 @@ ledger.
   drops/pickup with `ADDITEM_OVERWEIGHT` refusal, `itemheal` consumables,
   equip/unequip, base/job level-up with overcarry and max-level clamping,
   subset NPC dialogs/kafra storage/warps, cross-shard redirect
-  (`ZC_NPCACK_SERVERMOVE` `0x0AC7`), and cross-shard respawn on `CZ_RESTART`.
+  (`ZC_NPCACK_SERVERMOVE` `0x0AC7`), cross-shard respawn on `CZ_RESTART`, and
+  benign client acks (`CZ_BLOCKING_PLAY_CANCEL` `0x0447`,
+  `CZ_PC_CASH_POINT_ITEMLIST` `0x08C9`, `CZ_PING_LIVE` `0x0B1C`).
 
 ### Known gaps for a full live RO client
-- **Char server**: 3-step delete trio (`0x0827` → `0x0829` → `0x082B`),
-  rename packets (`0x028D`, `0x08FC`), and `HC_NOTIFY_ACCESSIBLE_MAPNAME`.
+- **Char server**: rename packets (`0x028D`, `0x08FC`) and
+  `HC_NOTIFY_ACCESSIBLE_MAPNAME`.
 - **Maps**: the shipped `db/pre-re/map_cache.dat` contains 8 maps (`alberta`,
   `izlude`, `morocc`, `prontera`, `prt_church`, `prt_fild05`, `prt_fild08`,
   `prt_in`) and omits `new_1-1`; `config.yaml` defaults `char.start_map` to
@@ -71,7 +74,7 @@ ledger.
 | `internal/data` | rAthena YAML databases (items, mobs, jobs, experience, statpoints). |
 | `internal/mapcache` | Reader for `db/pre-re/map_cache.dat`. |
 | `internal/auth` | Login role: credential check, IP ban, session mint. |
-| `internal/char` | Char role: character list (`0x006B` / `0x0B72`), create, delete, select. |
+| `internal/char` | Char role: character list (`0x006B` / `0x0B72`), create, delete (`0x01FB` / trio), select. |
 | `internal/world` | Map role: enter, status/item bursts, entities, AOI, tick, combat, level-up, NPCs, handoff. |
 | `internal/session` | Login-to-char/map session handoff (memory or Valkey) with `TraceParent`. |
 | `internal/zone` | Map-to-shard endpoint directory (static or Valkey). |
@@ -125,7 +128,40 @@ Both shards register their served maps in Valkey, so the demo Guide's warp to
 `prontera` (or a cross-shard `CZ_RESTART`) redirects the client with
 `ZC_NPCACK_SERVERMOVE`.
 
-### 4. Local binary
+### 4. Browser play (`roBrowserLegacy` via `rs-wsProxy`)
+
+[`compose.robrowser.yml`](compose.robrowser.yml) runs
+[`ghcr.io/bouroo/rs-wsProxy`](https://github.com/bouroo/rs-wsProxy) on `:5999`
+to bridge WebSocket traffic to goAthena's login, char, and map TCP ports:
+
+```sh
+docker compose -f compose.yml -f compose.shards.yml -f compose.robrowser.yml up -d --build
+```
+
+Configure [`roBrowserLegacy`](https://github.com/MrAntares/roBrowserLegacy) with:
+
+```js
+servers: [{
+  display: 'goAthena',
+  desc: 'goAthena Thai Classic (PACKETVER 20250604)',
+  address: '127.0.0.1',
+  port: 6900,
+  version: 55,
+  langtype: 1,
+  packetver: 20250604,
+  socketProxy: 'ws://127.0.0.1:5999'
+}]
+```
+
+> **Note on `roBrowserLegacy` map opcodes:** `roBrowserLegacy`'s
+> `src/Network/PacketVersions.js` currently tops out at `20211103` (sending
+> `CZ_ENTER2` `0x0436` and `CZ_REQUEST_TIME2` `0x0360`), whereas
+> `third_party/rathenaThailand` at `PACKETVER 20250604` uses Thai Classic's
+> shuffled map opcodes (`CZ_ENTER` `0x0888`, `CZ_TICK_SEND` `0x0363`, etc.).
+> Login and char flows match directly; map entry in upstream `roBrowserLegacy`
+> requires matching `PacketVersions.js` entries for the Thai Classic table.
+
+### 5. Local binary
 
 ```sh
 go run ./cmd/goathena migrate -config config.yaml
@@ -148,6 +184,20 @@ boot (`migrate` is the only writer of schema):
 - **Map / Zone**: `GOATHENA_MAP_MAPS`, `GOATHENA_MAP_CACHE`,
   `GOATHENA_MAP_DATA_DIR`, `GOATHENA_MAP_SPAWN_FILES`, `GOATHENA_MAP_NPC_FILES`,
   `GOATHENA_ZONE_DEFAULT_IP`, `GOATHENA_ZONE_DEFAULT_PORT`
+- **Protocol / Multi-client opcodes**: `GOATHENA_PROTOCOL_OPCODE_FILE`
+  (`protocol.opcode_file` in `config.yaml`) loads a YAML opcode profile so
+  different client `PACKETVER` builds work without editing Go code. Generate a
+  standalone profile from any rAthena tree with `clang++`:
+
+  ```sh
+  go run ./internal/protocol/gen -packetver 20250604 -format yaml -out config/opcodes/20250604.yml
+  go run ./internal/protocol/gen -packetver 20121212 -format yaml -out config/opcodes/20121212.yml
+  go run ./internal/protocol/gen -src /path/to/rathena/src -packetver 20211103 -format yaml -out config/opcodes/20211103.yml
+  ```
+
+  Minimal overlay files can set `inherit_default: true` and list only changed
+  entries under `opcodes:` (canonical name -> wire hex opcode). Sample files ship
+  in `config/opcodes/`.
 - **Net limits (`net:`)**: `idle_timeout` (`1m`, refreshed only on decoded
   frames), `frame_rate` (`200`), `frame_burst` (`400`), `max_pending_bytes`
   (`65536`, min `32768`), `write_queue` (`64`), each with a `GOATHENA_NET_*`
