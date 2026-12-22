@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -218,14 +219,15 @@ func buildGameServers(
 			return nil, err
 		}
 		charSrv := &char.Server{
-			Characters: persistence.Characters{DB: db},
-			Accounts:   persistence.Accounts{DB: db},
-			Sessions:   shared.sessions,
-			Zones:      shared.zones,
-			Start:      start,
-			StartItems: startItemRows(startItems),
-			Inventory:  persistence.Items{DB: db},
-			Log:        log,
+			Characters:   persistence.Characters{DB: db},
+			Accounts:     persistence.Accounts{DB: db},
+			Sessions:     shared.sessions,
+			Zones:        shared.zones,
+			Start:        start,
+			StartItems:   startItemRows(startItems),
+			DeleteOption: cfg.Char.DeleteOption,
+			Inventory:    persistence.Items{DB: db},
+			Log:          log,
 		}
 		servers = append(servers, &gonet.Server{
 			Addr:            cfg.Listen.Char,
@@ -637,5 +639,9 @@ func controlPlane(ready *health.Registry, tel telemetry.Provider) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/", ready.Handler())
 	mux.Handle("GET /metrics", tel.Metrics())
+	mux.HandleFunc("GET /version", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(telemetry.Info())
+	})
 	return mux
 }

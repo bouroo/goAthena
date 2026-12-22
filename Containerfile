@@ -6,8 +6,12 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 ENV CGO_ENABLED=0
-RUN GOFLAGS=-trimpath go build -ldflags="-s -w" -o /out/goathena ./cmd/goathena \
- && GOFLAGS=-trimpath go build -ldflags="-s -w" -o /out/healthcheck ./cmd/healthcheck
+ARG VERSION=""
+ARG COMMIT=""
+ARG BUILD_TIME=""
+RUN LDFLAGS="-s -w -X github.com/bouroo/goAthena/internal/platform/telemetry.version=${VERSION} -X github.com/bouroo/goAthena/internal/platform/telemetry.commit=${COMMIT} -X github.com/bouroo/goAthena/internal/platform/telemetry.buildTime=${BUILD_TIME}" \
+ && GOFLAGS=-trimpath go build -ldflags="${LDFLAGS}" -o /out/goathena ./cmd/goathena \
+ && GOFLAGS=-trimpath go build -ldflags="${LDFLAGS}" -o /out/healthcheck ./cmd/healthcheck
 
 FROM gcr.io/distroless/static-debian12:nonroot
 WORKDIR /app

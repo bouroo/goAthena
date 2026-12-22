@@ -159,3 +159,53 @@ func TestHandoffReentersOnTheTargetShard(t *testing.T) {
 			saved.LastMap, saved.LastX, saved.LastY)
 	}
 }
+
+// TestCrossShardRestartRedirectsAndRevives proves that when a dead player sends
+// CZ_RESTART type 0 and SaveMap is served by another shard, the shard redirects
+// via ZC_NPCACK_SERVERMOVE and persists full HP at the save point.
+func TestCrossShardRestartRedirectsAndRevives(t *testing.T) {
+	const (
+		otherMap  = "prontera"
+		otherX    = 156
+		otherY    = 191
+		otherPort = 5123
+	)
+	dir := zone.New(map[string]zone.Endpoint{
+		otherMap: {IP: "127.0.0.1", Port: otherPort},
+	}, zone.Endpoint{})
+
+	shardA, chrs, _, _, _, connA := dialogServerZone(t, `{ close; }`, dir)
+	shardA.Call(func() {
+		p := shardA.ents[testAccountID]
+		if p == nil {
+			t.Fatal("player missing from shard A")
+		}
+		p.char.SaveMap, p.char.SaveX, p.char.SaveY = otherMap, otherX, otherY
+		p.char.MaxHP = 50
+		p.hp = 0
+		p.dead = true
+	})
+
+	write(t, connA, protocol.HeaderCZRestart, []byte{0})
+
+	opcode, body := readPacket(t, connA)
+	if opcode != protocol.HeaderZCNpcAckServerMove {
+		t.Fatalf("opcode = 0x%04X, want ZC_NPCACK_SERVERMOVE", opcode)
+	}
+	if got := cString(body[:16]); got != otherMap+".gat" {
+		t.Fatalf("redirect map = %q, want %q", got, otherMap+".gat")
+	}
+	if x, y := binary.LittleEndian.Uint16(body[16:]), binary.LittleEndian.Uint16(body[18:]); x != otherX || y != otherY {
+		t.Fatalf("redirect cell = %d,%d, want %d,%d", x, y, otherX, otherY)
+	}
+	if port := binary.LittleEndian.Uint16(body[24:26]); port != otherPort {
+		t.Fatalf("redirect port = %d, want %d", port, otherPort)
+	}
+	waitFor(t, func() bool {
+		saved, ok := chrs.lastSaved()
+		return ok && saved.LastMap == otherMap && saved.HP == 50
+	}, "revived row saved at the target shard's save point")
+	if _, _, ok := shardA.Position(testAccountID); ok {
+		t.Fatal("dead player still attached to shard A after cross-shard restart")
+	}
+}

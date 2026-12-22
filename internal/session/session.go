@@ -21,12 +21,13 @@ var ErrNotFound = errors.New("session: not found")
 
 // Session is one authenticated login waiting to be claimed by a char server.
 type Session struct {
-	AccountID uint32    `json:"account_id"`
-	LoginID1  uint32    `json:"login_id1"`
-	LoginID2  uint32    `json:"login_id2"`
-	Sex       uint8     `json:"sex"`
-	IP        string    `json:"ip"`
-	ExpiresAt time.Time `json:"expires_at"`
+	AccountID   uint32    `json:"account_id"`
+	LoginID1    uint32    `json:"login_id1"`
+	LoginID2    uint32    `json:"login_id2"`
+	Sex         uint8     `json:"sex"`
+	IP          string    `json:"ip"`
+	ExpiresAt   time.Time `json:"expires_at"`
+	TraceParent string    `json:"trace_parent,omitempty"`
 }
 
 // Expired reports whether the session is past its expiry.

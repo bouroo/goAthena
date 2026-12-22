@@ -356,3 +356,31 @@ func TestRespawnDelayIsShardTime(t *testing.T) {
 	}
 	_ = time.Millisecond
 }
+
+// TestIgnoreMeleeTakesOneDamage pins battle_calc_attack_plant for mobs carrying
+// Modes: IgnoreMelee: true: connecting hits (normal or critical) deal exactly
+// 1 damage, while misses still deal 0.
+func TestIgnoreMeleeTakesOneDamage(t *testing.T) {
+	attacker := &stats{level: 50, dex: 50, hit: 100, batk: 80, atkMin: 120, atkMax: 120, cri: 100, player: true}
+	plant := mobStats(data.Mob{
+		Level: 1, HP: 10, Agi: 1, Vit: 1, Dex: 1,
+		Modes: map[string]bool{"IgnoreMelee": true},
+	})
+	if !plant.ignoreMelee {
+		t.Fatal("mobStats did not preserve Modes.IgnoreMelee")
+	}
+	// Normal hit: roll[0]=999 (no lucky dodge), roll[1]=999 (no crit), roll[2]=0 (hit).
+	if got := resolveMelee(attacker, &plant, [4]int32{999, 999, 0, 0}); !got.Hit || got.Damage != 1 {
+		t.Fatalf("plant normal hit = %+v, want hit for 1", got)
+	}
+	// Critical hit: still capped at 1 damage.
+	if got := resolveMelee(attacker, &plant, [4]int32{999, 0, 0, 0}); !got.Hit || !got.Critical || got.Damage != 1 {
+		t.Fatalf("plant critical hit = %+v, want crit hit for 1", got)
+	}
+	// Miss: hit chance clamped to 5..100, so roll[2]=99 misses against high FLEE.
+	evasive := plant
+	evasive.flee = 300
+	if got := resolveMelee(attacker, &evasive, [4]int32{999, 999, 99, 0}); got.Hit || got.Damage != 0 {
+		t.Fatalf("plant miss = %+v, want miss for 0", got)
+	}
+}

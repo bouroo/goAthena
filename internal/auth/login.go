@@ -139,12 +139,13 @@ func (s *LoginServer) handleLogin(ctx context.Context, sess *gonet.Session, st *
 		ttl = 5 * time.Minute
 	}
 	record := session.Session{
-		AccountID: acc.AccountID,
-		LoginID1:  loginID1,
-		LoginID2:  loginID2,
-		Sex:       SexNumber(acc.Sex),
-		IP:        ip,
-		ExpiresAt: time.Now().Add(ttl),
+		AccountID:   acc.AccountID,
+		LoginID1:    loginID1,
+		LoginID2:    loginID2,
+		Sex:         SexNumber(acc.Sex),
+		IP:          ip,
+		ExpiresAt:   time.Now().Add(ttl),
+		TraceParent: telemetry.InjectTraceParent(ctx),
 	}
 	ctx, span = dbTracer.Start(ctx, "db.auth.session")
 	err = s.Sessions.Put(ctx, record)

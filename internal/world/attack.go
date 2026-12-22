@@ -628,6 +628,13 @@ func (s *Shard) PlayerSnapshot(accountID uint32) (ch persistence.Character, ok b
 // It returns the cell and map to enter, and false when the player is not dead
 // (the fork refuses a restart for a living character).
 func (s *Shard) Restart(accountID uint32) (x, y uint16, mapName string, ok bool) {
+	x, y, mapName, ok, _ = s.restart(accountID)
+	return x, y, mapName, ok
+}
+
+// restart is Restart plus a redirected flag when the character's save point is
+// served by another shard and the handoff goroutine owns the response.
+func (s *Shard) restart(accountID uint32) (x, y uint16, mapName string, ok, redirected bool) {
 	s.Call(func() {
 		e, found := s.ents[accountID]
 		if !found || !e.isPlayer() || !e.dead {
@@ -638,16 +645,23 @@ func (s *Shard) Restart(accountID uint32) (x, y uint16, mapName string, ok bool)
 		if saveMap == "" || saveX == 0 || saveY == 0 {
 			saveMap, saveX, saveY = e.m.name, e.x, e.y
 		}
-		if saveMap != e.m.name {
-			// A cross-map respawn needs the client moved and the shard's
-			// entity rebuilt on the other map: M9's zone handoff. v1
-			// respawns in place and says so.
+		if saveMap != e.m.name && !s.served[saveMap] {
+			if s.handoff != nil {
+				go s.handoff(Handoff{
+					AccountID: e.id, CharID: e.charID,
+					Map: saveMap, X: saveX, Y: saveY,
+					Revive: true, Sess: e.sess,
+				})
+				x, y, mapName, ok, redirected = saveX, saveY, saveMap, true, true
+				return
+			}
+			// No zone directory configured: fall back to respawning in place.
 			saveMap, saveX, saveY = e.m.name, e.x, e.y
 		}
 		s.respawn(e, saveMap, saveX, saveY)
 		x, y, mapName, ok = e.x, e.y, e.m.name, true
 	})
-	return x, y, mapName, ok
+	return x, y, mapName, ok, redirected
 }
 
 // respawn revives a dead player and re-enters it, the way pc_respawn ->

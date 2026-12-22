@@ -98,6 +98,13 @@ func TestLoginChildSpansNestUnderFrameSpan(t *testing.T) {
 				name, span.SpanContext().TraceID(), frame.SpanContext().TraceID())
 		}
 	}
+	sessRec, ok, err := login.Sessions.Get(t.Context(), accs.byUserID["hero"].AccountID)
+	if err != nil || !ok {
+		t.Fatalf("session missing: ok=%v err=%v", ok, err)
+	}
+	if sessRec.TraceParent == "" {
+		t.Fatal("minted session is missing TraceParent")
+	}
 }
 
 // findSpans picks the three spans the login flow records out of the recorder.

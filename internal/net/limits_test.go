@@ -280,3 +280,64 @@ func TestServerClosesWhenUndecodedRemainderExceedsTheCap(t *testing.T) {
 	}
 	_, _ = io.ReadAll(conn)
 }
+
+// TestTokenBucketRefillsAtConfiguredRate guards the refill math: after draining
+// a burst of 5, waiting one full second at FrameRate 5 must restore 5 tokens,
+// not 1.
+func TestTokenBucketRefillsAtConfiguredRate(t *testing.T) {
+	sess := &Session{}
+	for range 5 {
+		if !sess.takeToken(5, 5) {
+			t.Fatal("initial burst exhausted early")
+		}
+	}
+	if sess.takeToken(5, 5) {
+		t.Fatal("bucket allowed a frame past the burst before refill")
+	}
+	sess.refillAt = sess.refillAt.Add(-time.Second)
+	for i := range 5 {
+		if !sess.takeToken(5, 5) {
+			t.Fatalf("refilled bucket denied frame %d of 5", i+1)
+		}
+	}
+	if sess.takeToken(5, 5) {
+		t.Fatal("refilled bucket exceeded FrameRate")
+	}
+}
+
+// TestServerReapsPeriodicPartialByteDribble verifies that sending incomplete
+// bytes faster than IdleTimeout never refreshes the idle stamp.
+func TestServerReapsPeriodicPartialByteDribble(t *testing.T) {
+	h := newEcho()
+	srv := startLimitedServer(t, h, protocol.TableMap, func(s *Server) {
+		s.IdleTimeout = 500 * time.Millisecond
+		s.FrameRate = 0
+	})
+	conn := dial(t, srv)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// Send a variable-length header 0x00F3 declaring 32768 bytes, then 1
+		// byte every 100ms so no frame ever completes while traffic keeps arriving.
+		_, _ = conn.Write([]byte{0xF3, 0x00, 0x00, 0x80})
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-h.closed:
+				return
+			case <-ticker.C:
+				if _, err := conn.Write([]byte{0x01}); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	select {
+	case <-h.closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the reaper did not close the periodically dribbling partial-frame session")
+	}
+	<-done
+}

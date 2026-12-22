@@ -144,7 +144,7 @@ func (e *events) read(c gnet.Conn, sess *Session) gnet.Action {
 		e.server.log().Warn("pending buffer overflow", "remote", sess.Remote.String())
 		return gnet.Close
 	}
-	rest, derr := e.server.drain(sess, pending, e.server.log())
+	rest, decoded, derr := e.server.drain(sess, pending, e.server.log())
 	if derr != nil {
 		return gnet.Close
 	}
@@ -154,11 +154,17 @@ func (e *events) read(c gnet.Conn, sess *Session) gnet.Action {
 		e.server.log().Warn("pending buffer overflow", "remote", sess.Remote.String())
 		return gnet.Close
 	}
-	sess.pending = rest
+	if len(rest) == 0 {
+		sess.pending = nil
+	} else {
+		sess.pending = rest
+	}
 	// The idle stamp moves only on a decoded frame, not on raw bytes: a client
 	// dribbling one byte at a time never completes a frame and must still be
 	// reaped by IdleTimeout.
-	e.idle.Store(sess, time.Now().UnixNano())
+	if decoded {
+		e.idle.Store(sess, time.Now().UnixNano())
+	}
 	return gnet.None
 }
 
