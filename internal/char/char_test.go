@@ -112,6 +112,37 @@ func (f *fakeCharacters) MarkDeleted(_ context.Context, charID uint32, when uint
 	return nil
 }
 
+func (f *fakeCharacters) Rename(_ context.Context, charID uint32, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.chars[charID]
+	if !ok {
+		return fmt.Errorf("%w: character %d", persistence.ErrNotFound, charID)
+	}
+	c.Name = name
+	f.chars[charID] = c
+	return nil
+}
+
+func (f *fakeCharacters) MoveSlot(_ context.Context, charID uint32, fromSlot, toSlot uint8, swapCharID uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.chars[charID]
+	if !ok {
+		return fmt.Errorf("%w: character %d", persistence.ErrNotFound, charID)
+	}
+	c.Slot = toSlot
+	f.chars[charID] = c
+	if swapCharID != 0 {
+		s, ok := f.chars[swapCharID]
+		if ok {
+			s.Slot = fromSlot
+			f.chars[swapCharID] = s
+		}
+	}
+	return nil
+}
+
 // fakeAccounts is an in-memory account table.
 type fakeAccounts struct{ acc persistence.Account }
 
@@ -256,13 +287,25 @@ func readPacket(t *testing.T, conn net.Conn) (uint16, []byte) {
 		rest := make([]byte, 27)
 		readFull(t, conn, rest)
 		return opcode, rest[2:]
-	case protocol.HeaderHCAcceptEnter, protocol.HeaderHCBlockCharacter, protocol.HeaderHCAckCharInfoPerPage:
+	case protocol.HeaderHCAcceptEnter, protocol.HeaderHCBlockCharacter, protocol.HeaderHCAckCharInfoPerPage, protocol.HeaderHCNotifyAccessibleMap:
 		lenBuf := make([]byte, 2)
 		readFull(t, conn, lenBuf)
 		length := int(binary.LittleEndian.Uint16(lenBuf))
 		body := make([]byte, length-4)
 		readFull(t, conn, body)
 		return opcode, body
+	case protocol.HeaderHCAckIsValidName:
+		rest := make([]byte, 2)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderHCAckChangeName:
+		rest := make([]byte, 4)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderHCAckChangeSlot:
+		rest := make([]byte, 6)
+		readFull(t, conn, rest)
+		return opcode, rest
 	case protocol.HeaderHCCharListNotify:
 		rest := make([]byte, 4)
 		readFull(t, conn, rest)
@@ -856,5 +899,86 @@ func TestCharMakeSeedsStartItems(t *testing.T) {
 		if got.NameID != want.ItemID || got.Amount != want.Amount || got.Equip != want.Equip || got.Identify != 1 {
 			t.Fatalf("row %d = %+v, want %+v identified", i, got, want)
 		}
+	}
+}
+
+func TestCharRenameFlow(t *testing.T) {
+	gs, chrs := newServer(t)
+	conn := dial(t, gs)
+	connectAndDrain(t, conn)
+
+	checkPkt := make([]byte, 34)
+	binary.LittleEndian.PutUint16(checkPkt, protocol.HeaderCHReqIsValidName)
+	binary.LittleEndian.PutUint32(checkPkt[2:], testAccountID)
+	binary.LittleEndian.PutUint32(checkPkt[6:], 150000)
+	copy(checkPkt[10:], "Renamed")
+	if _, err := conn.Write(checkPkt); err != nil {
+		t.Fatal(err)
+	}
+	op, body := readPacket(t, conn)
+	if op != protocol.HeaderHCAckIsValidName || binary.LittleEndian.Uint16(body) != 1 {
+		t.Fatalf("isValidName = (0x%04X, %x), want (0x028E, 1)", op, body)
+	}
+
+	renamePkt := make([]byte, 30)
+	binary.LittleEndian.PutUint16(renamePkt, protocol.HeaderCHReqChangeName)
+	binary.LittleEndian.PutUint32(renamePkt[2:], 150000)
+	copy(renamePkt[6:], "Renamed")
+	if _, err := conn.Write(renamePkt); err != nil {
+		t.Fatal(err)
+	}
+	op, body = readPacket(t, conn)
+	if op != protocol.HeaderHCAckChangeName || binary.LittleEndian.Uint32(body) != 0 {
+		t.Fatalf("changeName = (0x%04X, %x), want (0x08FD, 0)", op, body)
+	}
+	for range 4 {
+		readPacket(t, conn)
+	}
+	got, err := chrs.ByID(t.Context(), 150000)
+	if err != nil || got.Name != "Renamed" {
+		t.Fatalf("stored char = (%+v, %v), want Name=Renamed", got, err)
+	}
+}
+
+func TestCharMoveSlot(t *testing.T) {
+	gs, chrs := newServer(t)
+	conn := dial(t, gs)
+	connectAndDrain(t, conn)
+
+	pkt := make([]byte, 8)
+	binary.LittleEndian.PutUint16(pkt, protocol.HeaderCHReqChangeSlot)
+	binary.LittleEndian.PutUint16(pkt[2:], 0)
+	binary.LittleEndian.PutUint16(pkt[4:], 2)
+	if _, err := conn.Write(pkt); err != nil {
+		t.Fatal(err)
+	}
+	op, body := readPacket(t, conn)
+	if op != protocol.HeaderHCAckChangeSlot || binary.LittleEndian.Uint16(body[2:]) != 0 {
+		t.Fatalf("moveSlot = (0x%04X, %x), want (0x0B70, reason=0)", op, body)
+	}
+	for range 4 {
+		readPacket(t, conn)
+	}
+	got, err := chrs.ByID(t.Context(), 150000)
+	if err != nil || got.Slot != 2 {
+		t.Fatalf("stored char = (%+v, %v), want Slot=2", got, err)
+	}
+}
+
+func TestSelectAccessibleMapRefused(t *testing.T) {
+	gs, _ := newServer(t)
+	conn := dial(t, gs)
+	connectAndDrain(t, conn)
+
+	pkt := make([]byte, 4)
+	binary.LittleEndian.PutUint16(pkt, protocol.HeaderCHSelectAccessibleMap)
+	pkt[2] = 0
+	pkt[3] = 0
+	if _, err := conn.Write(pkt); err != nil {
+		t.Fatal(err)
+	}
+	op, _ := readPacket(t, conn)
+	if op != protocol.HeaderHCRefuseEnter {
+		t.Fatalf("opcode = 0x%04X, want 0x%04X", op, protocol.HeaderHCRefuseEnter)
 	}
 }

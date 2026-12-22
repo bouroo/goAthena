@@ -74,7 +74,11 @@ const (
 	HeaderHCBlockCharacter      uint16 = 0x020D
 	// HeaderHCAckCharInfoPerPage is HC_ACK_CHARINFO_PER_PAGE at
 	// PACKETVER_MAIN_NUM >= 20201007 (0x0B72, src/common/packets.hpp:602-607).
-	HeaderHCAckCharInfoPerPage uint16 = 0x0B72
+	HeaderHCAckCharInfoPerPage  uint16 = 0x0B72
+	HeaderHCAckIsValidName      uint16 = 0x028E
+	HeaderHCAckChangeName       uint16 = 0x08FD
+	HeaderHCAckChangeSlot       uint16 = 0x0B70
+	HeaderHCNotifyAccessibleMap uint16 = 0x0840
 
 	// Map server, client to server.
 	HeaderCZEnter              uint16 = 0x0888

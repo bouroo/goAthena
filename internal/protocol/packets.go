@@ -593,6 +593,140 @@ func (p HCDeleteChar3Cancel) Encode() ([]byte, error) {
 	return out, nil
 }
 
+// CHReqIsValidName asks whether a new character name is valid (0x028D).
+type CHReqIsValidName struct {
+	AID     uint32
+	CID     uint32
+	NewName string
+}
+
+// DecodeCHReqIsValidName parses the 32-byte body.
+func DecodeCHReqIsValidName(body []byte) (CHReqIsValidName, error) {
+	if len(body) != 32 {
+		return CHReqIsValidName{}, errors.New("protocol: CH_REQ_IS_VALID_CHARNAME body must be 32 bytes")
+	}
+	return CHReqIsValidName{
+		AID:     binary.LittleEndian.Uint32(body[0:]),
+		CID:     binary.LittleEndian.Uint32(body[4:]),
+		NewName: cString(body[8 : 8+NameLength]),
+	}, nil
+}
+
+// HCAckIsValidName answers CH_REQ_IS_VALID_CHARNAME (0x028E, 4 bytes).
+type HCAckIsValidName struct{ Result uint16 }
+
+// Encode writes the packet including its 2-byte opcode.
+func (p HCAckIsValidName) Encode() ([]byte, error) {
+	out := make([]byte, 4)
+	putLE16(out, HeaderHCAckIsValidName)
+	binary.LittleEndian.PutUint16(out[2:], p.Result)
+	return out, nil
+}
+
+// CHReqChangeName requests a character rename (0x08FC).
+type CHReqChangeName struct {
+	CID     uint32
+	NewName string
+}
+
+// DecodeCHReqChangeName parses the 28-byte body.
+func DecodeCHReqChangeName(body []byte) (CHReqChangeName, error) {
+	if len(body) != 28 {
+		return CHReqChangeName{}, errors.New("protocol: CH_REQ_CHANGE_CHARNAME body must be 28 bytes")
+	}
+	return CHReqChangeName{
+		CID:     binary.LittleEndian.Uint32(body[0:]),
+		NewName: cString(body[4 : 4+NameLength]),
+	}, nil
+}
+
+// HCAckChangeName answers CH_REQ_CHANGE_CHARNAME (0x08FD, 6 bytes).
+type HCAckChangeName struct{ Result uint32 }
+
+// Encode writes the packet including its 2-byte opcode.
+func (p HCAckChangeName) Encode() ([]byte, error) {
+	out := make([]byte, 6)
+	putLE16(out, HeaderHCAckChangeName)
+	binary.LittleEndian.PutUint32(out[2:], p.Result)
+	return out, nil
+}
+
+// CHReqChangeSlot asks to move a character to another slot (0x08D4).
+type CHReqChangeSlot struct {
+	From      uint16
+	To        uint16
+	Remaining uint16
+}
+
+// DecodeCHReqChangeSlot parses the 6-byte body.
+func DecodeCHReqChangeSlot(body []byte) (CHReqChangeSlot, error) {
+	if len(body) != 6 {
+		return CHReqChangeSlot{}, errors.New("protocol: CH_REQ_CHANGE_CHARACTER_SLOT body must be 6 bytes")
+	}
+	return CHReqChangeSlot{
+		From:      binary.LittleEndian.Uint16(body[0:]),
+		To:        binary.LittleEndian.Uint16(body[2:]),
+		Remaining: binary.LittleEndian.Uint16(body[4:]),
+	}, nil
+}
+
+// HCAckChangeSlot answers CH_REQ_CHANGE_CHARACTER_SLOT (0x0B70, 8 bytes).
+type HCAckChangeSlot struct {
+	Reason uint16
+	Moves  uint16
+}
+
+// Encode writes the packet including its 2-byte opcode and packetLength.
+func (p HCAckChangeSlot) Encode() ([]byte, error) {
+	out := make([]byte, 8)
+	putLE16(out, HeaderHCAckChangeSlot)
+	binary.LittleEndian.PutUint16(out[2:], 8)
+	binary.LittleEndian.PutUint16(out[4:], p.Reason)
+	binary.LittleEndian.PutUint16(out[6:], p.Moves)
+	return out, nil
+}
+
+// AccessibleMap is one entry in HC_NOTIFY_ACCESSIBLE_MAPNAME (0x0840).
+type AccessibleMap struct {
+	Status int32
+	Map    string
+}
+
+// HCNotifyAccessibleMap lists fallback maps when a character's map server is down (0x0840).
+type HCNotifyAccessibleMap struct{ Maps []AccessibleMap }
+
+// Encode writes the variable-length packet including its 2-byte opcode and length.
+func (p HCNotifyAccessibleMap) Encode() ([]byte, error) {
+	const entrySize = 4 + MapNameLengthExt
+	total := 4 + len(p.Maps)*entrySize
+	out := make([]byte, total)
+	putLE16(out, HeaderHCNotifyAccessibleMap)
+	binary.LittleEndian.PutUint16(out[2:], uint16(total)) //nolint:gosec // bounded map list
+	for i, m := range p.Maps {
+		off := 4 + i*entrySize
+		binary.LittleEndian.PutUint32(out[off:], uint32(m.Status)) //nolint:gosec // wire i32
+		putCString(out[off+4:off+entrySize], m.Map)
+	}
+	return out, nil
+}
+
+// CHSelectAccessibleMap picks a fallback map from HC_NOTIFY_ACCESSIBLE_MAPNAME (0x0841).
+type CHSelectAccessibleMap struct {
+	Slot      uint8
+	MapNumber uint8
+}
+
+// DecodeCHSelectAccessibleMap parses the 2-byte body.
+func DecodeCHSelectAccessibleMap(body []byte) (CHSelectAccessibleMap, error) {
+	if len(body) != 2 {
+		return CHSelectAccessibleMap{}, errors.New("protocol: CH_SELECT_ACCESSIBLE_MAPNAME body must be 2 bytes")
+	}
+	return CHSelectAccessibleMap{
+		Slot:      body[0],
+		MapNumber: body[1],
+	}, nil
+}
+
 // HCRefuseDelete re-asks for the birthdate key when it does not match.
 type HCRefuseDelete struct{ Error uint8 }
 

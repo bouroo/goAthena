@@ -26,6 +26,10 @@ var outgoingLengths = map[uint16]int{
 	HeaderHCCharListNotify:      6,
 	HeaderHCBlockCharacter:      -1,
 	HeaderHCAckCharInfoPerPage:  -1,
+	HeaderHCAckIsValidName:      4,
+	HeaderHCAckChangeName:       6,
+	HeaderHCAckChangeSlot:       8,
+	HeaderHCNotifyAccessibleMap: -1,
 
 	// Map server.
 	HeaderZCAcceptEnter:   13,

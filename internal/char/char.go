@@ -66,6 +66,8 @@ type Characters interface {
 	NameTaken(ctx context.Context, name string) (bool, error)
 	Create(ctx context.Context, ch persistence.Character) (uint32, error)
 	MarkDeleted(ctx context.Context, charID uint32, when uint32) error
+	Rename(ctx context.Context, charID uint32, name string) error
+	MoveSlot(ctx context.Context, charID uint32, fromSlot, toSlot uint8, swapCharID uint32) error
 }
 
 // Accounts reads the account row a deletion key is checked against.
@@ -157,6 +159,14 @@ func (s *Server) Handle(ctx context.Context, sess *gonet.Session, f protocol.Fra
 		return s.handleDeleteCancel(ctx, sess, st, f)
 	case protocol.HeaderCHCharListReq:
 		return s.sendCharListPerPage(ctx, sess, st)
+	case protocol.HeaderCHReqIsValidName:
+		return s.handleReqIsValidName(ctx, sess, st, f)
+	case protocol.HeaderCHReqChangeName:
+		return s.handleReqChangeName(ctx, sess, st, f)
+	case protocol.HeaderCHReqChangeSlot:
+		return s.handleReqChangeSlot(ctx, sess, st, f)
+	case protocol.HeaderCHSelectAccessibleMap:
+		return s.handleSelectAccessibleMap(ctx, sess, st, f)
 	case protocol.HeaderPing:
 		return nil
 	default:
@@ -644,6 +654,158 @@ func sendDeleteAcceptAck(sess *gonet.Session, cid uint32, result int32) error {
 
 func sendDeleteCancelAck(sess *gonet.Session, cid uint32, result int32) error {
 	pkt, err := (protocol.HCDeleteChar3Cancel{CID: cid, Result: result}).Encode()
+	if err != nil {
+		return err
+	}
+	return sess.Send(pkt)
+}
+
+// Rename result codes from char_rename_char_sql (src/char/char.cpp:1267-1309).
+const (
+	renameOK        uint32 = 0
+	renameFailed    uint32 = 3
+	renameNameTaken uint32 = 4
+	renameInvalid   uint32 = 8
+)
+
+// handleReqIsValidName answers CH_REQ_IS_VALID_CHARNAME (0x028D) with
+// HC_ACK_IS_VALID_CHARNAME (0x028E).
+func (s *Server) handleReqIsValidName(ctx context.Context, sess *gonet.Session, st *state, f protocol.Frame) error {
+	if !st.authed {
+		return errors.New("char: not authenticated")
+	}
+	req, err := protocol.DecodeCHReqIsValidName(f.Body)
+	if err != nil {
+		return err
+	}
+	if req.AID != st.accountID {
+		return errors.New("char: account id mismatch")
+	}
+	ch, err := s.Characters.ByID(ctx, req.CID)
+	if err != nil || ch.AccountID != st.accountID {
+		return nil
+	}
+	name := strings.TrimSpace(req.NewName)
+	var valid uint16 = 1
+	if !validName(name) {
+		valid = 0
+	} else {
+		taken, err := s.Characters.NameTaken(ctx, name)
+		if err != nil {
+			return err
+		}
+		if taken {
+			valid = 0
+		}
+	}
+	return sendIsValidNameAck(sess, valid)
+}
+
+// handleReqChangeName answers CH_REQ_CHANGE_CHARNAME (0x08FC) with
+// HC_ACK_CHANGE_CHARNAME (0x08FD) and resends the character list on success.
+func (s *Server) handleReqChangeName(ctx context.Context, sess *gonet.Session, st *state, f protocol.Frame) error {
+	if !st.authed {
+		return errors.New("char: not authenticated")
+	}
+	req, err := protocol.DecodeCHReqChangeName(f.Body)
+	if err != nil {
+		return err
+	}
+	ch, err := s.Characters.ByID(ctx, req.CID)
+	if err != nil || ch.AccountID != st.accountID {
+		return nil
+	}
+	name := strings.TrimSpace(req.NewName)
+	if name == ch.Name {
+		if err := sendChangeNameAck(sess, renameOK); err != nil {
+			return err
+		}
+		return s.sendCharList(ctx, sess, st)
+	}
+	if !validName(name) {
+		return sendChangeNameAck(sess, renameInvalid)
+	}
+	taken, err := s.Characters.NameTaken(ctx, name)
+	if err != nil {
+		return err
+	}
+	if taken {
+		return sendChangeNameAck(sess, renameNameTaken)
+	}
+	if err := s.Characters.Rename(ctx, ch.CharID, name); err != nil {
+		return sendChangeNameAck(sess, renameFailed)
+	}
+	s.log().Info("character renamed", "account", st.accountID, "char", ch.CharID, "name", name)
+	if err := sendChangeNameAck(sess, renameOK); err != nil {
+		return err
+	}
+	return s.sendCharList(ctx, sess, st)
+}
+
+// handleReqChangeSlot answers CH_REQ_CHANGE_CHARACTER_SLOT (0x08D4) with
+// HC_ACK_CHANGE_CHARACTER_SLOT (0x0B70) and resends the character list on
+// success (chclif_parse_moveCharSlot, src/char/char_clif.cpp:72-144).
+func (s *Server) handleReqChangeSlot(ctx context.Context, sess *gonet.Session, st *state, f protocol.Frame) error {
+	if !st.authed {
+		return errors.New("char: not authenticated")
+	}
+	req, err := protocol.DecodeCHReqChangeSlot(f.Body)
+	if err != nil {
+		return err
+	}
+	slots := s.charSlots(st)
+	if req.From >= MaxChars || req.To >= MaxChars || uint8(req.To) >= slots {
+		return sendChangeSlotAck(sess, 1, 0)
+	}
+	fromChar, err := s.Characters.BySlot(ctx, st.accountID, uint8(req.From))
+	if err != nil {
+		return sendChangeSlotAck(sess, 1, 0)
+	}
+	var swapID uint32
+	if target, err := s.Characters.BySlot(ctx, st.accountID, uint8(req.To)); err == nil {
+		swapID = target.CharID
+	}
+	if err := s.Characters.MoveSlot(ctx, fromChar.CharID, uint8(req.From), uint8(req.To), swapID); err != nil {
+		return sendChangeSlotAck(sess, 1, 0)
+	}
+	if err := sendChangeSlotAck(sess, 0, 0); err != nil {
+		return err
+	}
+	return s.sendCharList(ctx, sess, st)
+}
+
+// handleSelectAccessibleMap handles CH_SELECT_ACCESSIBLE_MAPNAME (0x0841).
+// No fallback map list is configured yet, so requests are refused cleanly
+// matching chclif_parse_select_accessible_map (src/char/char_clif.cpp:992-995).
+func (s *Server) handleSelectAccessibleMap(ctx context.Context, sess *gonet.Session, st *state, f protocol.Frame) error {
+	if !st.authed {
+		return errors.New("char: not authenticated")
+	}
+	if _, err := protocol.DecodeCHSelectAccessibleMap(f.Body); err != nil {
+		return err
+	}
+	_ = ctx
+	return s.refuseEnter(sess)
+}
+
+func sendIsValidNameAck(sess *gonet.Session, result uint16) error {
+	pkt, err := (protocol.HCAckIsValidName{Result: result}).Encode()
+	if err != nil {
+		return err
+	}
+	return sess.Send(pkt)
+}
+
+func sendChangeNameAck(sess *gonet.Session, result uint32) error {
+	pkt, err := (protocol.HCAckChangeName{Result: result}).Encode()
+	if err != nil {
+		return err
+	}
+	return sess.Send(pkt)
+}
+
+func sendChangeSlotAck(sess *gonet.Session, reason, moves uint16) error {
+	pkt, err := (protocol.HCAckChangeSlot{Reason: reason, Moves: moves}).Encode()
 	if err != nil {
 		return err
 	}
