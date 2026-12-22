@@ -34,12 +34,33 @@ var (
 // Decoder frames a stream of client packets for one role. A zero Decoder
 // rejects every opcode, so build one per connection with DecoderFor.
 type Decoder struct {
-	table map[uint16]int
+	table       map[uint16]int
+	toCanonical map[uint16]uint16
 }
 
-// DecoderFor returns a decoder bound to a role's inbound opcode table.
+// DecoderFor returns a decoder bound to a role's inbound opcode table using
+// the active Profile when configured, or the built-in PACKETVER 20250604 table.
 func DecoderFor(t Table) Decoder {
+	if p := activeProfile.Load(); p != nil {
+		var remap map[uint16]uint16
+		if t >= TableLogin && t <= TableMap {
+			remap = p.inboundToCanonical[t]
+		}
+		return Decoder{
+			table:       p.InboundTable(t),
+			toCanonical: remap,
+		}
+	}
 	return Decoder{table: Inbound(t)}
+}
+
+func (d Decoder) canonical(wire uint16) uint16 {
+	if d.toCanonical != nil {
+		if canon, ok := d.toCanonical[wire]; ok {
+			return canon
+		}
+	}
+	return wire
 }
 
 // Known reports whether the client may send this opcode on this role.
@@ -87,23 +108,29 @@ func (d Decoder) ReadFrame(buf []byte) (Frame, []byte, error) {
 	if len(buf) < n {
 		return Frame{}, buf, ErrShortFrame
 	}
+	wire := le16(buf)
 	bodyStart := 2
-	if d.table[le16(buf)] < 0 {
+	if d.table[wire] < 0 {
 		bodyStart = 4
 	}
-	return Frame{Opcode: le16(buf), Body: buf[bodyStart:n]}, buf[n:], nil
+	return Frame{Opcode: d.canonical(wire), Body: buf[bodyStart:n]}, buf[n:], nil
 }
 
 // EncodeFrame returns the wire bytes for a server-to-client opcode plus body.
 // Fixed-size packets must match their declared length exactly; variable-length
 // packets get a length prefix.
 func EncodeFrame(opcode uint16, body []byte) ([]byte, error) {
-	declared, ok := outgoingLengths[opcode]
+	p := activeProfile.Load()
+	wire := opcode
+	if p != nil {
+		wire = p.OutWire(opcode)
+	}
+	declared, ok := p.OutLength(wire)
 	if !ok {
-		return nil, fmt.Errorf("%w: 0x%04X is not a server-to-client opcode", ErrUnknownOpcode, opcode)
+		return nil, fmt.Errorf("%w: 0x%04X is not a server-to-client opcode", ErrUnknownOpcode, wire)
 	}
 	if declared >= 0 && len(body)+2 != declared {
-		return nil, fmt.Errorf("protocol: opcode 0x%04X wants %d body bytes, got %d", opcode, declared-2, len(body))
+		return nil, fmt.Errorf("protocol: opcode 0x%04X wants %d body bytes, got %d", wire, declared-2, len(body))
 	}
 	total := len(body) + 2
 	if declared < 0 {
@@ -113,7 +140,7 @@ func EncodeFrame(opcode uint16, body []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %d bytes", ErrBadLength, total)
 	}
 	out := make([]byte, total)
-	putLE16(out, opcode)
+	putLE16(out, wire)
 	if declared < 0 {
 		putLE16(out[2:], uint16(total)) //nolint:gosec // bounded by MaxFrameSize
 		copy(out[4:], body)

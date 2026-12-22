@@ -194,7 +194,7 @@ type ACAckHash struct{ Salt string }
 // Encode writes the packet including its 2-byte opcode.
 func (p ACAckHash) Encode() ([]byte, error) {
 	out := make([]byte, 4+len(p.Salt))
-	putLE16(out, HeaderACAckHash)
+	putOpcode(out, HeaderACAckHash)
 	putLE16(out[2:], uint16(len(out))) //nolint:gosec // the salt is at most 20 bytes
 	copy(out[4:], p.Salt)
 	return out, nil
@@ -226,7 +226,7 @@ func (p ACAcceptLogin) Encode() ([]byte, error) {
 		return nil, errors.New("protocol: web auth token too long")
 	}
 	out := make([]byte, 64+160*len(p.Servers))
-	putLE16(out, HeaderACAcceptLogin)
+	putOpcode(out, HeaderACAcceptLogin)
 	putLE16(out[2:], uint16(len(out))) //nolint:gosec // bounded by the server count
 	binary.LittleEndian.PutUint32(out[4:], p.LoginID1)
 	binary.LittleEndian.PutUint32(out[8:], p.AID)
@@ -256,7 +256,7 @@ type ACRefuseLogin struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p ACRefuseLogin) Encode() ([]byte, error) {
 	out := make([]byte, 26)
-	putLE16(out, HeaderACRefuseLogin)
+	putOpcode(out, HeaderACRefuseLogin)
 	binary.LittleEndian.PutUint32(out[2:], p.Error)
 	putCString(out[6:26], p.UnblockTime)
 	return out, nil
@@ -443,7 +443,7 @@ type HCAcceptEnter struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p HCAcceptEnter) Encode() ([]byte, error) {
 	out := make([]byte, 27+CharacterInfoSize*len(p.Characters))
-	putLE16(out, HeaderHCAcceptEnter)
+	putOpcode(out, HeaderHCAcceptEnter)
 	putLE16(out[2:], uint16(len(out))) //nolint:gosec // bounded by the slot count
 	out[4] = p.Total
 	out[5] = p.PremiumStart
@@ -464,7 +464,7 @@ type HCAckCharInfoPerPage struct {
 // Encode writes the packet including its 2-byte opcode and 2-byte length.
 func (p HCAckCharInfoPerPage) Encode() ([]byte, error) {
 	out := make([]byte, 4+CharacterInfoSize*len(p.Characters))
-	putLE16(out, HeaderHCAckCharInfoPerPage)
+	putOpcode(out, HeaderHCAckCharInfoPerPage)
 	putLE16(out[2:], uint16(len(out))) //nolint:gosec // bounded by the slot count
 	for i, c := range p.Characters {
 		c.Append(out[4+i*CharacterInfoSize:])
@@ -486,7 +486,7 @@ type HCAcceptMakeChar struct{ Character CharacterInfo }
 // Encode writes the packet including its 2-byte opcode.
 func (p HCAcceptMakeChar) Encode() ([]byte, error) {
 	out := make([]byte, 2+CharacterInfoSize)
-	putLE16(out, HeaderHCAcceptMakeChar)
+	putOpcode(out, HeaderHCAcceptMakeChar)
 	p.Character.Append(out[2:])
 	return out, nil
 }
@@ -528,7 +528,7 @@ type HCDeleteChar3Reserved struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p HCDeleteChar3Reserved) Encode() ([]byte, error) {
 	out := make([]byte, 14)
-	putLE16(out, HeaderHCDeleteChar3Reserved)
+	putOpcode(out, HeaderHCDeleteChar3Reserved)
 	binary.LittleEndian.PutUint32(out[2:], p.CID)
 	binary.LittleEndian.PutUint32(out[6:], uint32(p.Result)) //nolint:gosec // wire i32
 	binary.LittleEndian.PutUint32(out[10:], p.Date)
@@ -561,7 +561,7 @@ type HCDeleteChar3 struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p HCDeleteChar3) Encode() ([]byte, error) {
 	out := make([]byte, 10)
-	putLE16(out, HeaderHCDeleteChar3)
+	putOpcode(out, HeaderHCDeleteChar3)
 	binary.LittleEndian.PutUint32(out[2:], p.CID)
 	binary.LittleEndian.PutUint32(out[6:], uint32(p.Result)) //nolint:gosec // wire i32
 	return out, nil
@@ -587,7 +587,7 @@ type HCDeleteChar3Cancel struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p HCDeleteChar3Cancel) Encode() ([]byte, error) {
 	out := make([]byte, 10)
-	putLE16(out, HeaderHCDeleteChar3Cancel)
+	putOpcode(out, HeaderHCDeleteChar3Cancel)
 	binary.LittleEndian.PutUint32(out[2:], p.CID)
 	binary.LittleEndian.PutUint32(out[6:], uint32(p.Result)) //nolint:gosec // wire i32
 	return out, nil
@@ -618,7 +618,7 @@ type HCAckIsValidName struct{ Result uint16 }
 // Encode writes the packet including its 2-byte opcode.
 func (p HCAckIsValidName) Encode() ([]byte, error) {
 	out := make([]byte, 4)
-	putLE16(out, HeaderHCAckIsValidName)
+	putOpcode(out, HeaderHCAckIsValidName)
 	binary.LittleEndian.PutUint16(out[2:], p.Result)
 	return out, nil
 }
@@ -646,7 +646,7 @@ type HCAckChangeName struct{ Result uint32 }
 // Encode writes the packet including its 2-byte opcode.
 func (p HCAckChangeName) Encode() ([]byte, error) {
 	out := make([]byte, 6)
-	putLE16(out, HeaderHCAckChangeName)
+	putOpcode(out, HeaderHCAckChangeName)
 	binary.LittleEndian.PutUint32(out[2:], p.Result)
 	return out, nil
 }
@@ -679,7 +679,7 @@ type HCAckChangeSlot struct {
 // Encode writes the packet including its 2-byte opcode and packetLength.
 func (p HCAckChangeSlot) Encode() ([]byte, error) {
 	out := make([]byte, 8)
-	putLE16(out, HeaderHCAckChangeSlot)
+	putOpcode(out, HeaderHCAckChangeSlot)
 	binary.LittleEndian.PutUint16(out[2:], 8)
 	binary.LittleEndian.PutUint16(out[4:], p.Reason)
 	binary.LittleEndian.PutUint16(out[6:], p.Moves)
@@ -700,7 +700,7 @@ func (p HCNotifyAccessibleMap) Encode() ([]byte, error) {
 	const entrySize = 4 + MapNameLengthExt
 	total := 4 + len(p.Maps)*entrySize
 	out := make([]byte, total)
-	putLE16(out, HeaderHCNotifyAccessibleMap)
+	putOpcode(out, HeaderHCNotifyAccessibleMap)
 	binary.LittleEndian.PutUint16(out[2:], uint16(total)) //nolint:gosec // bounded map list
 	for i, m := range p.Maps {
 		off := 4 + i*entrySize
@@ -747,7 +747,7 @@ type HCNotifyZoneSvr struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p HCNotifyZoneSvr) Encode() ([]byte, error) {
 	out := make([]byte, 156)
-	putLE16(out, HeaderHCNotifyZoneSvr)
+	putOpcode(out, HeaderHCNotifyZoneSvr)
 	binary.LittleEndian.PutUint32(out[2:], p.CID)
 	putCString(out[6:6+MapNameLengthExt], p.MapName)
 	copy(out[22:26], p.IP[:]) // network order
@@ -867,7 +867,7 @@ type ZCAcceptEnter struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCAcceptEnter) Encode() ([]byte, error) {
 	out := make([]byte, 13)
-	putLE16(out, HeaderZCAcceptEnter)
+	putOpcode(out, HeaderZCAcceptEnter)
 	binary.LittleEndian.PutUint32(out[2:], p.StartTime)
 	PackPosDir(out[6:9], p.X, p.Y, p.Dir)
 	out[9] = 5 // xSize: the fork writes 5 and the client ignores it
@@ -928,7 +928,7 @@ type ZCNotifyMove struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCNotifyMove) Encode() ([]byte, error) {
 	out := make([]byte, 12)
-	putLE16(out, HeaderZCNotifyMove)
+	putOpcode(out, HeaderZCNotifyMove)
 	binary.LittleEndian.PutUint32(out[2:], p.MoveStartTime)
 	copy(out[6:], p.Path[:])
 	return out, nil
@@ -944,7 +944,7 @@ type ZCChangeDir struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCChangeDir) Encode() ([]byte, error) {
 	out := make([]byte, 9)
-	putLE16(out, HeaderZCChangeDir)
+	putOpcode(out, HeaderZCChangeDir)
 	binary.LittleEndian.PutUint32(out[2:], p.ID)
 	binary.LittleEndian.PutUint16(out[6:], p.HeadDir)
 	out[8] = p.Dir
@@ -960,7 +960,7 @@ type ZCNotifyVanish struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCNotifyVanish) Encode() ([]byte, error) {
 	out := make([]byte, 7)
-	putLE16(out, HeaderZCNotifyVanish)
+	putOpcode(out, HeaderZCNotifyVanish)
 	binary.LittleEndian.PutUint32(out[2:], p.ID)
 	out[6] = p.Type
 	return out, nil
@@ -1016,7 +1016,7 @@ type ZCParChange struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCParChange) Encode() ([]byte, error) {
 	out := make([]byte, 8)
-	putLE16(out, HeaderZCParChange)
+	putOpcode(out, HeaderZCParChange)
 	binary.LittleEndian.PutUint16(out[2:], p.Var)
 	binary.LittleEndian.PutUint32(out[4:], uint32(p.Value)) //nolint:gosec // two's complement by design
 	return out, nil
@@ -1032,7 +1032,7 @@ type ZCLongParChange struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCLongParChange) Encode() ([]byte, error) {
 	out := make([]byte, 8)
-	putLE16(out, HeaderZCLongParChange)
+	putOpcode(out, HeaderZCLongParChange)
 	binary.LittleEndian.PutUint16(out[2:], p.Var)
 	binary.LittleEndian.PutUint32(out[4:], uint32(p.Value)) //nolint:gosec // two's complement by design
 	return out, nil
@@ -1049,7 +1049,7 @@ type ZCLongLongParChange struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCLongLongParChange) Encode() ([]byte, error) {
 	out := make([]byte, 12)
-	putLE16(out, HeaderZCLongLongParChange)
+	putOpcode(out, HeaderZCLongLongParChange)
 	binary.LittleEndian.PutUint16(out[2:], p.Var)
 	binary.LittleEndian.PutUint64(out[4:], uint64(p.Value)) //nolint:gosec // two's complement by design
 	return out, nil
@@ -1061,7 +1061,7 @@ type ZCNotifyTime struct{ Time uint32 }
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCNotifyTime) Encode() ([]byte, error) {
 	out := make([]byte, 6)
-	putLE16(out, HeaderZCNotifyTime)
+	putOpcode(out, HeaderZCNotifyTime)
 	binary.LittleEndian.PutUint32(out[2:], p.Time)
 	return out, nil
 }
@@ -1097,7 +1097,7 @@ type ZCNotifyAct struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCNotifyAct) Encode() ([]byte, error) {
 	out := make([]byte, 34)
-	putLE16(out, HeaderZCNotifyAct)
+	putOpcode(out, HeaderZCNotifyAct)
 	binary.LittleEndian.PutUint32(out[2:], p.SrcID)
 	binary.LittleEndian.PutUint32(out[6:], p.TargetID)
 	binary.LittleEndian.PutUint32(out[10:], uint32(p.ServerTick)) //nolint:gosec // two's complement by design
@@ -1418,7 +1418,7 @@ type HCACceptEnter2 struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p HCACceptEnter2) Encode() ([]byte, error) {
 	out := make([]byte, 29)
-	putLE16(out, HeaderHCAcceptEnter2)
+	putOpcode(out, HeaderHCAcceptEnter2)
 	putLE16(out[2:], uint16(len(out))) //nolint:gosec // the packet is 29 bytes
 	out[4] = p.Normal
 	out[5] = p.Premium
@@ -1435,7 +1435,7 @@ type HCCharListNotify struct{ Total uint32 }
 // Encode writes the packet including its 2-byte opcode.
 func (p HCCharListNotify) Encode() ([]byte, error) {
 	out := make([]byte, 6)
-	putLE16(out, HeaderHCCharListNotify)
+	putOpcode(out, HeaderHCCharListNotify)
 	binary.LittleEndian.PutUint32(out[2:], p.Total)
 	return out, nil
 }
@@ -1454,7 +1454,7 @@ type HCBlockCharacter struct{ Characters []BlockedCharacter }
 // Encode writes the packet including its 2-byte opcode.
 func (p HCBlockCharacter) Encode() ([]byte, error) {
 	out := make([]byte, 4+24*len(p.Characters))
-	putLE16(out, HeaderHCBlockCharacter)
+	putOpcode(out, HeaderHCBlockCharacter)
 	putLE16(out[2:], uint16(len(out))) //nolint:gosec // the list is bounded by the character count
 	for i, c := range p.Characters {
 		base := 4 + 24*i
@@ -1487,7 +1487,7 @@ type ZCNpcAckMapMove struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCNpcAckMapMove) Encode() ([]byte, error) {
 	out := make([]byte, 22)
-	putLE16(out, HeaderZCNpcAckMapMove)
+	putOpcode(out, HeaderZCNpcAckMapMove)
 	putCString(out[2:18], p.MapName)
 	binary.LittleEndian.PutUint16(out[18:], p.X)
 	binary.LittleEndian.PutUint16(out[20:], p.Y)
@@ -1540,7 +1540,7 @@ type ZCNpcAckServerMove struct {
 // Encode writes the packet including its 2-byte opcode.
 func (p ZCNpcAckServerMove) Encode() ([]byte, error) {
 	out := make([]byte, 156)
-	putLE16(out, HeaderZCNpcAckServerMove)
+	putOpcode(out, HeaderZCNpcAckServerMove)
 	putCString(out[2:18], p.MapName)
 	binary.LittleEndian.PutUint16(out[18:], p.X)
 	binary.LittleEndian.PutUint16(out[20:], p.Y)

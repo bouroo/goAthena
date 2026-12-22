@@ -184,6 +184,20 @@ boot (`migrate` is the only writer of schema):
 - **Map / Zone**: `GOATHENA_MAP_MAPS`, `GOATHENA_MAP_CACHE`,
   `GOATHENA_MAP_DATA_DIR`, `GOATHENA_MAP_SPAWN_FILES`, `GOATHENA_MAP_NPC_FILES`,
   `GOATHENA_ZONE_DEFAULT_IP`, `GOATHENA_ZONE_DEFAULT_PORT`
+- **Protocol / Multi-client opcodes**: `GOATHENA_PROTOCOL_OPCODE_FILE`
+  (`protocol.opcode_file` in `config.yaml`) loads a YAML opcode profile so
+  different client `PACKETVER` builds work without editing Go code. Generate a
+  standalone profile from any rAthena tree with `clang++`:
+
+  ```sh
+  go run ./internal/protocol/gen -packetver 20250604 -format yaml -out config/opcodes/20250604.yml
+  go run ./internal/protocol/gen -packetver 20121212 -format yaml -out config/opcodes/20121212.yml
+  go run ./internal/protocol/gen -src /path/to/rathena/src -packetver 20211103 -format yaml -out config/opcodes/20211103.yml
+  ```
+
+  Minimal overlay files can set `inherit_default: true` and list only changed
+  entries under `opcodes:` (canonical name -> wire hex opcode). Sample files ship
+  in `config/opcodes/`.
 - **Net limits (`net:`)**: `idle_timeout` (`1m`, refreshed only on decoded
   frames), `frame_rate` (`200`), `frame_burst` (`400`), `max_pending_bytes`
   (`65536`, min `32768`), `write_queue` (`64`), each with a `GOATHENA_NET_*`
