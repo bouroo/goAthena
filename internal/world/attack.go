@@ -200,12 +200,48 @@ func (s *Shard) mobDeath(e *entity) {
 // stays known to the shard so CZ_RESTART can bring it back; it leaves the AOI
 // grid and the map's player list meanwhile, so nothing else sees or hits a
 // corpse.
+// Death EXP penalty defaults from third_party/rathenaThailand/conf/battle/exp.conf:80-86:
+// death_penalty_type: 1 (% of exp needed for next level, floored at 0),
+// death_penalty_base: 300 (3.00%), death_penalty_job: 300 (3.00%).
+const (
+	deathPenaltyBase uint64 = 300
+	deathPenaltyJob  uint64 = 300
+	deathPenaltyDen  uint64 = 10000
+)
+
+func (s *Shard) applyDeathExpPenalty(e *entity) {
+	if s.exp == nil {
+		return
+	}
+	ch := &e.char
+	job := data.JobName(ch.Class)
+	if next := s.expToNextBase(job, int(ch.BaseLevel)); next > 0 && ch.BaseExp > 0 {
+		loss := next * deathPenaltyBase / deathPenaltyDen
+		if loss > ch.BaseExp {
+			ch.BaseExp = 0
+		} else {
+			ch.BaseExp -= loss
+		}
+		s.sendLongLong(e, protocol.SPBaseExp, int64(ch.BaseExp)) //nolint:gosec // capped at maxExp
+	}
+	if next := s.expToNextJob(job, int(ch.JobLevel)); next > 0 && ch.JobExp > 0 {
+		loss := next * deathPenaltyJob / deathPenaltyDen
+		if loss > ch.JobExp {
+			ch.JobExp = 0
+		} else {
+			ch.JobExp -= loss
+		}
+		s.sendLongLong(e, protocol.SPJobExp, int64(ch.JobExp)) //nolint:gosec // capped at maxExp
+	}
+}
+
 func (s *Shard) playerDeath(e *entity) {
 	if e.dead {
 		return
 	}
 	e.dead = true
 	e.walkPath = nil
+	s.applyDeathExpPenalty(e)
 	s.hideUnit(e, vanishDead)
 	s.persistPlayer(e)
 	s.logger().Info("player died", "account", e.id, "char", e.charID,
