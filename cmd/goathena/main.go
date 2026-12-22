@@ -325,7 +325,7 @@ func newMapServer(
 	if err != nil {
 		return nil, err
 	}
-	mobs, items, jobs, exp, statPoints := loadGameData(cfg.Map.DataDir, log)
+	mobs, items, jobs, exp, statPoints, attrFix, sizeFix := loadGameData(cfg.Map.DataDir, log)
 
 	advertiseMap(ctx, cfg, shared.zones, log)
 	return &world.Server{
@@ -344,6 +344,8 @@ func newMapServer(
 		Jobs:       jobs,
 		Exp:        exp,
 		StatPoints: statPoints,
+		AttrFix:    attrFix,
+		SizeFix:    sizeFix,
 		Inventory:  persistence.Items{DB: db},
 		Storage:    persistence.Items{DB: db},
 		Context:    ctx,
@@ -430,15 +432,15 @@ func startItemRows(items []config.StartItem) []char.StartItem {
 // unreadable tree is a warning, not a stop: the shard still spawns and drops,
 // with the packet defaults, an ETC drop type, a bare hand's 500 ms and no next
 // level requirement.
-func loadGameData(dir string, log *slog.Logger) (*data.Mobs, *data.Items, *data.JobStats, *data.ExpTable, *data.StatPoints) {
+func loadGameData(dir string, log *slog.Logger) (*data.Mobs, *data.Items, *data.JobStats, *data.ExpTable, *data.StatPoints, *data.AttrTable, data.SizeTable) {
 	if dir == "" {
 		log.Warn("map.data_dir is empty: mob stats, item types and job tables use their defaults")
-		return nil, nil, nil, nil, nil
+		return nil, nil, nil, nil, nil, nil, nil
 	}
 	root, err := data.Open(dir)
 	if err != nil {
 		log.Warn("map data dir unusable: defaults apply", "dir", dir, "err", err)
-		return nil, nil, nil, nil, nil
+		return nil, nil, nil, nil, nil, nil, nil
 	}
 	// Items first: a mob's drop table names its drops, so the mob load needs
 	// the item index to resolve them.
@@ -470,7 +472,18 @@ func loadGameData(dir string, log *slog.Logger) (*data.Mobs, *data.Items, *data.
 		log.Warn("statpoint table unusable", "dir", dir, "err", err)
 		statPoints = nil
 	}
-	return mobs, items, jobs, exp, statPoints
+	var attrFix *data.AttrTable
+	if tbl, err := root.LoadAttrFix(); err != nil {
+		log.Warn("attr_fix table unusable", "dir", dir, "err", err)
+	} else {
+		attrFix = &tbl
+	}
+	sizeFix, err := root.LoadSizeFix()
+	if err != nil {
+		log.Warn("size_fix table unusable", "dir", dir, "err", err)
+		sizeFix = nil
+	}
+	return mobs, items, jobs, exp, statPoints, attrFix, sizeFix
 }
 
 // advertiseMap claims every configured map at this shard's listener address,

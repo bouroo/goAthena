@@ -384,3 +384,27 @@ func TestIgnoreMeleeTakesOneDamage(t *testing.T) {
 		t.Fatalf("plant miss = %+v, want miss for 0", got)
 	}
 }
+
+func TestApplyCombatModifiers(t *testing.T) {
+	attr := data.DefaultAttrTable()
+	attr[0][0][8] = 25 // Neutral -> Ghost1 = 25%
+	attr[3][0][8] = 0  // Neutral -> Ghost4 = 0%
+	sizes := data.SizeTable{"dagger": {100, 75, 50}}
+	s := &Shard{attrFix: &attr, sizeFix: sizes}
+
+	pc := &stats{player: true, weaponSubType: "Dagger", element: "Neutral", elementLevel: 1}
+	ghost1 := &stats{element: "Ghost", elementLevel: 1, size: "Large"}
+	res := meleeAttack{Hit: true, Damage: 100}
+	s.applyCombatModifiers(pc, ghost1, &res)
+	// 100 * 50% (Dagger vs Large) = 50; 50 * 25% (Neutral vs Ghost1) = 12.
+	if res.Damage != 12 {
+		t.Fatalf("Damage(Dagger->Large Ghost1) = %d, want 12", res.Damage)
+	}
+
+	ghost4 := &stats{element: "Ghost", elementLevel: 4, size: "Small"}
+	res = meleeAttack{Hit: true, Damage: 100}
+	s.applyCombatModifiers(pc, ghost4, &res)
+	if res.Damage != 0 {
+		t.Fatalf("Damage(Neutral->Ghost4) = %d, want 0", res.Damage)
+	}
+}

@@ -260,25 +260,29 @@ func playerStats(ch *persistence.Character, l loadout) stats {
 	luk := int32(ch.Luk)         //nolint:gosec // same
 	weapon := dex + l.weaponAtk
 	s := stats{
-		level:      level,
-		str:        str,
-		agi:        agi,
-		vit:        vit,
-		intel:      int32(ch.Int), //nolint:gosec // same
-		dex:        dex,
-		luk:        luk,
-		hit:        min32(level+dex, math.MaxInt16),
-		flee:       min32(level+agi, math.MaxInt16),
-		def1:       l.def,
-		def2:       min32(vit, math.MaxInt16),
-		cri:        10 + luk*10/3,
-		flee2:      luk + 10,
-		batk:       str + (str/10)*(str/10) + dex/5 + luk/5,
-		atkMin:     weapon,
-		atkMax:     weapon,
-		rangeCells: l.weaponRange,
-		amotion:    playerAttackDelay(agi, dex, l.baseASPD()),
-		player:     true,
+		level:         level,
+		str:           str,
+		agi:           agi,
+		vit:           vit,
+		intel:         int32(ch.Int), //nolint:gosec // same
+		dex:           dex,
+		luk:           luk,
+		hit:           min32(level+dex, math.MaxInt16),
+		flee:          min32(level+agi, math.MaxInt16),
+		def1:          l.def,
+		def2:          min32(vit, math.MaxInt16),
+		cri:           10 + luk*10/3,
+		flee2:         luk + 10,
+		batk:          str + (str/10)*(str/10) + dex/5 + luk/5,
+		atkMin:        weapon,
+		atkMax:        weapon,
+		rangeCells:    l.weaponRange,
+		amotion:       playerAttackDelay(agi, dex, l.baseASPD()),
+		player:        true,
+		element:       "Neutral",
+		elementLevel:  1,
+		size:          "Medium",
+		weaponSubType: l.weaponType,
 	}
 	if s.cri < 1 {
 		s.cri = 1
@@ -310,24 +314,27 @@ func mobStats(m data.Mob) stats {
 	str := int32(m.Str)     //nolint:gosec // same
 	luk := int32(m.Luk)     //nolint:gosec // same
 	s := stats{
-		level:       level,
-		str:         str,
-		agi:         agi,
-		vit:         vit,
-		intel:       int32(m.Int), //nolint:gosec // same
-		dex:         dex,
-		luk:         luk,
-		def1:        int32(m.Defense), //nolint:gosec // a mob_db uint16
-		hit:         min32(level+dex, math.MaxInt16),
-		flee:        min32(level+agi, math.MaxInt16),
-		def2:        min32(vit, math.MaxInt16),
-		cri:         0,
-		flee2:       0,
-		batk:        0,
-		atkMin:      int32(m.AttackMin()),            //nolint:gosec // a mob_db uint16
-		atkMax:      int32(m.AttackMax()),            //nolint:gosec // same
-		rangeCells:  int32(maxInt(m.AttackRange, 1)), //nolint:gosec // a mob_db range is a uint16
-		ignoreMelee: m.Modes["IgnoreMelee"],
+		level:        level,
+		str:          str,
+		agi:          agi,
+		vit:          vit,
+		intel:        int32(m.Int), //nolint:gosec // same
+		dex:          dex,
+		luk:          luk,
+		def1:         int32(m.Defense), //nolint:gosec // a mob_db uint16
+		hit:          min32(level+dex, math.MaxInt16),
+		flee:         min32(level+agi, math.MaxInt16),
+		def2:         min32(vit, math.MaxInt16),
+		cri:          0,
+		flee2:        0,
+		batk:         0,
+		atkMin:       int32(m.AttackMin()),            //nolint:gosec // a mob_db uint16
+		atkMax:       int32(m.AttackMax()),            //nolint:gosec // same
+		rangeCells:   int32(maxInt(m.AttackRange, 1)), //nolint:gosec // a mob_db range is a uint16
+		ignoreMelee:  m.Modes["IgnoreMelee"],
+		element:      m.Element,
+		elementLevel: m.ElementLevel,
+		size:         m.Size,
 	}
 	return s
 }

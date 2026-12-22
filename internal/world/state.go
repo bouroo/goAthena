@@ -48,6 +48,8 @@ type Shard struct {
 	exp *data.ExpTable
 	// statPoints is statpoint.yml's cumulative table. Nil grants none.
 	statPoints *data.StatPoints
+	attrFix    *data.AttrTable
+	sizeFix    data.SizeTable
 	log        *slog.Logger
 
 	respawnMS  int64
@@ -105,7 +107,13 @@ type ShardConfig struct {
 	// StatPoints is statpoint.yml: the status points a level-up grants. Nil
 	// grants none, which is what a tree without the file reports.
 	StatPoints *data.StatPoints
-	Log        *slog.Logger
+	// AttrFix is db/pre-re/attr_fix.yml: elemental damage modifiers. Nil
+	// leaves elemental damage at 100%.
+	AttrFix *data.AttrTable
+	// SizeFix is db/size_fix.yml + db/pre-re/size_fix.yml: weapon size
+	// modifiers. Nil leaves size damage at 100%.
+	SizeFix data.SizeTable
+	Log     *slog.Logger
 	// ManualTicks keeps run's ticker off, so a test drives Advance itself.
 	ManualTicks bool
 	// Debug enables the owner-goroutine assertion.
@@ -143,6 +151,8 @@ func newShard(cfg ShardConfig) *Shard {
 		jobs:       cfg.Jobs,
 		exp:        cfg.Exp,
 		statPoints: cfg.StatPoints,
+		attrFix:    cfg.AttrFix,
+		sizeFix:    cfg.SizeFix,
 		log:        cfg.Log,
 		respawnMS:  cfg.RespawnMS,
 		dropItem:   cfg.DropItem,

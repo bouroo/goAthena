@@ -28,6 +28,8 @@ func (s *Server) shardConfig() ShardConfig {
 		Jobs:       s.Jobs,
 		Exp:        s.Exp,
 		StatPoints: s.StatPoints,
+		AttrFix:    s.AttrFix,
+		SizeFix:    s.SizeFix,
 		Log:        s.Log,
 		Persist:    s.persistShard,
 		Handoff:    s.redirect,

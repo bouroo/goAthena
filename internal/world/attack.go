@@ -51,6 +51,35 @@ func (s *Shard) inAttackRange(src, target *entity) bool {
 	return int32(d) <= rng //nolint:gosec // a coordinate difference
 }
 
+// applyCombatModifiers applies pre-renewal weapon size fix (for players) and
+// elemental attribute fix (battle_attr_fix) when the corresponding tables are
+// loaded. Plant/MD_IGNOREMELEE targets stay at 1 damage.
+func (s *Shard) applyCombatModifiers(attacker, target *stats, res *meleeAttack) {
+	if !res.Hit || target.ignoreMelee {
+		return
+	}
+	dmg := res.Damage
+	if attacker.player && s.sizeFix != nil && attacker.weaponSubType != "" && target.size != "" {
+		if ratio := s.sizeFix.Ratio(attacker.weaponSubType, target.size); ratio != 100 {
+			dmg = dmg * ratio / 100
+		}
+	}
+	if s.attrFix != nil && attacker.element != "" && target.element != "" {
+		ratio := s.attrFix.Ratio(target.elementLevel, attacker.element, target.element)
+		if ratio != 100 {
+			dmg = dmg * ratio / 100
+			if ratio == 0 {
+				res.Damage = 0
+				return
+			}
+		}
+	}
+	if dmg < minDamage {
+		dmg = minDamage
+	}
+	res.Damage = dmg
+}
+
 // attack runs one swing: the cooldown check, the formula, the packet, the damage
 // and the consequences. Every roll comes from the shard PRNG, so a test that
 // drives Advance gets a repeatable fight.
@@ -66,6 +95,7 @@ func (s *Shard) attack(src, target *entity) {
 		rolls[i] = int32(s.rngInt(0, 999)) //nolint:gosec // bounded above
 	}
 	res := resolveMelee(&src.stats, &target.stats, rolls)
+	s.applyCombatModifiers(&src.stats, &target.stats, &res)
 
 	// clif_damage's srcSpeed is amotion and dmgSpeed the target's dmotion.
 	pkt, err := protocol.ZCNotifyAct{

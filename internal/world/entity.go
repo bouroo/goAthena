@@ -170,7 +170,11 @@ type stats struct {
 	// ignoreMelee marks MD_IGNOREMELEE (Modes: IgnoreMelee: true), so short-
 	// range weapon hits deal 1 damage (is_infinite_defense, battle.cpp:2901,
 	// battle_calc_attack_plant, battle.cpp:4951).
-	ignoreMelee bool
+	ignoreMelee   bool
+	element       string
+	elementLevel  int
+	size          string
+	weaponSubType string
 }
 
 func (e *entity) isPlayer() bool { return e.kind == kindPlayer }
