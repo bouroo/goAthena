@@ -171,7 +171,7 @@ func compileAndRunProbe(src string, packetver int) (string, error) {
 	binPath := filepath.Join(tmp, "gen")
 	args = append(args, "-o", binPath, genPath)
 
-	if out, err := exec.Command("clang++", args...).CombinedOutput(); err != nil {
+	if out, err := exec.Command("clang++", args...).CombinedOutput(); err != nil { //nolint:gosec // operator-specified fork path and numeric PACKETVER
 		return "", fmt.Errorf("clang++: %w\n%s", err, out)
 	}
 	raw, err := exec.Command(binPath).Output() //nolint:gosec // binary just built by this command
