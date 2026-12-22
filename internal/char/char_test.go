@@ -453,36 +453,31 @@ func TestCharDeleteTrio(t *testing.T) {
 	}
 
 	// Step 3: Accept deletion with wrong birthdate (0x0829 -> 0x082A result 5).
-	accept := make([]byte, 12)
-	binary.LittleEndian.PutUint16(accept, protocol.HeaderCHDeleteChar3)
-	binary.LittleEndian.PutUint32(accept[2:], 150000)
-	copy(accept[6:], "000101")
-	if _, err := conn.Write(accept); err != nil {
-		t.Fatal(err)
-	}
-	opcode, body = readPacket(t, conn)
-	if opcode != protocol.HeaderHCDeleteChar3 {
-		t.Fatalf("bad accept opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCDeleteChar3)
-	}
-	if res := int32(binary.LittleEndian.Uint32(body[4:])); res != deleteAcceptWrongKey {
-		t.Fatalf("bad accept result = %d, want %d", res, deleteAcceptWrongKey)
-	}
+	assertDeleteAccept(t, conn, 150000, "000101", 0, deleteAcceptWrongKey)
 
 	// Step 4: Accept deletion with matching YYMMDD (000317 for 2000-03-17).
 	// Expect char list refresh (4 packets) then 0x082A result 1.
-	copy(accept[6:], "000317")
+	assertDeleteAccept(t, conn, 150000, "000317", 4, deleteAcceptOK)
+}
+
+func assertDeleteAccept(t *testing.T, conn net.Conn, cid uint32, birthdate string, drain int, want int32) {
+	t.Helper()
+	accept := make([]byte, 12)
+	binary.LittleEndian.PutUint16(accept, protocol.HeaderCHDeleteChar3)
+	binary.LittleEndian.PutUint32(accept[2:], cid)
+	copy(accept[6:], birthdate)
 	if _, err := conn.Write(accept); err != nil {
 		t.Fatal(err)
 	}
-	for range 4 {
+	for range drain {
 		readPacket(t, conn)
 	}
-	opcode, body = readPacket(t, conn)
+	opcode, body := readPacket(t, conn)
 	if opcode != protocol.HeaderHCDeleteChar3 {
 		t.Fatalf("accept opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCDeleteChar3)
 	}
-	if res := int32(binary.LittleEndian.Uint32(body[4:])); res != deleteAcceptOK {
-		t.Fatalf("accept result = %d, want %d", res, deleteAcceptOK)
+	if res := int32(binary.LittleEndian.Uint32(body[4:])); res != want {
+		t.Fatalf("accept result = %d, want %d", res, want)
 	}
 }
 
