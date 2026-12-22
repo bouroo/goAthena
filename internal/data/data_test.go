@@ -312,3 +312,169 @@ func TestParseHeal(t *testing.T) {
 		}
 	}
 }
+
+func TestStatPointsLoadAndGain(t *testing.T) {
+	dir := t.TempDir()
+	raw := `Header:
+  Type: STATPOINT_DB
+  Version: 1
+Body:
+  - Level: 1
+    Points: 48
+  - Level: 2
+    Points: 51
+  - Level: 3
+    Points: 54
+  - Level: 4
+    Points: 54
+`
+	if err := os.WriteFile(filepath.Join(dir, "statpoint.yml"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sp, err := (Root{Dir: dir}).LoadStatPoints()
+	if err != nil {
+		t.Fatalf("LoadStatPoints: %v", err)
+	}
+	if got := sp.At(2); got != 51 {
+		t.Fatalf("At(2) = %d, want 51", got)
+	}
+	if got := sp.Gain(1); got != 3 {
+		t.Fatalf("Gain(1) = %d, want 3", got)
+	}
+	if got := sp.Gain(3); got != 0 {
+		t.Fatalf("Gain(3) = %d, want 0", got)
+	}
+	if got := sp.Gain(99); got != 0 {
+		t.Fatalf("Gain(99) = %d, want 0", got)
+	}
+	var nilSP *StatPoints
+	if nilSP.At(1) != 0 || nilSP.Gain(1) != 0 {
+		t.Fatal("nil StatPoints must return 0")
+	}
+}
+
+func TestJobStatsBasePointsAndMaxLevel(t *testing.T) {
+	dir := t.TempDir()
+	jobStats := `Header:
+  Type: JOB_STATS
+  Version: 1
+Body:
+  - Jobs:
+      Novice: true
+    MaxWeight: 20000
+    MaxBaseLevel: 99
+    HpIncrease: 500
+    HpFactor: 0
+    SpIncrease: 100
+    SpFactor: 0
+  - Jobs:
+      Swordman: true
+    HpIncrease: 500
+    HpFactor: 70
+    SpIncrease: 200
+    SpFactor: 0
+`
+	basePoints := `Header:
+  Type: JOB_STATS
+  Version: 1
+Body:
+  - Jobs:
+      Novice: true
+    BaseHp:
+      - Level: 1
+        Hp: 40
+      - Level: 2
+        Hp: 45
+    BaseSp:
+      - Level: 1
+        Sp: 11
+      - Level: 2
+        Sp: 12
+`
+	if err := os.WriteFile(filepath.Join(dir, "job_stats.yml"), []byte(jobStats), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "job_basepoints.yml"), []byte(basePoints), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := (Root{Dir: dir}).LoadJobs()
+	if err != nil {
+		t.Fatalf("LoadJobs: %v", err)
+	}
+	if got := jobs.MaxBaseLevel("Novice"); got != 99 {
+		t.Fatalf("Novice MaxBaseLevel = %d, want 99", got)
+	}
+	if got := jobs.MaxBaseLevel("Swordman"); got != maxLevel {
+		t.Fatalf("Swordman MaxBaseLevel = %d, want %d", got, maxLevel)
+	}
+	if got := jobs.BaseHP("Novice", 0); got != 0 {
+		t.Fatalf("BaseHP(0) = %d, want 0", got)
+	}
+	if got := jobs.BaseSP("Novice", 0); got != 0 {
+		t.Fatalf("BaseSP(0) = %d, want 0", got)
+	}
+	if got := jobs.BaseHP("Novice", 2); got != 45 {
+		t.Fatalf("Novice BaseHP(2) = %d, want 45", got)
+	}
+	if got := jobs.BaseSP("Novice", 2); got != 12 {
+		t.Fatalf("Novice BaseSP(2) = %d, want 12", got)
+	}
+	// Fallback formula path for a job without BaseHp/BaseSp rows.
+	// Level 2: 35 + floor(2*500/100) + floor(70/100*2 + 0.5) = 35 + 10 + 1 = 46.
+	if got := jobs.BaseHP("Swordman", 2); got != 46 {
+		t.Fatalf("Swordman BaseHP(2) = %d, want 46", got)
+	}
+	// Level 2: 10 + floor(2*200/100) = 14.
+	if got := jobs.BaseSP("Swordman", 2); got != 14 {
+		t.Fatalf("Swordman BaseSP(2) = %d, want 14", got)
+	}
+	// Default increase fallback when no row claims the job.
+	if got := jobs.BaseHP("Unknown", 1); got != 40 {
+		t.Fatalf("Unknown BaseHP(1) = %d, want 40", got)
+	}
+	if got := jobs.BaseSP("Unknown", 1); got != 11 {
+		t.Fatalf("Unknown BaseSP(1) = %d, want 11", got)
+	}
+}
+
+func TestExpTableMaxLevels(t *testing.T) {
+	dir := t.TempDir()
+	raw := `Header:
+  Type: JOB_EXP_DB
+  Version: 1
+Body:
+  - Jobs:
+      Novice: true
+    MaxBaseLevel: 99
+    MaxJobLevel: 10
+    BaseExp:
+      - Level: 1
+        Exp: 9
+    JobExp:
+      - Level: 1
+        Exp: 10
+`
+	if err := os.WriteFile(filepath.Join(dir, "job_exp.yml"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exp, err := (Root{Dir: dir}).LoadExp()
+	if err != nil {
+		t.Fatalf("LoadExp: %v", err)
+	}
+	if got := exp.MaxBaseLevel("Novice"); got != 99 {
+		t.Fatalf("MaxBaseLevel(Novice) = %d, want 99", got)
+	}
+	if got := exp.MaxJobLevel("Novice"); got != 10 {
+		t.Fatalf("MaxJobLevel(Novice) = %d, want 10", got)
+	}
+	if got := exp.MaxBaseLevel("Swordman"); got != maxLevel {
+		t.Fatalf("MaxBaseLevel(Swordman) = %d, want %d", got, maxLevel)
+	}
+	if got := exp.MaxJobLevel("Swordman"); got != maxLevel {
+		t.Fatalf("MaxJobLevel(Swordman) = %d, want %d", got, maxLevel)
+	}
+	var nilExp *ExpTable
+	if nilExp.MaxBaseLevel("Novice") != maxLevel || nilExp.MaxJobLevel("Novice") != maxLevel {
+		t.Fatalf("nil ExpTable must fall back to %d", maxLevel)
+	}
+}

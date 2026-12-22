@@ -98,7 +98,12 @@ func TestLoginChildSpansNestUnderFrameSpan(t *testing.T) {
 				name, span.SpanContext().TraceID(), frame.SpanContext().TraceID())
 		}
 	}
-	sessRec, ok, err := login.Sessions.Get(t.Context(), accs.byUserID["hero"].AccountID)
+	assertSessionTraceParent(t, login, accs.byUserID["hero"].AccountID)
+}
+
+func assertSessionTraceParent(t *testing.T, login *LoginServer, accountID uint32) {
+	t.Helper()
+	sessRec, ok, err := login.Sessions.Get(t.Context(), accountID)
 	if err != nil || !ok {
 		t.Fatalf("session missing: ok=%v err=%v", ok, err)
 	}
