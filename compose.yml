@@ -56,7 +56,7 @@ services:
       - "6900:6900"   # login
       - "6121:6121"   # char
       - "5121:5121"   # map
-      - "8080:8080"   # healthz / readyz / metrics
+      - "8080:8080"   # healthz / readyz / metrics / version
     healthcheck:
       test: ["CMD", "/healthcheck", "-addr", "http://127.0.0.1:8080", "-ready"]
       interval: 10s

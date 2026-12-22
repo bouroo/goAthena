@@ -256,7 +256,7 @@ func readPacket(t *testing.T, conn net.Conn) (uint16, []byte) {
 		rest := make([]byte, 27)
 		readFull(t, conn, rest)
 		return opcode, rest[2:]
-	case protocol.HeaderHCAcceptEnter, protocol.HeaderHCBlockCharacter:
+	case protocol.HeaderHCAcceptEnter, protocol.HeaderHCBlockCharacter, protocol.HeaderHCAckCharInfoPerPage:
 		lenBuf := make([]byte, 2)
 		readFull(t, conn, lenBuf)
 		length := int(binary.LittleEndian.Uint16(lenBuf))
@@ -353,6 +353,51 @@ func TestCharListIsSentAfterConnect(t *testing.T) {
 	}
 	if len(body) != 0 {
 		t.Fatalf("blocked characters = %d, want 0", len(body))
+	}
+}
+
+func TestCharListReqAnswersPerPage(t *testing.T) {
+	gs, chrs := newServer(t)
+	conn := dial(t, gs)
+	connect(t, conn)
+	echo := make([]byte, 4)
+	readFull(t, conn, echo)
+	for range 4 {
+		readPacket(t, conn)
+	}
+
+	req := make([]byte, 2)
+	binary.LittleEndian.PutUint16(req, protocol.HeaderCHCharListReq)
+	if _, err := conn.Write(req); err != nil {
+		t.Fatal(err)
+	}
+	opcode, body := readPacket(t, conn)
+	if opcode != protocol.HeaderHCAckCharInfoPerPage {
+		t.Fatalf("opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCAckCharInfoPerPage)
+	}
+	if len(body) != protocol.CharacterInfoSize {
+		t.Fatalf("per-page body = %d bytes, want %d", len(body), protocol.CharacterInfoSize)
+	}
+
+	// Add two more characters (total 3) to trigger the fork's empty follow-up packet.
+	if _, err := chrs.Create(t.Context(), persistence.Character{AccountID: testAccountID, Slot: 1, Name: "HeroTwo", Sex: "M"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chrs.Create(t.Context(), persistence.Character{AccountID: testAccountID, Slot: 2, Name: "HeroThree", Sex: "F"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(req); err != nil {
+		t.Fatal(err)
+	}
+	opcode, body = readPacket(t, conn)
+	if opcode != protocol.HeaderHCAckCharInfoPerPage || len(body) != 3*protocol.CharacterInfoSize {
+		t.Fatalf("3-char response = 0x%04X (%d bytes), want 0x%04X (%d bytes)",
+			opcode, len(body), protocol.HeaderHCAckCharInfoPerPage, 3*protocol.CharacterInfoSize)
+	}
+	opcode, body = readPacket(t, conn)
+	if opcode != protocol.HeaderHCAckCharInfoPerPage || len(body) != 0 {
+		t.Fatalf("3-char terminator = 0x%04X (%d bytes), want empty 0x%04X",
+			opcode, len(body), protocol.HeaderHCAckCharInfoPerPage)
 	}
 }
 

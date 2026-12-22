@@ -12,16 +12,17 @@ var outgoingLengths = map[uint16]int{
 	HeaderACAckHash:     -1,
 
 	// Char server.
-	HeaderHCAcceptEnter:    -1,
-	HeaderHCRefuseEnter:    3,
-	HeaderHCAcceptMakeChar: 2 + CharacterInfoSize, // 177
-	HeaderHCRefuseMakeChar: 3,
-	HeaderHCAcceptDelete:   2,
-	HeaderHCRefuseDelete:   3,
-	HeaderHCNotifyZoneSvr:  156,
-	HeaderHCAcceptEnter2:   29,
-	HeaderHCCharListNotify: 6,
-	HeaderHCBlockCharacter: -1,
+	HeaderHCAcceptEnter:        -1,
+	HeaderHCRefuseEnter:        3,
+	HeaderHCAcceptMakeChar:     2 + CharacterInfoSize, // 177
+	HeaderHCRefuseMakeChar:     3,
+	HeaderHCAcceptDelete:       2,
+	HeaderHCRefuseDelete:       3,
+	HeaderHCNotifyZoneSvr:      156,
+	HeaderHCAcceptEnter2:       29,
+	HeaderHCCharListNotify:     6,
+	HeaderHCBlockCharacter:     -1,
+	HeaderHCAckCharInfoPerPage: -1,
 
 	// Map server.
 	HeaderZCAcceptEnter:   13,

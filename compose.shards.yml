@@ -62,7 +62,7 @@ services:
       - ./third_party/rathenaThailand:/app/third_party/rathenaThailand:ro
     ports:
       - "5122:5122"   # map, second shard
-      - "8081:8081"   # healthz / readyz / metrics
+      - "8081:8081"   # healthz / readyz / metrics / version
     healthcheck:
       test: ["CMD", "/healthcheck", "-addr", "http://127.0.0.1:8081", "-ready"]
       interval: 10s

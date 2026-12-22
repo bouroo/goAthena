@@ -10,12 +10,52 @@ transcribed by hand, and the legacy database schema is the fork's own
 
 ## Status
 
-Scaffold, protocol kernel, persistence, game-data readers, the login, char and
-map roles, the world simulation (AOI, combat, inventory including the item-list
-burst and level-up, NPC scripts) and the cross-shard handoff are done. Hardening has landed on the working tree:
-OpenTelemetry frame spans and Prometheus metrics, per-connection net limits, a
-load generator and Kubernetes manifests. See `.kilo/plans/` and
-`docs/handoff.md`.
+Pre-release **`v0.1.0-beta.22`** (milestones M0–M10 plus post-M10 gameplay and
+production-readiness hardening): protocol kernel, legacy persistence, pre-re
+YAML game data, login/char/map roles, world simulation (AOI, combat, inventory
+and equipment list bursts, level-up, `IgnoreMelee` plant defence, NPC demo
+scripts, kafra storage), cross-shard warps and cross-shard respawn, per-connection
+net limits, cross-role OpenTelemetry trace propagation, Prometheus metrics,
+`/version` metadata, load generator, and Kubernetes manifests. See
+[`docs/handoff.md`](docs/handoff.md) for architecture notes and the full commit
+ledger.
+
+## Compatibility with `third_party/rathenaThailand`
+
+### Supported today (PACKETVER 20250604, pre-renewal)
+- **Login (`:6900`)**: `CA_LOGIN`, `CA_LOGIN2`–`4`, `CA_LOGIN_PCBANG` (`0x0277`),
+  `CA_LOGIN_CHANNEL` (`0x02B0`), `CA_REQ_HASH`, IP ban check, session minting
+  (memory or Valkey) with W3C `TraceParent` propagation.
+- **Char (`:6121`)**: session handoff, full character list (`0x082D`, `0x006B`,
+  `0x09A0`, `0x020D`), paged list reply (`CH_CHARLIST_REQ` `0x09A1` →
+  `HC_ACK_CHARINFO_PER_PAGE` `0x0B72`), character creation with `char.start_items`,
+  single-shot deletion (`0x01FB`) with configurable `char.delete_option`
+  (`1` email / `2` birthdate), character select → `HC_NOTIFY_ZONESVR` (`0x0AC5`).
+- **Map (`:5121`)**: `CZ_ENTER` (`0x0888`) → `ZC_ACCEPT_ENTER`, status and
+  inventory/equipment list bursts (`0x0B08`, `0x0B09`, `0x0B39`, `0x0B0B`),
+  walk validation via `db/pre-re/map_cache.dat`, 50 Hz shard tick, AOI
+  (`AREA_SIZE` 14), mob spawns from `npc/pre-re/mobs/`, pre-renewal melee
+  combat including `MD_IGNOREMELEE` (`Modes.IgnoreMelee`) 1-damage plant defence,
+  drops/pickup with `ADDITEM_OVERWEIGHT` refusal, `itemheal` consumables,
+  equip/unequip, base/job level-up with overcarry and max-level clamping,
+  subset NPC dialogs/kafra storage/warps, cross-shard redirect
+  (`ZC_NPCACK_SERVERMOVE` `0x0AC7`), and cross-shard respawn on `CZ_RESTART`.
+
+### Known gaps for a full live RO client
+- **Char server**: 3-step delete trio (`0x0827` → `0x0829` → `0x082B`),
+  rename packets (`0x028D`, `0x08FC`), and `HC_NOTIFY_ACCESSIBLE_MAPNAME`.
+- **Maps**: the shipped `db/pre-re/map_cache.dat` contains 8 maps (`alberta`,
+  `izlude`, `morocc`, `prontera`, `prt_church`, `prt_fild05`, `prt_fild08`,
+  `prt_in`) and omits `new_1-1`; `config.yaml` defaults `char.start_map` to
+  `prontera` accordingly.
+- **NPCs & scripts**: the script subset supports `mes`, `next`, `select`,
+  `input` (numeric), `close`, `warp`, and `storage` (no branching, shops,
+  `F_Kafra`, or `npc/pre-re/warps/` loader). `scripts/npc_demo.txt` provides a
+  demo Guide and Kafra on `prt_fild08`.
+- **Combat & economy**: no skills, status effects, monster chase, element/size/
+  card/refine modifiers, party EXP split, death EXP penalty, or zeny transfers.
+- **Deploy**: `deploy/k8s/` manifests have been validated with `kubectl kustomize`
+  and YAML syntax checks, not yet applied to a live cluster.
 
 ## Layout
 
@@ -23,103 +63,162 @@ load generator and Kubernetes manifests. See `.kilo/plans/` and
 |---|---|
 | `cmd/goathena` | The deployable: `serve` (login/char/map roles) and `migrate`. |
 | `cmd/healthcheck` | Container/orchestrator probe binary. |
-| `cmd/e2e` | Manual login-to-char drive against a running server. |
-| `cmd/loadgen` | Load generator: N sessions through login, char and map enter. |
+| `cmd/e2e` | End-to-end login → char → map → combat/inventory/NPC/redirect driver. |
+| `cmd/loadgen` | Load generator: N concurrent sessions through login, char, and map enter. |
 | `internal/protocol` | Opcode tables, frame codec, packet bodies. Pure; no I/O. |
-| `internal/net` | gnet event loops, per-role framing, write queue, per-connection limits. |
+| `internal/net` | gnet v2 event loops, per-role framing, write queue, per-connection limits. |
 | `internal/persistence` | Embedded legacy schema, migrator, repositories. |
-| `internal/data` | rAthena YAML databases (items, mobs, experience). |
+| `internal/data` | rAthena YAML databases (items, mobs, jobs, experience, statpoints). |
 | `internal/mapcache` | Reader for `db/pre-re/map_cache.dat`. |
-| `internal/auth` | Login role: credential check, session mint. |
-| `internal/char` | Char role: character list, creation, deletion. |
-| `internal/world` | Map role: enter, status and item-list bursts, entities, AOI, tick, combat, level-up, NPCs, shard handoff. |
-| `internal/session` | The login-to-char handoff, in memory or in Valkey. |
-| `internal/zone` | Which map server serves which map. |
-| `internal/loadgen` | The load generator's session flow and latency summary. |
-| `internal/config` | `config.yaml` plus the `GOATHENA_*` env overrides. |
-| `internal/arch` | The dependency rules, as a test. |
-| `internal/platform` | Logging, health registry, OpenTelemetry. |
-| `deploy/k8s` | Kubernetes manifests: namespace, config, secret, migration Job, role workloads, Services. |
+| `internal/auth` | Login role: credential check, IP ban, session mint. |
+| `internal/char` | Char role: character list (`0x006B` / `0x0B72`), create, delete, select. |
+| `internal/world` | Map role: enter, status/item bursts, entities, AOI, tick, combat, level-up, NPCs, handoff. |
+| `internal/session` | Login-to-char/map session handoff (memory or Valkey) with `TraceParent`. |
+| `internal/zone` | Map-to-shard endpoint directory (static or Valkey). |
+| `internal/loadgen` | Load generator session flow and latency summary. |
+| `internal/config` | `config.yaml` plus `GOATHENA_*` environment overrides. |
+| `internal/arch` | Dependency rules enforced as a test. |
+| `internal/platform` | Logging, health registry, OpenTelemetry, build version metadata. |
+| `scripts` | Demo NPC scripts (`scripts/npc_demo.txt`) for `prt_fild08`. |
+| `deploy/k8s` | Kubernetes manifests (see `deploy/k8s/README.md`). |
 
-Dependency direction is enforced by `depguard` in `.golangci.yml`: the protocol
-kernel imports neither the database nor the game data.
+Dependency direction is enforced by `depguard` in `.golangci.yml` and
+`internal/arch`: the protocol kernel imports neither the database nor game data,
+and roles never import each other.
 
-## Running
+## Setup & Running
+
+### 1. Initialize the `rathenaThailand` submodule
+
+`third_party/rathenaThailand` provides `db/pre-re/` (items, mobs, jobs, exp,
+statpoints, `map_cache.dat`) and `npc/pre-re/mobs/` spawn files. It is excluded
+from the container image build context and mounted read-only by Compose:
 
 ```sh
-docker compose up --build   # migrate + the roles + MariaDB + Valkey
+git submodule update --init --depth 1 third_party/rathenaThailand
+```
+
+Without the mount, goAthena still boots: walks are unvalidated, no mobs spawn
+from files, and packet defaults apply.
+
+### 2. Single-node Docker Compose stack
+
+```sh
+docker compose up -d --build   # migrate + login/char/map + MariaDB + Valkey + NATS
+```
+
+`compose.yml` starts new characters on `prt_fild08` `(200,200)` with a Knife,
+Cotton Shirt, and 10 Red Potions so the end-to-end test runs directly against
+the Poring field and demo NPCs. (`config.yaml` keeps `prontera (156,191)` and
+the Knife/Cotton Shirt pair as production defaults.)
+
+### 3. Two-shard Docker Compose stack
+
+```sh
+docker compose -f compose.yml -f compose.shards.yml up -d --build
+```
+
+- `goathena` (shard A, `:5121`, control `:8080`): login, char, and `prt_fild08`
+- `goathena-b` (shard B, `:5122`, control `:8081`): `prontera`
+
+Both shards register their served maps in Valkey, so the demo Guide's warp to
+`prontera` (or a cross-shard `CZ_RESTART`) redirects the client with
+`ZC_NPCACK_SERVERMOVE`.
+
+### 4. Local binary
+
+```sh
+go run ./cmd/goathena migrate -config config.yaml
 go run ./cmd/goathena serve -config config.yaml
 ```
 
-Configuration is `config.yaml` plus `GOATHENA_*` environment overrides
-(`GOATHENA_DATABASE_DSN`, `GOATHENA_LISTEN_MAP`, …), validated at boot.
-`migrate` is the only writer of schema.
+### Configuration & Environment Overrides
 
-The `net:` section sets the per-connection limits every game listener
-enforces: `idle_timeout` (1m, a connection that delivers no complete frame is
-reaped), `frame_rate` (200) with `frame_burst` (400) as the token-bucket
-capacity, `max_pending_bytes` (65536) on bytes received but not yet forming a
-complete frame, and `write_queue` (64). Each has a `GOATHENA_NET_*` override.
+All keys in `config.yaml` accept `GOATHENA_*` overrides and are validated at
+boot (`migrate` is the only writer of schema):
 
-Control plane on `:8080`: `/healthz` (liveness), `/readyz` (dependency checks),
-`/metrics` (Prometheus, including the `goathena.frames`, `goathena.frame.errors`,
-`goathena.frame.duration` and `goathena.connections` instruments).
+- **Core**: `GOATHENA_ROLE`, `GOATHENA_DATABASE_DSN`, `GOATHENA_VALKEY_ADDR`,
+  `GOATHENA_LISTEN_LOGIN`, `GOATHENA_LISTEN_CHAR`, `GOATHENA_LISTEN_MAP`,
+  `GOATHENA_HTTP_ADDR`
+- **Auth / Char**: `GOATHENA_AUTH_MD5_PASSWORDS`, `GOATHENA_AUTH_IP_BAN`,
+  `GOATHENA_AUTH_SESSION_TTL`, `GOATHENA_AUTH_CHAR_SERVERS`,
+  `GOATHENA_CHAR_START_MAP`, `GOATHENA_CHAR_START_X`, `GOATHENA_CHAR_START_Y`,
+  `GOATHENA_CHAR_START_ITEMS`, `GOATHENA_CHAR_DELETE_OPTION` (`1` = email,
+  `2` = birthdate, default `2`)
+- **Map / Zone**: `GOATHENA_MAP_MAPS`, `GOATHENA_MAP_CACHE`,
+  `GOATHENA_MAP_DATA_DIR`, `GOATHENA_MAP_SPAWN_FILES`, `GOATHENA_MAP_NPC_FILES`,
+  `GOATHENA_ZONE_DEFAULT_IP`, `GOATHENA_ZONE_DEFAULT_PORT`
+- **Net limits (`net:`)**: `idle_timeout` (`1m`, refreshed only on decoded
+  frames), `frame_rate` (`200`), `frame_burst` (`400`), `max_pending_bytes`
+  (`65536`, min `32768`), `write_queue` (`64`), each with a `GOATHENA_NET_*`
+  override.
 
-Kubernetes: `kubectl apply -k deploy/k8s` (namespace, config, secret,
-migration Job, login/char Deployments, map StatefulSet, Services). See
-`deploy/k8s/README.md` for the prerequisites and the advertised-address
-overrides (`GOATHENA_ZONE_DEFAULT_IP`, `GOATHENA_AUTH_CHAR_SERVERS`).
+### Control Plane (`:8080`)
 
-## Development
+- `GET /healthz` — liveness (200 while running)
+- `GET /readyz` — readiness (checks MariaDB and Valkey)
+- `GET /metrics` — Prometheus metrics (`goathena.frames`,
+  `goathena.frame.errors`, `goathena.frame.duration`, `goathena.connections`)
+- `GET /version` — build metadata JSON (`version`, `commit`, `build_time`),
+  stamped via `VERSION`, `COMMIT`, and `BUILD_TIME` build args in `Containerfile`
+
+### Kubernetes
+
+```sh
+kubectl apply -k deploy/k8s
+```
+
+See [`deploy/k8s/README.md`](deploy/k8s/README.md) for prerequisites, CIDR
+notes, optional game-data PVC setup, and advertised-address overrides.
+
+## Verification & Development
 
 ```sh
 task check     # gofumpt, golangci-lint, go test -race ./...
-task generate  # regenerate the map-role opcode table from the fork
+task generate  # regenerate internal/protocol/lengths_map.go from the fork (requires clang++)
 ```
 
-The opcode generator (`internal/protocol/gen`) compiles a throwaway C++
-translation unit against the fork's own `clif_packetdb.hpp` with the
-registration macros redefined to print, so the table is the fork's preprocessor
-output, not a reading of it. It requires `clang++` and the submodule.
+### End-to-End Driver (`cmd/e2e`)
 
-The login, char and map roles can be driven end to end against a running
-server:
+Seed a test account and run the full login → char → map → combat/inventory/NPC
+flow against the running Compose stack:
 
 ```sh
+docker compose exec -T mariadb mariadb -ugoathena -pgoathena ragnarok \
+  -e "INSERT INTO login (userid, user_pass, sex, email, character_slots) \
+      VALUES ('e2e','secret','M','e2e@example.com',15);"
+
+# Single-node stack
+go run ./cmd/e2e -addr 127.0.0.1:6900 -char 127.0.0.1:6121 -map 127.0.0.1:5121 \
+  -user e2e -pass secret
+
+# Two-shard stack (proves ZC_NPCACK_SERVERMOVE redirect to shard B)
 go run ./cmd/e2e -addr 127.0.0.1:6900 -char 127.0.0.1:6121 -map 127.0.0.1:5121 \
   -map2 127.0.0.1:5122 -user e2e -pass secret
 ```
 
-The load generator drives N concurrent sessions through the same spine and
-prints the held-connection count plus p50/p95/p99 per stage:
+### Load Generator (`cmd/loadgen`)
 
 ```sh
 go run ./cmd/loadgen -users 50 -duration 30s -budget-p95 500ms
 ```
 
-The `-budget-p95` budget judges the login, char and map stage p95s —
-the protocol frame latencies — not the session total: the `total` row samples
-the whole session including the `-duration` hold, so it is reported but
-never judged. It exits 0 when clean, 1 when any session failed or a protocol
-stage's p95 exceeded the budget (printing `RESULT: FAIL` or `RESULT: PASS`),
-and 2 on a bad flag.
+`-budget-p95` judges the login, char, and map stage p95 latencies (not the
+session `total` wall time including `-duration`). Exits `0` on `RESULT: PASS`,
+`1` on any failed session or stage p95 over budget, and `2` on invalid flags.
 
-CI gates coverage at 60% on `internal/protocol`, `internal/data` and
-`internal/persistence` (`hack/coverage-gate.sh 60`, run by the integration
-job with live MariaDB and Valkey).
+### Integration Tests & Coverage Gate
 
-Repository tests need a live MariaDB:
+CI runs `hack/coverage-gate.sh 60` against live MariaDB 11.4 and Valkey 8:
 
 ```sh
-GOATHENA_TEST_DSN='root:root@tcp(127.0.0.1:3306)/ragnarok?parseTime=true' \
-  go test ./internal/persistence
+GOATHENA_TEST_DSN='goathena:goathena@tcp(127.0.0.1:3306)/ragnarok?parseTime=true&loc=UTC&charset=utf8mb4' \
+GOATHENA_TEST_VALKEY=127.0.0.1:6379 \
+  ./hack/coverage-gate.sh 60
 ```
 
-The session store tests need a live Valkey:
-
-```sh
-GOATHENA_TEST_VALKEY=127.0.0.1:6379 go test ./internal/session ./internal/zone
-```
+Measured after adding `0x0B72`: `internal/protocol` 73.7%, `internal/data` 85.9%,
+`internal/persistence` 77.9%.
 
 ## Licensing
 
