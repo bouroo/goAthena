@@ -502,7 +502,7 @@ channel variant) fields.
 | `HC_NOTIFY_ZONESVR` | `0x0AC5` | the map handoff |
 | `HC_CHARLIST_NOTIFY` | `0x09A0` | page count |
 | `HC_BLOCK_CHARACTER` | `0x020D` | blocked characters |
-| `HC_ACK_CHARINFO_PER_PAGE` | `0x099D` | the paged char list |
+| `HC_ACK_CHARINFO_PER_PAGE` | `0x0B72` | the paged char list (`PACKETVER_MAIN_NUM >= 20201007`; pre-20201007 was `0x099D`) |
 
 ### Char behaviour
 
@@ -925,7 +925,7 @@ no birthdate at all. The tests cover both modes
 | `CA_LOGIN_PCBANG` / `CA_LOGIN_CHANNEL` | ✅ | Handled on the clear-text path (`handleLogin`/`loginRequest`): `CA_LOGIN_PCBANG` (0x0277, 84 bytes) is CA_LOGIN plus `ip[16]`/`mac[13]`, `CA_LOGIN_CHANNEL` (0x02B0, 85 bytes) adds `is_gravity`; the decoders validate each width and the tails travel unread, as `logclif_parse_reqauth_raw` does. |
 | The delete trio | Medium | rAthena's char-delete is a three-packet exchange (`0x0827` → `0x0829` → `0x082B`) *and* a single-shot `CH_DELETE_CHAR` (`0x01FB`). The char role implements only the single-shot path; the trio is not handled. |
 | Character start items | ✅ | `char.start_items` (`1201,1,2:2301,1,16`, the fork's `char_athena.conf:125` pair) is seeded by `internal/char` on creation (`src/char/char.cpp:1518`), with the equip mask applied so the weapon is worn on entry. |
-| `HC_ACK_CHARINFO_PER_PAGE` (`0x099D`) | Medium | The paged character list (`CH_CHARLIST_REQ` → `0x099D`) is not implemented; the char role answers with the full `HC_ACCEPT_ENTER` list only. |
+| `HC_ACK_CHARINFO_PER_PAGE` (`0x0B72`) | ✅ | `sendCharListPerPage` answers `CH_CHARLIST_REQ` (`0x09A1`) with `0x0B72` (the `PACKETVER_MAIN_NUM >= 20201007` opcode; pre-20201007 was `0x099D`), including the empty follow-up packet when `len(chars) == 3` (`chclif_mmo_send099d`, `src/char/char_clif.cpp:454-472`). Verified by `TestCharListReqAnswersPerPage`. |
 | `char_del_option` is not configurable | ✅ | `char.delete_option` (`GOATHENA_CHAR_DELETE_OPTION`, 1 = email, 2 = birthdate, default 2) is validated in `internal/config` and wired to `char.Server.DeleteOption`. |
 | `HC_NOTIFY_ACCESSIBLE_MAPNAME` | Low | rAthena lets the player pick a map when the character's own map has no server (`src/char/char_clif.cpp:1093`). The char role refuses instead. |
 | Rename | Low | `CH_REQ_IS_VALID_CHARNAME` (`0x028D`) and `CH_REQ_CHANGE_CHARNAME` (`0x08FC`) are not implemented. |
@@ -987,3 +987,4 @@ no birthdate at all. The tests cover both modes
 | `5324fd7` | `maxBaseLevel` takes the tighter of `job_stats.yml` (names no cap in pre-re) and `job_exp.yml`, so Novice caps at 99 and the max-level clamp is reachable; evidence `TestMaxLevelClampsExp` |
 | `v0.1.0-beta.21` | Pre-release published 2026-12-14 from `main` at `872674b` (the M10 release, PR #164 + the CI fix PR #165), following the train `v0.1.0-beta.1`..`v0.1.0-beta.21`; annotated tag, tag message is the release note: https://github.com/bouroo/goAthena/releases/tag/v0.1.0-beta.21. The container image was NOT published — the build compiled cleanly linux/amd64 + linux/arm64 but the ghcr.io push was refused because the `gh` token's scopes are `admin:public_key, gist, read:org, repo` without `write:packages` (open item in §6) |
 | this commit | Production-readiness hardening: fix `net` token-bucket refill (`whole*rate`) and decoded-frame-only idle stamp + clear empty pending buffer; link async `db.world.item_write` spans from new root via `startAsyncItemSpan`; propagate W3C `TraceParent` across login→char→map via `session.Session`; stamp `VERSION`/`COMMIT`/`BUILD_TIME` in `Containerfile` and expose `GET /version`; add `char.delete_option` (`GOATHENA_CHAR_DELETE_OPTION`); route cross-shard `CZ_RESTART` via `Handoff{Revive: true}` and same-shard cross-map respawn directly; enforce `MD_IGNOREMELEE` (`Modes.IgnoreMelee`) 1-damage plant defence rule. |
+| this commit | Revise `README.md` (status, `rathenaThailand` compatibility & gaps, submodule/compose/two-shard setup, `/version`, `GOATHENA_CHAR_DELETE_OPTION`) and answer `CH_CHARLIST_REQ` (`0x09A1`) with `HC_ACK_CHARINFO_PER_PAGE` (`0x0B72`, fixing the stale `0x099D` reference in §4/§6, including the empty follow-up packet when `len(chars) == 3`). Verified live on the two-shard Compose stack with `third_party/rathenaThailand` checked out (`cmd/e2e -map2 127.0.0.1:5122` passed through cross-shard redirect; coverage gate `internal/protocol` 73.7%, `internal/data` 85.9%, `internal/persistence` 77.9%). |

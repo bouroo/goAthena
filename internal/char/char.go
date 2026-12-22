@@ -150,7 +150,7 @@ func (s *Server) Handle(ctx context.Context, sess *gonet.Session, f protocol.Fra
 	case protocol.HeaderCHDeleteChar:
 		return s.handleDelete(ctx, sess, st, f)
 	case protocol.HeaderCHCharListReq:
-		return s.sendCharList(ctx, sess, st)
+		return s.sendCharListPerPage(ctx, sess, st)
 	case protocol.HeaderPing:
 		return nil
 	default:
@@ -280,6 +280,43 @@ func (s *Server) sendCharList(ctx context.Context, sess *gonet.Session, st *stat
 		return err
 	}
 	return sess.Send(blocked)
+}
+
+// sendCharListPerPage answers CH_CHARLIST_REQ (0x09A1) with
+// HC_ACK_CHARINFO_PER_PAGE (0x0B72), matching chclif_mmo_send099d
+// (src/char/char_clif.cpp:454-472). When exactly three characters are sent,
+// rAthena follows with an empty packet because the client triggers finalization
+// only when count != 3.
+func (s *Server) sendCharListPerPage(ctx context.Context, sess *gonet.Session, st *state) error {
+	if !st.authed {
+		return errors.New("char: not authenticated")
+	}
+
+	ctx, span := dbTracer.Start(ctx, "db.char.list", traceLinkOptions(st.traceParent)...)
+	chars, err := s.Characters.ListByAccount(ctx, st.accountID)
+	span.End()
+	if err != nil {
+		return err
+	}
+	infos := make([]protocol.CharacterInfo, 0, len(chars))
+	for _, c := range chars {
+		infos = append(infos, characterInfo(c))
+	}
+	pkt, err := protocol.HCAckCharInfoPerPage{Characters: infos}.Encode()
+	if err != nil {
+		return err
+	}
+	if err := sess.Send(pkt); err != nil {
+		return err
+	}
+	if len(infos) == 3 {
+		empty, err := protocol.HCAckCharInfoPerPage{}.Encode()
+		if err != nil {
+			return err
+		}
+		return sess.Send(empty)
+	}
+	return nil
 }
 
 // handleSelect sends the client to the map server that serves the character's

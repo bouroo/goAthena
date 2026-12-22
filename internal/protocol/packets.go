@@ -455,6 +455,23 @@ func (p HCAcceptEnter) Encode() ([]byte, error) {
 	return out, nil
 }
 
+// HCAckCharInfoPerPage is HC_ACK_CHARINFO_PER_PAGE (0x0B72 at PACKETVER
+// 20250604), the answer to CH_CHARLIST_REQ (0x09A1).
+type HCAckCharInfoPerPage struct {
+	Characters []CharacterInfo
+}
+
+// Encode writes the packet including its 2-byte opcode and 2-byte length.
+func (p HCAckCharInfoPerPage) Encode() ([]byte, error) {
+	out := make([]byte, 4+CharacterInfoSize*len(p.Characters))
+	putLE16(out, HeaderHCAckCharInfoPerPage)
+	putLE16(out[2:], uint16(len(out))) //nolint:gosec // bounded by the slot count
+	for i, c := range p.Characters {
+		c.Append(out[4+i*CharacterInfoSize:])
+	}
+	return out, nil
+}
+
 // HCRefuseEnter reports why the char server refused the session.
 type HCRefuseEnter struct{ Error uint8 }
 
