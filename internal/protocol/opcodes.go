@@ -53,30 +53,39 @@ const (
 	HeaderCHReqChangeName       uint16 = 0x08FC
 	HeaderCHReqChangeSlot       uint16 = 0x08D4
 	HeaderCHSelectAccessibleMap uint16 = 0x0841
+	HeaderCHDeleteChar3Reserved uint16 = 0x0827
+	HeaderCHDeleteChar3         uint16 = 0x0829
+	HeaderCHDeleteChar3Cancel   uint16 = 0x082B
 	HeaderPing                  uint16 = 0x0187
 
 	// Char server, server to client.
-	HeaderHCAcceptEnter    uint16 = 0x006B
-	HeaderHCRefuseEnter    uint16 = 0x006C
-	HeaderHCAcceptMakeChar uint16 = 0x0B6F
-	HeaderHCRefuseMakeChar uint16 = 0x006E
-	HeaderHCAcceptDelete   uint16 = 0x006F
-	HeaderHCRefuseDelete   uint16 = 0x0070
-	HeaderHCNotifyZoneSvr  uint16 = 0x0AC5
-	HeaderHCAcceptEnter2   uint16 = 0x082D
-	HeaderHCCharListNotify uint16 = 0x09A0
-	HeaderHCBlockCharacter uint16 = 0x020D
+	HeaderHCAcceptEnter         uint16 = 0x006B
+	HeaderHCRefuseEnter         uint16 = 0x006C
+	HeaderHCAcceptMakeChar      uint16 = 0x0B6F
+	HeaderHCRefuseMakeChar      uint16 = 0x006E
+	HeaderHCAcceptDelete        uint16 = 0x006F
+	HeaderHCRefuseDelete        uint16 = 0x0070
+	HeaderHCNotifyZoneSvr       uint16 = 0x0AC5
+	HeaderHCDeleteChar3Reserved uint16 = 0x0828
+	HeaderHCDeleteChar3         uint16 = 0x082A
+	HeaderHCDeleteChar3Cancel   uint16 = 0x082C
+	HeaderHCAcceptEnter2        uint16 = 0x082D
+	HeaderHCCharListNotify      uint16 = 0x09A0
+	HeaderHCBlockCharacter      uint16 = 0x020D
 	// HeaderHCAckCharInfoPerPage is HC_ACK_CHARINFO_PER_PAGE at
 	// PACKETVER_MAIN_NUM >= 20201007 (0x0B72, src/common/packets.hpp:602-607).
 	HeaderHCAckCharInfoPerPage uint16 = 0x0B72
 
 	// Map server, client to server.
-	HeaderCZEnter         uint16 = 0x0888
-	HeaderCZRequestWalk   uint16 = 0x0881
-	HeaderCZChangeDir     uint16 = 0x0897
-	HeaderCZActionRequest uint16 = 0x088E
-	HeaderCZTickSend      uint16 = 0x0363
-	HeaderCZLoadEndAck    uint16 = 0x007D
+	HeaderCZEnter              uint16 = 0x0888
+	HeaderCZRequestWalk        uint16 = 0x0881
+	HeaderCZChangeDir          uint16 = 0x0897
+	HeaderCZActionRequest      uint16 = 0x088E
+	HeaderCZTickSend           uint16 = 0x0363
+	HeaderCZLoadEndAck         uint16 = 0x007D
+	HeaderCZBlockingPlayCancel uint16 = 0x0447
+	HeaderCZCashPointItemList  uint16 = 0x08C9
+	HeaderCZPingLive           uint16 = 0x0B1C
 	// HeaderCZRestart is the death/system menu answer (clif_parse_Restart,
 	// src/map/clif.cpp:11859): type 0 respawns, type 1 goes to the character
 	// list. It is one of the few client packets the fork keeps listening for

@@ -40,6 +40,9 @@ var charInboundLengths = map[uint16]int{
 	HeaderCHReqChangeName:       30,
 	HeaderCHReqChangeSlot:       8,
 	HeaderCHSelectAccessibleMap: 4,
+	HeaderCHDeleteChar3Reserved: 6,
+	HeaderCHDeleteChar3:         12,
+	HeaderCHDeleteChar3Cancel:   6,
 	HeaderPing:                  6,
 }
 

@@ -1,0 +1,29 @@
+# Overlay that exposes goAthena to browser clients (roBrowserLegacy) via
+# https://github.com/bouroo/rs-wsProxy on port 5999.
+#
+# Single-node + wsProxy:
+#   docker compose -f compose.yml -f compose.robrowser.yml up -d --build
+#
+# Two-shard + wsProxy:
+#   docker compose -f compose.yml -f compose.shards.yml -f compose.robrowser.yml up -d --build
+#
+# Point roBrowserLegacy's ROConfig at:
+#   socketProxy: 'ws://127.0.0.1:5999'
+#   address: '127.0.0.1', port: 6900
+#
+# rs-wsProxy rewrites the loopback endpoints advertised in AC_ACCEPT_LOGIN,
+# HC_NOTIFY_ZONESVR and ZC_NPCACK_SERVERMOVE to the internal Docker services
+# while restricting the allow-list to those exact game ports.
+services:
+  wsproxy:
+    image: ghcr.io/bouroo/rs-wsProxy:latest
+    depends_on:
+      goathena:
+        condition: service_healthy
+    environment:
+      WSPROXY_PORT: "5999"
+      WSPROXY_ALLOW: "goathena:6900,goathena:6121,goathena:5121,goathena-b:5122"
+      WSPROXY_REDIRECT: "127.0.0.1:6900=goathena:6900,127.0.0.1:6121=goathena:6121,127.0.0.1:5121=goathena:5121,127.0.0.1:5122=goathena-b:5122"
+    ports:
+      - "5999:5999"
+    restart: unless-stopped

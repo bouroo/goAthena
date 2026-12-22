@@ -507,6 +507,92 @@ func (HCAcceptDelete) Encode() ([]byte, error) {
 	return []byte{byte(HeaderHCAcceptDelete), 0x00}, nil
 }
 
+// CHDeleteChar3Reserved is the first step of the 3-step deletion flow (0x0827).
+type CHDeleteChar3Reserved struct{ CID uint32 }
+
+// DecodeCHDeleteChar3Reserved parses the 4-byte body.
+func DecodeCHDeleteChar3Reserved(body []byte) (CHDeleteChar3Reserved, error) {
+	if len(body) != 4 {
+		return CHDeleteChar3Reserved{}, errors.New("protocol: CH_DELETE_CHAR3_RESERVED body must be 4 bytes")
+	}
+	return CHDeleteChar3Reserved{CID: binary.LittleEndian.Uint32(body[0:])}, nil
+}
+
+// HCDeleteChar3Reserved is the answer to CH_DELETE_CHAR3_RESERVED (0x0828, 14 bytes).
+type HCDeleteChar3Reserved struct {
+	CID    uint32
+	Result int32
+	Date   uint32
+}
+
+// Encode writes the packet including its 2-byte opcode.
+func (p HCDeleteChar3Reserved) Encode() ([]byte, error) {
+	out := make([]byte, 14)
+	putLE16(out, HeaderHCDeleteChar3Reserved)
+	binary.LittleEndian.PutUint32(out[2:], p.CID)
+	binary.LittleEndian.PutUint32(out[6:], uint32(p.Result)) //nolint:gosec // wire i32
+	binary.LittleEndian.PutUint32(out[10:], p.Date)
+	return out, nil
+}
+
+// CHDeleteChar3 confirms a reserved character deletion with YYMMDD birthdate (0x0829).
+type CHDeleteChar3 struct {
+	CID       uint32
+	Birthdate string
+}
+
+// DecodeCHDeleteChar3 parses the 10-byte body.
+func DecodeCHDeleteChar3(body []byte) (CHDeleteChar3, error) {
+	if len(body) != 10 {
+		return CHDeleteChar3{}, errors.New("protocol: CH_DELETE_CHAR3 body must be 10 bytes")
+	}
+	return CHDeleteChar3{
+		CID:       binary.LittleEndian.Uint32(body[0:]),
+		Birthdate: cString(body[4:10]),
+	}, nil
+}
+
+// HCDeleteChar3 is the answer to CH_DELETE_CHAR3 (0x082A, 10 bytes).
+type HCDeleteChar3 struct {
+	CID    uint32
+	Result int32
+}
+
+// Encode writes the packet including its 2-byte opcode.
+func (p HCDeleteChar3) Encode() ([]byte, error) {
+	out := make([]byte, 10)
+	putLE16(out, HeaderHCDeleteChar3)
+	binary.LittleEndian.PutUint32(out[2:], p.CID)
+	binary.LittleEndian.PutUint32(out[6:], uint32(p.Result)) //nolint:gosec // wire i32
+	return out, nil
+}
+
+// CHDeleteChar3Cancel cancels a reserved character deletion (0x082B).
+type CHDeleteChar3Cancel struct{ CID uint32 }
+
+// DecodeCHDeleteChar3Cancel parses the 4-byte body.
+func DecodeCHDeleteChar3Cancel(body []byte) (CHDeleteChar3Cancel, error) {
+	if len(body) != 4 {
+		return CHDeleteChar3Cancel{}, errors.New("protocol: CH_DELETE_CHAR3_CANCEL body must be 4 bytes")
+	}
+	return CHDeleteChar3Cancel{CID: binary.LittleEndian.Uint32(body[0:])}, nil
+}
+
+// HCDeleteChar3Cancel is the answer to CH_DELETE_CHAR3_CANCEL (0x082C, 10 bytes).
+type HCDeleteChar3Cancel struct {
+	CID    uint32
+	Result int32
+}
+
+// Encode writes the packet including its 2-byte opcode.
+func (p HCDeleteChar3Cancel) Encode() ([]byte, error) {
+	out := make([]byte, 10)
+	putLE16(out, HeaderHCDeleteChar3Cancel)
+	binary.LittleEndian.PutUint32(out[2:], p.CID)
+	binary.LittleEndian.PutUint32(out[6:], uint32(p.Result)) //nolint:gosec // wire i32
+	return out, nil
+}
+
 // HCRefuseDelete re-asks for the birthdate key when it does not match.
 type HCRefuseDelete struct{ Error uint8 }
 

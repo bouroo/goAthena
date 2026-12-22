@@ -281,6 +281,14 @@ func readPacket(t *testing.T, conn net.Conn) (uint16, []byte) {
 		return opcode, rest
 	case protocol.HeaderHCAcceptDelete:
 		return opcode, nil
+	case protocol.HeaderHCDeleteChar3Reserved:
+		rest := make([]byte, 12)
+		readFull(t, conn, rest)
+		return opcode, rest
+	case protocol.HeaderHCDeleteChar3, protocol.HeaderHCDeleteChar3Cancel:
+		rest := make([]byte, 8)
+		readFull(t, conn, rest)
+		return opcode, rest
 	default:
 		t.Fatalf("unexpected opcode 0x%04X", opcode)
 		return 0, nil
@@ -398,6 +406,83 @@ func TestCharListReqAnswersPerPage(t *testing.T) {
 	if opcode != protocol.HeaderHCAckCharInfoPerPage || len(body) != 0 {
 		t.Fatalf("3-char terminator = 0x%04X (%d bytes), want empty 0x%04X",
 			opcode, len(body), protocol.HeaderHCAckCharInfoPerPage)
+	}
+}
+
+func TestCharDeleteTrio(t *testing.T) {
+	gs, _ := newServer(t)
+	conn := dial(t, gs)
+	connect(t, conn)
+	echo := make([]byte, 4)
+	readFull(t, conn, echo)
+	for range 4 {
+		readPacket(t, conn)
+	}
+
+	// Step 1: Reserve deletion (0x0827 -> 0x0828).
+	reserve := make([]byte, 6)
+	binary.LittleEndian.PutUint16(reserve, protocol.HeaderCHDeleteChar3Reserved)
+	binary.LittleEndian.PutUint32(reserve[2:], 150000)
+	if _, err := conn.Write(reserve); err != nil {
+		t.Fatal(err)
+	}
+	opcode, body := readPacket(t, conn)
+	if opcode != protocol.HeaderHCDeleteChar3Reserved {
+		t.Fatalf("reserve opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCDeleteChar3Reserved)
+	}
+	if res := int32(binary.LittleEndian.Uint32(body[4:])); res != deleteReserveOK {
+		t.Fatalf("reserve result = %d, want %d", res, deleteReserveOK)
+	}
+	if date := binary.LittleEndian.Uint32(body[8:]); date != charDeleteDelaySeconds {
+		t.Fatalf("reserve date = %d, want %d", date, charDeleteDelaySeconds)
+	}
+
+	// Step 2: Cancel deletion (0x082B -> 0x082C).
+	cancel := make([]byte, 6)
+	binary.LittleEndian.PutUint16(cancel, protocol.HeaderCHDeleteChar3Cancel)
+	binary.LittleEndian.PutUint32(cancel[2:], 150000)
+	if _, err := conn.Write(cancel); err != nil {
+		t.Fatal(err)
+	}
+	opcode, body = readPacket(t, conn)
+	if opcode != protocol.HeaderHCDeleteChar3Cancel {
+		t.Fatalf("cancel opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCDeleteChar3Cancel)
+	}
+	if res := int32(binary.LittleEndian.Uint32(body[4:])); res != deleteCancelOK {
+		t.Fatalf("cancel result = %d, want %d", res, deleteCancelOK)
+	}
+
+	// Step 3: Accept deletion with wrong birthdate (0x0829 -> 0x082A result 5).
+	accept := make([]byte, 12)
+	binary.LittleEndian.PutUint16(accept, protocol.HeaderCHDeleteChar3)
+	binary.LittleEndian.PutUint32(accept[2:], 150000)
+	copy(accept[6:], "000101")
+	if _, err := conn.Write(accept); err != nil {
+		t.Fatal(err)
+	}
+	opcode, body = readPacket(t, conn)
+	if opcode != protocol.HeaderHCDeleteChar3 {
+		t.Fatalf("bad accept opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCDeleteChar3)
+	}
+	if res := int32(binary.LittleEndian.Uint32(body[4:])); res != deleteAcceptWrongKey {
+		t.Fatalf("bad accept result = %d, want %d", res, deleteAcceptWrongKey)
+	}
+
+	// Step 4: Accept deletion with matching YYMMDD (000317 for 2000-03-17).
+	// Expect char list refresh (4 packets) then 0x082A result 1.
+	copy(accept[6:], "000317")
+	if _, err := conn.Write(accept); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		readPacket(t, conn)
+	}
+	opcode, body = readPacket(t, conn)
+	if opcode != protocol.HeaderHCDeleteChar3 {
+		t.Fatalf("accept opcode = 0x%04X, want 0x%04X", opcode, protocol.HeaderHCDeleteChar3)
+	}
+	if res := int32(binary.LittleEndian.Uint32(body[4:])); res != deleteAcceptOK {
+		t.Fatalf("accept result = %d, want %d", res, deleteAcceptOK)
 	}
 }
 

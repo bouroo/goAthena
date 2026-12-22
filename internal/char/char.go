@@ -149,6 +149,12 @@ func (s *Server) Handle(ctx context.Context, sess *gonet.Session, f protocol.Fra
 		return s.handleMake(ctx, sess, st, f)
 	case protocol.HeaderCHDeleteChar:
 		return s.handleDelete(ctx, sess, st, f)
+	case protocol.HeaderCHDeleteChar3Reserved:
+		return s.handleDeleteReserve(ctx, sess, st, f)
+	case protocol.HeaderCHDeleteChar3:
+		return s.handleDeleteAccept(ctx, sess, st, f)
+	case protocol.HeaderCHDeleteChar3Cancel:
+		return s.handleDeleteCancel(ctx, sess, st, f)
 	case protocol.HeaderCHCharListReq:
 		return s.sendCharListPerPage(ctx, sess, st)
 	case protocol.HeaderPing:
@@ -506,6 +512,141 @@ func (s *Server) handleDelete(ctx context.Context, sess *gonet.Session, st *stat
 		return err
 	}
 	s.log().Info("character deleted", "account", st.accountID, "char", ch.CharID)
+	return sess.Send(pkt)
+}
+
+// Delete-trio result codes from chclif_parse_char_delete2_*
+// (src/char/char_clif.cpp:588-778).
+const (
+	deleteReserveQueued   int32 = 0
+	deleteReserveOK       int32 = 1
+	deleteReserveNotFound int32 = 3
+
+	deleteAcceptOK       int32 = 1
+	deleteAcceptNotFound int32 = 3
+	deleteAcceptWrongKey int32 = 5
+
+	deleteCancelOK       int32 = 1
+	deleteCancelNotFound int32 = 2
+)
+
+// charDeleteDelaySeconds is char_athena.conf's char_del_delay default (24h).
+const charDeleteDelaySeconds uint32 = 86400
+
+// handleDeleteReserve is CH_DELETE_CHAR3_RESERVED (0x0827): marks a character
+// as queued for deletion and answers 0x0828 with the remaining delay seconds
+// (PACKETVER_CHAR_DELETEDATE is enabled at 20250604).
+func (s *Server) handleDeleteReserve(ctx context.Context, sess *gonet.Session, st *state, f protocol.Frame) error {
+	if !st.authed {
+		return errors.New("char: not authenticated")
+	}
+	req, err := protocol.DecodeCHDeleteChar3Reserved(f.Body)
+	if err != nil {
+		return err
+	}
+	ctx, span := dbTracer.Start(ctx, "db.char.load", traceLinkOptions(st.traceParent)...)
+	ch, err := s.Characters.ByID(ctx, req.CID)
+	span.End()
+	if err != nil || ch.AccountID != st.accountID {
+		return sendDeleteReserveAck(sess, req.CID, deleteReserveNotFound, 0)
+	}
+	if ch.DeleteDate > 0 {
+		return sendDeleteReserveAck(sess, req.CID, deleteReserveQueued, 0)
+	}
+	when := uint32(time.Now().Unix()) + charDeleteDelaySeconds //nolint:gosec // unix timestamp
+	if err := s.Characters.MarkDeleted(ctx, ch.CharID, when); err != nil {
+		return err
+	}
+	return sendDeleteReserveAck(sess, req.CID, deleteReserveOK, charDeleteDelaySeconds)
+}
+
+// handleDeleteAccept is CH_DELETE_CHAR3 (0x0829): validates the 6-byte YYMMDD
+// birthdate key, marks the character deleted, re-sends the char list on success
+// (chclif_char_delete2_accept_ack, src/char/char_clif.cpp:557-561), and answers
+// 0x082A.
+func (s *Server) handleDeleteAccept(ctx context.Context, sess *gonet.Session, st *state, f protocol.Frame) error {
+	if !st.authed {
+		return errors.New("char: not authenticated")
+	}
+	req, err := protocol.DecodeCHDeleteChar3(f.Body)
+	if err != nil {
+		return err
+	}
+	ctx, span := dbTracer.Start(ctx, "db.char.load", traceLinkOptions(st.traceParent)...)
+	ch, err := s.Characters.ByID(ctx, req.CID)
+	span.End()
+	if err != nil || ch.AccountID != st.accountID {
+		return sendDeleteAcceptAck(sess, req.CID, deleteAcceptNotFound)
+	}
+	acc, err := s.Accounts.ByID(ctx, st.accountID)
+	if err != nil {
+		return err
+	}
+	if !deleteKeyMatches(deleteByBirthdate, formatBirthdateKey(req.Birthdate), acc) {
+		return sendDeleteAcceptAck(sess, req.CID, deleteAcceptWrongKey)
+	}
+	if err := s.Characters.MarkDeleted(ctx, ch.CharID, uint32(time.Now().Unix())); err != nil { //nolint:gosec // unix timestamp
+		return err
+	}
+	s.log().Info("character deleted", "account", st.accountID, "char", ch.CharID)
+	if err := s.sendCharList(ctx, sess, st); err != nil {
+		return err
+	}
+	return sendDeleteAcceptAck(sess, req.CID, deleteAcceptOK)
+}
+
+// handleDeleteCancel is CH_DELETE_CHAR3_CANCEL (0x082B): clears delete_date
+// and answers 0x082C.
+func (s *Server) handleDeleteCancel(ctx context.Context, sess *gonet.Session, st *state, f protocol.Frame) error {
+	if !st.authed {
+		return errors.New("char: not authenticated")
+	}
+	req, err := protocol.DecodeCHDeleteChar3Cancel(f.Body)
+	if err != nil {
+		return err
+	}
+	ctx, span := dbTracer.Start(ctx, "db.char.load", traceLinkOptions(st.traceParent)...)
+	ch, err := s.Characters.ByID(ctx, req.CID)
+	span.End()
+	if err != nil || ch.AccountID != st.accountID {
+		return sendDeleteCancelAck(sess, req.CID, deleteCancelNotFound)
+	}
+	if err := s.Characters.MarkDeleted(ctx, ch.CharID, 0); err != nil {
+		return err
+	}
+	return sendDeleteCancelAck(sess, req.CID, deleteCancelOK)
+}
+
+// formatBirthdateKey converts CH_DELETE_CHAR3's 6-byte "YYMMDD" field into the
+// "YY-MM-DD" form chclif_delchar_check compares against sd->birthdate+2.
+func formatBirthdateKey(raw string) string {
+	if len(raw) != 6 {
+		return ""
+	}
+	return raw[0:2] + "-" + raw[2:4] + "-" + raw[4:6]
+}
+
+func sendDeleteReserveAck(sess *gonet.Session, cid uint32, result int32, date uint32) error {
+	pkt, err := (protocol.HCDeleteChar3Reserved{CID: cid, Result: result, Date: date}).Encode()
+	if err != nil {
+		return err
+	}
+	return sess.Send(pkt)
+}
+
+func sendDeleteAcceptAck(sess *gonet.Session, cid uint32, result int32) error {
+	pkt, err := (protocol.HCDeleteChar3{CID: cid, Result: result}).Encode()
+	if err != nil {
+		return err
+	}
+	return sess.Send(pkt)
+}
+
+func sendDeleteCancelAck(sess *gonet.Session, cid uint32, result int32) error {
+	pkt, err := (protocol.HCDeleteChar3Cancel{CID: cid, Result: result}).Encode()
+	if err != nil {
+		return err
+	}
 	return sess.Send(pkt)
 }
 
