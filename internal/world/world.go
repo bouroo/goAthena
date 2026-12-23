@@ -93,6 +93,12 @@ type Server struct {
 	// StatPoints is statpoint.yml: the status points a base level-up grants.
 	// Nil grants none.
 	StatPoints *data.StatPoints
+	// AttrFix is db/pre-re/attr_fix.yml: elemental damage modifiers.
+	// Nil leaves elemental damage at 100%.
+	AttrFix *data.AttrTable
+	// SizeFix is db/size_fix.yml + db/pre-re/size_fix.yml: weapon size modifiers.
+	// Nil leaves weapon size damage at 100%.
+	SizeFix data.SizeTable
 	// Inventory is the repository a pickup persists the item through.
 	Inventory Inventory
 	// Storage is the kafra repository: an account's stored rows.

@@ -384,3 +384,51 @@ func TestIgnoreMeleeTakesOneDamage(t *testing.T) {
 		t.Fatalf("plant miss = %+v, want miss for 0", got)
 	}
 }
+
+func TestApplyCombatModifiers(t *testing.T) {
+	attr := data.DefaultAttrTable()
+	attr[0][0][8] = 25 // Neutral -> Ghost1 = 25%
+	attr[3][0][8] = 0  // Neutral -> Ghost4 = 0%
+	sizes := data.SizeTable{"dagger": {100, 75, 50}}
+	s := &Shard{attrFix: &attr, sizeFix: sizes}
+
+	pc := &stats{player: true, weaponSubType: "Dagger", element: "Neutral", elementLevel: 1}
+	ghost1 := &stats{element: "Ghost", elementLevel: 1, size: "Large"}
+	res := meleeAttack{Hit: true, Damage: 100}
+	s.applyCombatModifiers(pc, ghost1, &res)
+	// 100 * 50% (Dagger vs Large) = 50; 50 * 25% (Neutral vs Ghost1) = 12.
+	if res.Damage != 12 {
+		t.Fatalf("Damage(Dagger->Large Ghost1) = %d, want 12", res.Damage)
+	}
+
+	ghost4 := &stats{element: "Ghost", elementLevel: 4, size: "Small"}
+	res = meleeAttack{Hit: true, Damage: 100}
+	s.applyCombatModifiers(pc, ghost4, &res)
+	if res.Damage != 0 {
+		t.Fatalf("Damage(Neutral->Ghost4) = %d, want 0", res.Damage)
+	}
+}
+
+func TestDeathExpPenalty(t *testing.T) {
+	_, expTbl, _ := levelTables(t)
+	s := &Shard{exp: expTbl}
+	e := &entity{
+		kind: kindPlayer,
+		char: persistence.Character{
+			Class:     0,
+			BaseLevel: 10,
+			JobLevel:  5,
+			BaseExp:   1000,
+			JobExp:    1, // floor test: loss exceeds current JobExp
+		},
+	}
+	nextBase := s.expToNextBase(data.JobName(0), 10)
+	wantBase := e.char.BaseExp - nextBase*deathPenaltyBase/deathPenaltyDen
+	s.applyDeathExpPenalty(e)
+	if e.char.BaseExp != wantBase {
+		t.Fatalf("BaseExp after death = %d, want %d (nextBase=%d)", e.char.BaseExp, wantBase, nextBase)
+	}
+	if e.char.JobExp != 0 {
+		t.Fatalf("JobExp after death = %d, want 0 (floored)", e.char.JobExp)
+	}
+}

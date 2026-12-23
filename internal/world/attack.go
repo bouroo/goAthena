@@ -51,6 +51,35 @@ func (s *Shard) inAttackRange(src, target *entity) bool {
 	return int32(d) <= rng //nolint:gosec // a coordinate difference
 }
 
+// applyCombatModifiers applies pre-renewal weapon size fix (for players) and
+// elemental attribute fix (battle_attr_fix) when the corresponding tables are
+// loaded. Plant/MD_IGNOREMELEE targets stay at 1 damage.
+func (s *Shard) applyCombatModifiers(attacker, target *stats, res *meleeAttack) {
+	if !res.Hit || target.ignoreMelee {
+		return
+	}
+	dmg := res.Damage
+	if attacker.player && s.sizeFix != nil && attacker.weaponSubType != "" && target.size != "" {
+		if ratio := s.sizeFix.Ratio(attacker.weaponSubType, target.size); ratio != 100 {
+			dmg = dmg * ratio / 100
+		}
+	}
+	if s.attrFix != nil && attacker.element != "" && target.element != "" {
+		ratio := s.attrFix.Ratio(target.elementLevel, attacker.element, target.element)
+		if ratio != 100 {
+			dmg = dmg * ratio / 100
+			if ratio == 0 {
+				res.Damage = 0
+				return
+			}
+		}
+	}
+	if dmg < minDamage {
+		dmg = minDamage
+	}
+	res.Damage = dmg
+}
+
 // attack runs one swing: the cooldown check, the formula, the packet, the damage
 // and the consequences. Every roll comes from the shard PRNG, so a test that
 // drives Advance gets a repeatable fight.
@@ -66,6 +95,7 @@ func (s *Shard) attack(src, target *entity) {
 		rolls[i] = int32(s.rngInt(0, 999)) //nolint:gosec // bounded above
 	}
 	res := resolveMelee(&src.stats, &target.stats, rolls)
+	s.applyCombatModifiers(&src.stats, &target.stats, &res)
 
 	// clif_damage's srcSpeed is amotion and dmgSpeed the target's dmotion.
 	pkt, err := protocol.ZCNotifyAct{
@@ -170,12 +200,48 @@ func (s *Shard) mobDeath(e *entity) {
 // stays known to the shard so CZ_RESTART can bring it back; it leaves the AOI
 // grid and the map's player list meanwhile, so nothing else sees or hits a
 // corpse.
+// Death EXP penalty defaults from third_party/rathenaThailand/conf/battle/exp.conf:80-86:
+// death_penalty_type: 1 (% of exp needed for next level, floored at 0),
+// death_penalty_base: 300 (3.00%), death_penalty_job: 300 (3.00%).
+const (
+	deathPenaltyBase uint64 = 300
+	deathPenaltyJob  uint64 = 300
+	deathPenaltyDen  uint64 = 10000
+)
+
+func (s *Shard) applyDeathExpPenalty(e *entity) {
+	if s.exp == nil {
+		return
+	}
+	ch := &e.char
+	job := data.JobName(ch.Class)
+	if next := s.expToNextBase(job, int(ch.BaseLevel)); next > 0 && ch.BaseExp > 0 {
+		loss := next * deathPenaltyBase / deathPenaltyDen
+		if loss > ch.BaseExp {
+			ch.BaseExp = 0
+		} else {
+			ch.BaseExp -= loss
+		}
+		s.sendLongLong(e, protocol.SPBaseExp, int64(ch.BaseExp)) //nolint:gosec // capped at maxExp
+	}
+	if next := s.expToNextJob(job, int(ch.JobLevel)); next > 0 && ch.JobExp > 0 {
+		loss := next * deathPenaltyJob / deathPenaltyDen
+		if loss > ch.JobExp {
+			ch.JobExp = 0
+		} else {
+			ch.JobExp -= loss
+		}
+		s.sendLongLong(e, protocol.SPJobExp, int64(ch.JobExp)) //nolint:gosec // capped at maxExp
+	}
+}
+
 func (s *Shard) playerDeath(e *entity) {
 	if e.dead {
 		return
 	}
 	e.dead = true
 	e.walkPath = nil
+	s.applyDeathExpPenalty(e)
 	s.hideUnit(e, vanishDead)
 	s.persistPlayer(e)
 	s.logger().Info("player died", "account", e.id, "char", e.charID,
